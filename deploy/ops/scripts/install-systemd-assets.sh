@@ -245,7 +245,7 @@ validate_credential() {
   [[ -f "$path" && ! -L "$path" ]] || fail CONFIG_AGENT_CREDENTIAL_ABSENT
   local metadata
   metadata="$(stat -c '%U:%G:%a:%h:%s' -- "$path" 2>/dev/null)" || fail CONFIG_AGENT_CREDENTIAL_STAT_FAILED
-  [[ "$metadata" == root:root:400:1:* ]] || fail CONFIG_AGENT_CREDENTIAL_METADATA_MISMATCH
+  [[ "$metadata" == root:root:400:1:* || "$metadata" == root:edutrack-config-agent:440:1:* ]] || fail CONFIG_AGENT_CREDENTIAL_METADATA_MISMATCH
   size="${metadata##*:}"
   [[ "$size" != 0 ]] || fail CONFIG_AGENT_CREDENTIAL_EMPTY
   [[ -z "$expected_size" || "$size" == "$expected_size" ]] || fail CONFIG_AGENT_CREDENTIAL_SIZE_MISMATCH

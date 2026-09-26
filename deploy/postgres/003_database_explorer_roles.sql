@@ -111,7 +111,7 @@ BEGIN
     RAISE EXCEPTION 'Ops browser target must be one of the approved targets';
   END IF;
   IF (input_target_id = 'edutrack_production'
-      AND (input_database_name <> 'edutrack_production' OR input_browser_login <> 'ops_browser_edutrack'))
+      AND (input_database_name NOT IN ('edutrack_production', 'edutrack') OR input_browser_login <> 'ops_browser_edutrack'))
     OR (input_target_id = 'ops'
       AND (input_database_name <> 'edutrack_ops' OR input_browser_login <> 'ops_browser_ops')) THEN
     RAISE EXCEPTION 'Ops browser target, database, and login must match an approved target';

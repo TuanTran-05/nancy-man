@@ -142,7 +142,11 @@ if [ "$role_type" = 'explorer' ]; then
   case "$target_id" in
     edutrack_production)
       expected_browser_login='ops_browser_edutrack'
-      expected_database='edutrack_production'
+      if [ "$database_name" = 'edutrack' ]; then
+        expected_database='edutrack'
+      else
+        expected_database='edutrack_production'
+      fi
       ;;
     ops)
       expected_browser_login='ops_browser_ops'
