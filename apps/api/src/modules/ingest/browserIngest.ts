@@ -2,8 +2,15 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { sanitizeTelemetry } from '../../../../../packages/security/src/telemetry/sanitizer.js';
 import { verifyTelemetryContextToken } from '../../../../../packages/security/src/telemetry/contextToken.js';
+import {
+  parseRealtimeMetricsIdempotencyKey,
+  realtimeMetricsBucketStartEpochMs,
+  realtimeMetricsSummarySchema,
+  type RealtimeMetricsRoleBucket
+} from './realtimeMetricsSummary.js';
 
 const maximumBrowserPayloadBytes = 64 * 1024;
+const maximumRealtimeMetricsPayloadBytes = 8 * 1024;
 
 type BrowserIngestClient = {
   id: string;
@@ -48,12 +55,13 @@ export type IngestRateLimiter = {
     clientIp: string;
     sessionHash?: string;
     fingerprint: string;
+    eventType?: 'realtime_metrics_summary';
   }) => Promise<boolean>;
 };
 
 type BrowserIngestResult =
   | { status: 202; accepted: true; duplicate: boolean; eventId: string }
-  | { status: 400 | 401 | 403 | 413 | 429; accepted: false; code: string };
+  | { status: 400 | 401 | 403 | 413 | 429 | 503; accepted: false; code: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -101,9 +109,87 @@ export function createBrowserIngestService(input: {
     projectKey?: string;
     clientIp: string;
     rawBody: string;
+    telemetryContextToken?: string;
   }) => Promise<BrowserIngestResult>;
 } {
   const now = input.now ?? (() => new Date());
+
+  function deriveMetricsRoleBucket(role: string | undefined): RealtimeMetricsRoleBucket {
+    if (!role) return 'anonymous';
+    switch (role) {
+      case 'admin':
+      case 'ops_owner':
+      case 'ops_maintainer':
+      case 'ops_viewer':
+        return 'admin';
+      case 'teacher':
+      case 'accounting':
+      case 'office':
+      case 'parent':
+      case 'student':
+        return role;
+      default:
+        return 'other';
+    }
+  }
+
+  async function ingestMetricsSummary(
+    request: {
+      clientIp: string;
+      rawBody: string;
+      telemetryContextToken?: string;
+    },
+    client: BrowserIngestClient,
+    untrustedEnvelope: Record<string, unknown>
+  ): Promise<BrowserIngestResult> {
+    if (Buffer.byteLength(request.rawBody, 'utf8') > maximumRealtimeMetricsPayloadBytes) {
+      return { status: 413, accepted: false, code: 'PAYLOAD_TOO_LARGE' };
+    }
+
+    const key = parseRealtimeMetricsIdempotencyKey(untrustedEnvelope.idempotencyKey);
+    if (!key) {
+      return { status: 400, accepted: false, code: 'INVALID_IDEMPOTENCY_KEY' };
+    }
+
+    const parsed = realtimeMetricsSummarySchema.safeParse(untrustedEnvelope);
+    if (!parsed.success) {
+      return { status: 400, accepted: false, code: 'INVALID_METRICS_SUMMARY' };
+    }
+
+    const bucketStartEpochMs = realtimeMetricsBucketStartEpochMs(parsed.data.summary.bucketStart);
+    if (bucketStartEpochMs === null) {
+      return { status: 400, accepted: false, code: 'INVALID_METRICS_SUMMARY' };
+    }
+    if (key.bucketStartEpochSeconds * 1_000 !== bucketStartEpochMs) {
+      return { status: 400, accepted: false, code: 'INVALID_IDEMPOTENCY_KEY' };
+    }
+
+    const currentTime = now();
+    const bucketAgeMs = currentTime.getTime() - bucketStartEpochMs;
+    if (bucketAgeMs > 48 * 60 * 60 * 1_000 || bucketAgeMs < -15 * 60 * 1_000) {
+      return { status: 400, accepted: false, code: 'INVALID_BUCKET_WINDOW' };
+    }
+
+    const verifiedIdentity = request.telemetryContextToken
+      ? verifyTelemetryContextToken(request.telemetryContextToken, input.browserContextKeyring, currentTime)
+      : null;
+    const roleBucket = deriveMetricsRoleBucket(verifiedIdentity?.role);
+    const fingerprint = hash(`metrics:${parsed.data.context.portal}:${roleBucket}`);
+    const allowed = await input.rateLimiter.allow({
+      clientId: client.id,
+      clientIp: request.clientIp,
+      ...(verifiedIdentity ? { sessionHash: verifiedIdentity.sessionHash } : {}),
+      fingerprint,
+      eventType: 'realtime_metrics_summary'
+    });
+    if (!allowed) {
+      return { status: 429, accepted: false, code: 'RATE_LIMITED' };
+    }
+
+    // T4 adds the dedicated transactional metrics store. Keep valid summaries out of the
+    // legacy error-ingest tables until that storage path is available.
+    return { status: 503, accepted: false, code: 'METRICS_STORAGE_UNAVAILABLE' };
+  }
 
   return {
     ingest: async (request) => {
@@ -123,7 +209,18 @@ export function createBrowserIngestService(input: {
       }
 
       const untrustedEnvelope = parseEnvelope(request.rawBody);
-      if (!untrustedEnvelope || !isValidEnvelopeId(untrustedEnvelope)) {
+      if (!untrustedEnvelope) {
+        return { status: 400, accepted: false, code: 'INVALID_ENVELOPE' };
+      }
+
+      if (untrustedEnvelope.eventType === 'realtime_metrics_summary') {
+        if (untrustedEnvelope.source !== 'browser') {
+          return { status: 400, accepted: false, code: 'INVALID_SOURCE' };
+        }
+        return ingestMetricsSummary(request, client, untrustedEnvelope);
+      }
+
+      if (!isValidEnvelopeId(untrustedEnvelope)) {
         return { status: 400, accepted: false, code: 'INVALID_ENVELOPE' };
       }
       if (untrustedEnvelope.source !== 'browser') {

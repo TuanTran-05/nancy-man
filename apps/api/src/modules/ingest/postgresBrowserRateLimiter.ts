@@ -13,6 +13,11 @@ const perMinuteLimit: Record<RateLimitDimension, number> = {
   session: 60,
   fingerprint: 200
 };
+const realtimeMetricsPerMinuteLimit: Record<RateLimitDimension, number> = {
+  ip: 60,
+  session: 20,
+  fingerprint: 2_000
+};
 
 function windowStart(now: Date): Date {
   const start = new Date(now);
@@ -42,6 +47,7 @@ export class PostgresBrowserRateLimiter implements IngestRateLimiter {
     clientId: string;
     dimension: RateLimitDimension;
     value: string;
+    limit: number;
   }): Promise<boolean> {
     const { rows } = await this.input.database.query<{ requestCount: number }>(
       `
@@ -62,7 +68,7 @@ export class PostgresBrowserRateLimiter implements IngestRateLimiter {
         input.clientId,
         input.dimension,
         digest(this.input.pepper, input.dimension, input.value),
-        perMinuteLimit[input.dimension]
+        input.limit
       ]
     );
     return rows.length === 1;
@@ -73,21 +79,29 @@ export class PostgresBrowserRateLimiter implements IngestRateLimiter {
     clientIp: string;
     sessionHash?: string;
     fingerprint: string;
+    eventType?: 'realtime_metrics_summary';
   }): Promise<boolean> {
     const windowStartedAt = windowStart(this.now());
+    const isRealtimeMetrics = input.eventType === 'realtime_metrics_summary';
+    const perMinuteLimitForRequest = isRealtimeMetrics ? realtimeMetricsPerMinuteLimit : perMinuteLimit;
+    const valuePrefix = isRealtimeMetrics ? 'metrics:' : '';
     const dimensions: Array<{ dimension: RateLimitDimension; value: string }> = [
-      { dimension: 'ip', value: input.clientIp },
+      { dimension: 'ip', value: `${valuePrefix}${input.clientIp}` },
       { dimension: 'fingerprint', value: input.fingerprint }
     ];
     if (input.sessionHash) {
-      dimensions.splice(1, 0, { dimension: 'session', value: input.sessionHash });
+      dimensions.splice(1, 0, {
+        dimension: 'session',
+        value: `${valuePrefix}${input.sessionHash}`
+      });
     }
 
     for (const dimension of dimensions) {
       const allowed = await this.increment({
         windowStartedAt,
         clientId: input.clientId,
-        ...dimension
+        ...dimension,
+        limit: perMinuteLimitForRequest[dimension.dimension]
       });
       if (!allowed) return false;
     }
