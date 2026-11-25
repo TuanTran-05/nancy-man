@@ -127,12 +127,17 @@ const expectedTrustRoot = [
     '0023_database_pii_grant_binding',
     '0023_database_pii_grant_binding.sql',
     '2e9fe30ee37ae1fc358b9b8700c3968226ccd69e265ce3a3e67820478771efb6'
+  ],
+  [
+    '0024_realtime_browser_metrics',
+    '0024_realtime_browser_metrics.sql',
+    '866ba5c72b375d387b7723cc44bffe4e4c03f3c1b6a5a7cd22feec1e8de66407'
   ]
 ] as const;
 
 describe('Ops migration manifest', () => {
   it('keeps 0022 pinned and registers the additive database PII grant binding migration', () => {
-    expect(opsMigrationTrustRoot.at(-1)?.id).toBe('0023_database_pii_grant_binding');
+    expect(opsMigrationTrustRoot.at(-2)?.id).toBe('0023_database_pii_grant_binding');
     expect(opsMigrationTrustRoot.find(({ id }) => id === '0022_database_pii_reveal')).toEqual({
       id: '0022_database_pii_reveal',
       fileName: '0022_database_pii_reveal.sql',
@@ -147,6 +152,18 @@ describe('Ops migration manifest', () => {
     );
     expect(lifecycleMigration?.sql).toContain('audit_completed_at');
     expect(lifecycleMigration?.sql).toContain('audit_completed_at IS NOT NULL');
+  });
+
+  it('registers R08-T1 with a daily partition key in the dedup primary key', () => {
+    expect(opsMigrationTrustRoot.at(-1)?.id).toBe('0024_realtime_browser_metrics');
+    const metricsMigration = opsMigrationManifest.find(
+      ({ id }) => id === '0024_realtime_browser_metrics'
+    );
+    expect(metricsMigration?.sql).toContain('PARTITION BY RANGE (bucket_date)');
+    expect(metricsMigration?.sql).toMatch(
+      /PRIMARY KEY \(bucket_date, ingest_client_id, idempotency_key\)/u
+    );
+    expect(metricsMigration?.sql).toContain('ensure_realtime_metric_dedup_partitions');
   });
 
   it('attests every canonical SQL byte sequence against the pinned trust root', () => {

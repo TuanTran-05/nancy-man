@@ -130,6 +130,11 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     id: '0023_database_pii_grant_binding',
     fileName: '0023_database_pii_grant_binding.sql',
     checksum: '2e9fe30ee37ae1fc358b9b8700c3968226ccd69e265ce3a3e67820478771efb6'
+  },
+  {
+    id: '0024_realtime_browser_metrics',
+    fileName: '0024_realtime_browser_metrics.sql',
+    checksum: '866ba5c72b375d387b7723cc44bffe4e4c03f3c1b6a5a7cd22feec1e8de66407'
   }
 ];
 
