@@ -39,6 +39,10 @@ function createStore(): IngestStore & { inserted: unknown[] } {
     insertRaw: async (record) => {
       inserted.push(record);
       return { duplicate: false };
+    },
+    insertMetricsSummary: async (record) => {
+      inserted.push(record);
+      return { duplicate: false };
     }
   };
 }
@@ -394,7 +398,7 @@ describe('browser ingestion service', () => {
           telemetryContextToken: token(role),
           rawBody: JSON.stringify(createRealtimeMetricsSummary())
         })
-      ).resolves.toMatchObject({ status: 503, code: 'METRICS_STORAGE_UNAVAILABLE' });
+      ).resolves.toMatchObject({ status: 202, accepted: true, duplicate: false });
     }
 
     expect(rateLimitInputs).toHaveLength(2);
@@ -407,6 +411,6 @@ describe('browser ingestion service', () => {
       eventType: 'realtime_metrics_summary'
     });
     expect(rateLimitInputs[0]?.fingerprint).not.toBe(rateLimitInputs[1]?.fingerprint);
-    expect(store.inserted).toHaveLength(0);
+    expect(store.inserted).toHaveLength(2);
   });
 });

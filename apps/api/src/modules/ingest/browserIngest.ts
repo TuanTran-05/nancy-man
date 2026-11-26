@@ -6,8 +6,10 @@ import {
   parseRealtimeMetricsIdempotencyKey,
   realtimeMetricsBucketStartEpochMs,
   realtimeMetricsSummarySchema,
-  type RealtimeMetricsRoleBucket
+  type RealtimeMetricsRoleBucket,
+  type RealtimeMetricsSummaryEnvelopeV1
 } from './realtimeMetricsSummary.js';
+import { IngestIdempotencyConflictError } from './postgresIngestStore.js';
 
 const maximumBrowserPayloadBytes = 64 * 1024;
 const maximumRealtimeMetricsPayloadBytes = 8 * 1024;
@@ -44,9 +46,20 @@ export type RawIngestRecord = {
   redacted: boolean;
 };
 
+export type MetricsSummaryIngestRecord = {
+  receivedAt: Date;
+  ingestClientId: string;
+  idempotencyKey: string;
+  payloadHash: string;
+  summary: RealtimeMetricsSummaryEnvelopeV1;
+  roleBucket: RealtimeMetricsRoleBucket;
+  authenticatedContext: boolean;
+};
+
 export type IngestStore = {
   findBrowserClient: (projectKey: string) => Promise<BrowserIngestClient | null>;
   insertRaw: (record: RawIngestRecord) => Promise<{ duplicate: boolean }>;
+  insertMetricsSummary: (record: MetricsSummaryIngestRecord) => Promise<{ duplicate: boolean }>;
 };
 
 export type IngestRateLimiter = {
@@ -61,7 +74,7 @@ export type IngestRateLimiter = {
 
 type BrowserIngestResult =
   | { status: 202; accepted: true; duplicate: boolean; eventId: string }
-  | { status: 400 | 401 | 403 | 413 | 429 | 503; accepted: false; code: string };
+  | { status: 400 | 401 | 403 | 409 | 413 | 429 | 503; accepted: false; code: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -186,9 +199,28 @@ export function createBrowserIngestService(input: {
       return { status: 429, accepted: false, code: 'RATE_LIMITED' };
     }
 
-    // T4 adds the dedicated transactional metrics store. Keep valid summaries out of the
-    // legacy error-ingest tables until that storage path is available.
-    return { status: 503, accepted: false, code: 'METRICS_STORAGE_UNAVAILABLE' };
+    try {
+      const stored = await input.store.insertMetricsSummary({
+        receivedAt: currentTime,
+        ingestClientId: client.id,
+        idempotencyKey: parsed.data.idempotencyKey,
+        payloadHash: hash(JSON.stringify(parsed.data)),
+        summary: parsed.data,
+        roleBucket,
+        authenticatedContext: verifiedIdentity !== null
+      });
+      return {
+        status: 202,
+        accepted: true,
+        duplicate: stored.duplicate,
+        eventId: parsed.data.eventId
+      };
+    } catch (error) {
+      if (error instanceof IngestIdempotencyConflictError) {
+        return { status: 409, accepted: false, code: 'IDEMPOTENCY_CONFLICT' };
+      }
+      throw error;
+    }
   }
 
   return {

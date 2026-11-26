@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { PostgresIngestStore } from './postgresIngestStore.js';
+import { createRealtimeMetricsSummary } from './realtimeMetricsSummary.testSupport.js';
 
 const record = {
   id: '8d771951-51be-451a-9c34-c77e32a7303d',
@@ -13,6 +14,19 @@ const record = {
   payloadHash: 'a'.repeat(64),
   redacted: false
 };
+
+function metricsRecord(receivedAt = new Date('2026-08-24T00:00:01.000Z')) {
+  const summary = createRealtimeMetricsSummary();
+  return {
+    ingestClientId: record.ingestClientId,
+    idempotencyKey: summary.idempotencyKey,
+    payloadHash: 'b'.repeat(64),
+    receivedAt,
+    summary,
+    roleBucket: 'admin' as const,
+    authenticatedContext: true
+  };
+}
 
 type Query = <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
 
@@ -112,5 +126,74 @@ describe('PostgreSQL ingest store', () => {
     await expect(store.insertRaw(record)).resolves.toEqual({ duplicate: true });
     expect(queries.join('\n')).not.toContain('INSERT INTO ingest_envelopes');
     expect(queries.at(-1)).toBe('COMMIT');
+  });
+
+  it('inserts metrics dedup and rollup atomically without writing legacy error-ingest tables', async () => {
+    const queries: string[] = [];
+    const store = new PostgresIngestStore(
+      transactionalDatabase(async <T>(sql: string) => {
+        queries.push(sql);
+        if (sql.includes('INSERT INTO realtime_metric_ingest_dedup')) {
+          return { rows: [{ payloadHash: metricsRecord().payloadHash }] as T[] };
+        }
+        return { rows: [] as T[] };
+      })
+    );
+
+    await expect(store.insertMetricsSummary(metricsRecord())).resolves.toEqual({ duplicate: false });
+    expect(queries).toEqual(
+      expect.arrayContaining([
+        'BEGIN',
+        expect.stringContaining('INSERT INTO realtime_metric_ingest_dedup'),
+        expect.stringContaining('INSERT INTO realtime_browser_metric_buckets'),
+        'COMMIT'
+      ])
+    );
+    expect(queries.join('\n')).not.toMatch(/ingest_idempotency|ingest_envelopes|ingest_processing|error_issues/);
+    expect(queries.find((sql) => sql.includes('INSERT INTO realtime_browser_metric_buckets'))).toContain(
+      'ON CONFLICT'
+    );
+  });
+
+  it('deduplicates metrics by the summary UTC date when the retry arrives after midnight', async () => {
+    const queries: Array<{ sql: string; parameters?: readonly unknown[] }> = [];
+    const input = metricsRecord(new Date('2026-08-24T00:00:01.000Z'));
+    const store = new PostgresIngestStore(
+      transactionalDatabase(async <T>(sql: string, parameters?: readonly unknown[]) => {
+        queries.push({ sql, parameters });
+        if (sql.includes('INSERT INTO realtime_metric_ingest_dedup')) {
+          return { rows: [] as T[] };
+        }
+        if (sql.includes('SELECT payload_hash')) {
+          return { rows: [{ payloadHash: input.payloadHash }] as T[] };
+        }
+        return { rows: [] as T[] };
+      })
+    );
+
+    await expect(store.insertMetricsSummary(input)).resolves.toEqual({ duplicate: true });
+    const dedupInsert = queries.find(({ sql }) => sql.includes('INSERT INTO realtime_metric_ingest_dedup'));
+    expect(dedupInsert?.parameters?.[0]).toBe('2026-08-23');
+    expect(queries.some(({ sql }) => sql.includes('INSERT INTO realtime_browser_metric_buckets'))).toBe(
+      false
+    );
+    expect(queries.at(-1)?.sql).toBe('COMMIT');
+  });
+
+  it('rejects a metrics idempotency replay with a different payload hash', async () => {
+    const input = metricsRecord();
+    const store = new PostgresIngestStore(
+      transactionalDatabase(async <T>(sql: string) => {
+        if (sql.includes('INSERT INTO realtime_metric_ingest_dedup')) return { rows: [] as T[] };
+        if (sql.includes('SELECT payload_hash')) {
+          return { rows: [{ payloadHash: 'c'.repeat(64) }] as T[] };
+        }
+        return { rows: [] as T[] };
+      })
+    );
+
+    await expect(store.insertMetricsSummary(input)).rejects.toThrow(
+      'The idempotency key was previously used with a different event payload'
+    );
   });
 });
