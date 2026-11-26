@@ -155,6 +155,23 @@ describe('PostgreSQL ingest store', () => {
     );
   });
 
+  it('rejects a metrics counter without a SQL mapping before writing', async () => {
+    const queries: string[] = [];
+    const input = metricsRecord();
+    Object.assign(input.summary.summary.counters, { unmappedCounter: 1 });
+    const store = new PostgresIngestStore(
+      transactionalDatabase(async <T>(sql: string) => {
+        queries.push(sql);
+        return { rows: [] as T[] };
+      })
+    );
+
+    await expect(store.insertMetricsSummary(input)).rejects.toThrow(
+      'Invalid realtime metrics counter mapping'
+    );
+    expect(queries).toEqual([]);
+  });
+
   it('deduplicates metrics by the summary UTC date when the retry arrives after midnight', async () => {
     const queries: Array<{ sql: string; parameters?: readonly unknown[] }> = [];
     const input = metricsRecord(new Date('2026-08-24T00:00:01.000Z'));

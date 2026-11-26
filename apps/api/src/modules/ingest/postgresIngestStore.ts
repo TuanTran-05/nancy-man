@@ -1,4 +1,5 @@
 import { realtimeMetricsBucketStartEpochMs } from './realtimeMetricsSummary.js';
+import { realtimeMetricCounterFields, realtimeMetricHistogramFields } from './realtimeMetricsSqlFields.js';
 import type { MetricsSummaryIngestRecord } from './browserIngest.js';
 
 type QueryDatabase = {
@@ -26,74 +27,6 @@ type PersistedRawIngestRecord = {
 type ExistingIdempotency = { eventId: string; payloadHash: string };
 type ExistingMetricsIdempotency = { payloadHash: string };
 
-const metricCounterColumns = [
-  'v2_stream_opens',
-  'v2_stream_closes',
-  'v2_stream_reconnects',
-  'v1_stream_opens',
-  'v1_stream_closes',
-  'v2_close_normal',
-  'v2_close_error',
-  'v2_close_lease_expiry',
-  'v2_close_outage',
-  'v2_close_owner_switch',
-  'v2_close_auth',
-  'v2_close_cap429',
-  'v2_close_access_reset',
-  'v2_close_unmount',
-  'owner_switches_to_v2',
-  'owner_switches_to_v1',
-  'owner_flap_cycles',
-  'fallback_to_v1_watchdog',
-  'fallback_to_v1_auth',
-  'fallback_to_v1_capacity',
-  'fallback_to_v1_degraded',
-  'fallback_to_v1_unmanaged',
-  'fallback_to_poll',
-  'fallback_413',
-  'capability_missing',
-  'recovery_probe_attempts',
-  'recovery_probe_successes',
-  'recovery_probe_failures',
-  'subscription_posts_ok',
-  'subscription_posts_superseded',
-  'subscription_posts_409',
-  'subscription_posts_413',
-  'subscription_posts_429',
-  'subscription_posts_other_4xx',
-  'subscription_posts_5xx',
-  'subscription_posts_aborted',
-  'subscription_posts_network_error',
-  'watchdog_resends',
-  'other_realtime_http_requests',
-  'http_401',
-  'http_403',
-  'http_429',
-  'http_503',
-  'other_realtime_http_5xx',
-  'v2_snapshots',
-  'v2_snapshot_topics',
-  'v2_snapshot_legacy',
-  'v1_snapshots',
-  'topic_changes',
-  'legacy_frames',
-  'config_frames',
-  'store_resets',
-  'out_of_order',
-  'duplicates',
-  'resyncs',
-  'query_families_invalidated',
-  'visible_refetches_scheduled',
-  'safety_reconciliations'
-] as const;
-
-const metricHistogramColumns = [
-  ['subscription_generation_lag_ms', 'subscriptionGenerationLagMs'],
-  ['event_touch_to_receipt_ms', 'eventTouchToReceiptMs'],
-  ['receipt_to_query_settled_ms', 'receiptToQuerySettledMs'],
-  ['event_touch_to_query_settled_ms', 'eventTouchToQuerySettledMs']
-] as const;
-
 const metricKeyColumns = [
   'bucket_start',
   'portal',
@@ -104,56 +37,45 @@ const metricKeyColumns = [
   'authenticated_context'
 ] as const;
 
-function toSnakeCase(value: string): string {
-  return value.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
+function counterLeafPaths(value: unknown, parent: readonly string[] = []): string[] {
+  if (typeof value !== 'object' || value === null) return [parent.join('.')];
+  return Object.entries(value).flatMap(([key, child]) => counterLeafPaths(child, [...parent, key]));
 }
 
-const metricCounterColumnOverrides: Record<string, string> = {
-  fallback413: 'fallback_413',
-  subscriptionPosts409: 'subscription_posts_409',
-  subscriptionPosts413: 'subscription_posts_413',
-  subscriptionPosts429: 'subscription_posts_429',
-  subscriptionPostsOther4xx: 'subscription_posts_other_4xx',
-  subscriptionPosts5xx: 'subscription_posts_5xx',
-  http401: 'http_401',
-  http403: 'http_403',
-  http429: 'http_429',
-  http503: 'http_503',
-  otherRealtimeHttp5xx: 'other_realtime_http_5xx'
-};
-
 function metricCounterValues(record: MetricsSummaryIngestRecord): number[] {
-  const counters = record.summary.summary.counters;
-  const { v2CloseByReason, fallbackToV1ByReason, ...scalarCounters } = counters;
-  const flattenedCounters = new Map<string, number>();
-  for (const [name, value] of Object.entries(scalarCounters)) {
-    flattenedCounters.set(metricCounterColumnOverrides[name] ?? toSnakeCase(name), value);
-  }
-  for (const [name, value] of Object.entries(v2CloseByReason)) {
-    flattenedCounters.set(`v2_close_${toSnakeCase(name)}`, value);
-  }
-  for (const [name, value] of Object.entries(fallbackToV1ByReason)) {
-    flattenedCounters.set(`fallback_to_v1_${toSnakeCase(name)}`, value);
-  }
-
+  const sourcePaths = new Set(counterLeafPaths(record.summary.summary.counters));
+  const mappedPaths = realtimeMetricCounterFields.map(({ path }) => path.join('.'));
   if (
-    flattenedCounters.size !== metricCounterColumns.length ||
-    metricCounterColumns.some((column) => !flattenedCounters.has(column))
+    mappedPaths.length !== sourcePaths.size ||
+    new Set(mappedPaths).size !== sourcePaths.size ||
+    mappedPaths.some((path) => !sourcePaths.has(path))
   ) {
     throw new Error('Invalid realtime metrics counter mapping');
   }
-  return metricCounterColumns.map((column) => {
-    const value = flattenedCounters.get(column);
-    if (value === undefined || !Number.isSafeInteger(value) || value < 0 || value > 1_000_000) {
+
+  return realtimeMetricCounterFields.map(({ path }) => {
+    let value: unknown = record.summary.summary.counters;
+    for (const part of path) {
+      if (typeof value !== 'object' || value === null) {
+        throw new Error('Invalid realtime metrics counter mapping');
+      }
+      value = (value as Record<string, unknown>)[part];
+    }
+    if (
+      typeof value !== 'number' ||
+      !Number.isSafeInteger(value) ||
+      value < 0 ||
+      value > 1_000_000
+    ) {
       throw new Error('Invalid realtime metrics counter value');
     }
-    return value;
+    return value as number;
   });
 }
 
 function metricHistogramValues(record: MetricsSummaryIngestRecord): unknown[] {
   const histograms = record.summary.summary.histograms;
-  return metricHistogramColumns.flatMap(([, key]) => {
+  return realtimeMetricHistogramFields.flatMap(({ key }) => {
     const histogram = histograms[key];
     return [histogram.count, histogram.sumMs, histogram.maxMs, histogram.buckets];
   });
@@ -327,8 +249,8 @@ export class PostgresIngestStore {
     const columnNames = [
       ...metricKeyColumns,
       'sample_reports',
-      ...metricCounterColumns,
-      ...metricHistogramColumns.flatMap(([prefix]) => [
+      ...realtimeMetricCounterFields.map(({ column }) => column),
+      ...realtimeMetricHistogramFields.flatMap(({ column: prefix }) => [
         `${prefix}_count`,
         `${prefix}_sum_ms`,
         `${prefix}_max_ms`,
@@ -337,15 +259,15 @@ export class PostgresIngestStore {
     ];
     const additiveColumns = [
       'sample_reports',
-      ...metricCounterColumns,
-      ...metricHistogramColumns.flatMap(([prefix]) => [`${prefix}_count`, `${prefix}_sum_ms`])
+      ...realtimeMetricCounterFields.map(({ column }) => column),
+      ...realtimeMetricHistogramFields.flatMap(({ column: prefix }) => [`${prefix}_count`, `${prefix}_sum_ms`])
     ];
     const updateColumns = [
       ...additiveColumns.map(
         (column) =>
           `${column} = realtime_browser_metric_buckets.${column} + EXCLUDED.${column}`
       ),
-      ...metricHistogramColumns.flatMap(([prefix]) => [
+      ...realtimeMetricHistogramFields.flatMap(({ column: prefix }) => [
         `${prefix}_max_ms = GREATEST(realtime_browser_metric_buckets.${prefix}_max_ms, EXCLUDED.${prefix}_max_ms)`,
         bucketAddExpression(`${prefix}_buckets`)
       ]),
