@@ -1,14 +1,47 @@
 import { describe, expect, it } from 'vitest';
 
+import {
+  realtimeMetricCounterFields,
+  realtimeMetricHistogramFields
+} from '../ingest/realtimeMetricsSqlFields.js';
 import { PostgresRealtimeBrowserMetricsRepository } from './postgresRealtimeBrowserMetricsRepository.js';
 
+function buildQueryRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const row: Record<string, unknown> = {
+    bucket_start: new Date('2026-11-26T11:45:00.000Z'),
+    raw_first_bucket_start: new Date('2026-11-26T11:45:00.000Z'),
+    raw_last_bucket_start: new Date('2026-11-26T11:55:00.000Z'),
+    portal: 'staff',
+    release_sha: 'a'.repeat(40),
+    config_digest: '',
+    role_bucket: 'teacher',
+    v2_bundle_enabled: true,
+    authenticated_context: true,
+    sample_reports: '3'
+  };
+  for (const { column } of realtimeMetricCounterFields) {
+    row[column] = '0';
+  }
+  for (const { column } of realtimeMetricHistogramFields) {
+    row[`${column}_count`] = '0';
+    row[`${column}_sum_ms`] = '0';
+    row[`${column}_max_ms`] = '0';
+    for (let index = 1; index <= 12; index += 1) {
+      row[`${column}_bucket_${index}`] = '0';
+    }
+  }
+  return { ...row, ...overrides };
+}
+
 describe('PostgreSQL realtime browser metrics repository', () => {
-  it('aggregates 5-minute rows into the requested interval with bound filters and histogram buckets', async () => {
+  it('aggregates 5-minute rows into the requested interval with bound filters, raw bounds, and histogram buckets', async () => {
     const calls: Array<{ sql: string; parameters?: readonly unknown[] }> = [];
     const repository = new PostgresRealtimeBrowserMetricsRepository({
       query: async <T>(sql: string, parameters?: readonly unknown[]) => {
         calls.push({ sql, parameters });
-        return { rows: (sql.includes('COUNT(*)') ? [{ count: '3' }] : []) as T[] };
+        return {
+          rows: (sql.includes('COUNT(*)') ? [{ count: '3' }] : [buildQueryRow()]) as T[]
+        };
       }
     });
 
@@ -24,6 +57,8 @@ describe('PostgreSQL realtime browser metrics repository', () => {
     const metricQuery = calls.find(({ sql }) => sql.includes('FROM realtime_browser_metric_buckets'));
     const issueQuery = calls.find(({ sql }) => sql.includes('FROM error_issues'));
     expect(metricQuery?.sql).toContain('date_bin($3::interval');
+    expect(metricQuery?.sql).toContain('MIN(bucket_start) AS raw_first_bucket_start');
+    expect(metricQuery?.sql).toContain('MAX(bucket_start) AS raw_last_bucket_start');
     expect(metricQuery?.sql).toContain('SUM(fallback_413) AS fallback_413');
     expect(metricQuery?.sql).toContain('SUM(subscription_posts_5xx) AS subscription_posts_5xx');
     expect(metricQuery?.sql).toContain('SUM(http_503) AS http_503');
@@ -42,6 +77,12 @@ describe('PostgreSQL realtime browser metrics repository', () => {
     expect(issueQuery?.sql).toContain("source = 'browser'");
     expect(issueQuery?.sql).toContain("left(error_code, 9) = 'REALTIME_'");
     expect(result.realtimeIssueCount).toBe(3);
-    expect(result.buckets).toEqual([]);
+    expect(result.buckets).toHaveLength(1);
+    expect(result.buckets[0]).toMatchObject({
+      bucketStart: '2026-11-26T11:45:00.000Z',
+      rawFirstBucketStart: '2026-11-26T11:45:00.000Z',
+      rawLastBucketStart: '2026-11-26T11:55:00.000Z',
+      sampleReports: 3
+    });
   });
 });

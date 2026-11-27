@@ -8,6 +8,8 @@ export type RealtimeMetricHistograms = RealtimeMetricsSummaryEnvelopeV1['summary
 
 export type RealtimeBrowserMetricsBucket = {
   bucketStart: string;
+  rawFirstBucketStart?: string;
+  rawLastBucketStart?: string;
   portal: 'staff' | 'esp';
   releaseSha: string;
   configDigest: string;

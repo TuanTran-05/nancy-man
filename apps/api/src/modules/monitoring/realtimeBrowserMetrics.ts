@@ -9,6 +9,11 @@ import type {
   RealtimeMetricHistograms
 } from './realtimeBrowserMetricsTypes.js';
 
+export type { RealtimeBrowserMetricsBucket } from './realtimeBrowserMetricsTypes.js';
+
+const rawBucketDurationMs = 5 * 60 * 1_000;
+const readinessMinCoverageMs = 24 * 60 * 60 * 1_000;
+
 const rangeMilliseconds = {
   '1h': 60 * 60 * 1_000,
   '6h': 6 * 60 * 60 * 1_000,
@@ -267,6 +272,53 @@ function groupBy<T>(items: readonly T[], keyOf: (item: T) => string): Map<string
   return groups;
 }
 
+function computeCoverage(
+  buckets: readonly RealtimeBrowserMetricsBucket[],
+  from: Date,
+  to: Date
+): RealtimeBrowserMetricsResponse['coverage'] {
+  const fromMs = from.getTime();
+  const toMs = to.getTime();
+  let minBucketStartMs = Number.POSITIVE_INFINITY;
+  let maxBucketStartMs = Number.NEGATIVE_INFINITY;
+  let minRawStartMs = Number.POSITIVE_INFINITY;
+  let maxRawEndMs = Number.NEGATIVE_INFINITY;
+
+  for (const bucket of buckets) {
+    const bucketStartMs = Date.parse(bucket.bucketStart);
+    if (Number.isFinite(bucketStartMs)) {
+      if (bucketStartMs < minBucketStartMs) minBucketStartMs = bucketStartMs;
+      if (bucketStartMs > maxBucketStartMs) maxBucketStartMs = bucketStartMs;
+    }
+
+    const rawFirstMs = Date.parse(bucket.rawFirstBucketStart ?? bucket.bucketStart);
+    const rawLastMs = Date.parse(bucket.rawLastBucketStart ?? bucket.bucketStart);
+    if (!Number.isFinite(rawFirstMs) || !Number.isFinite(rawLastMs)) continue;
+
+    // Clamp each raw 5m span to [from, to] so partial aggregated bins or
+    // boundary-clipped buckets never inflate observed coverage.
+    const effectiveStartMs = Math.max(fromMs, rawFirstMs);
+    const effectiveEndMs = Math.min(toMs, rawLastMs + rawBucketDurationMs);
+    if (effectiveEndMs <= effectiveStartMs) continue;
+
+    if (effectiveStartMs < minRawStartMs) minRawStartMs = effectiveStartMs;
+    if (effectiveEndMs > maxRawEndMs) maxRawEndMs = effectiveEndMs;
+  }
+
+  const firstBucketStart = Number.isFinite(minBucketStartMs)
+    ? new Date(minBucketStartMs).toISOString()
+    : null;
+  const lastBucketStart = Number.isFinite(maxBucketStartMs)
+    ? new Date(maxBucketStartMs).toISOString()
+    : null;
+  const observedDurationMs =
+    Number.isFinite(minRawStartMs) && Number.isFinite(maxRawEndMs)
+      ? Math.max(0, maxRawEndMs - minRawStartMs)
+      : 0;
+
+  return { firstBucketStart, lastBucketStart, observedDurationMs };
+}
+
 export function createRealtimeBrowserMetricsService(input: {
   repository: RealtimeBrowserMetricsRepository;
   now?: () => Date;
@@ -317,16 +369,7 @@ export function createRealtimeBrowserMetricsService(input: {
           left.releaseSha.localeCompare(right.releaseSha) || left.roleBucket.localeCompare(right.roleBucket)
         );
 
-      const bucketTimes = selectedBuckets
-        .map(({ bucketStart }) => Date.parse(bucketStart))
-        .filter(Number.isFinite)
-        .sort((left, right) => left - right);
-      const firstBucketStart = bucketTimes.length ? new Date(bucketTimes[0]!).toISOString() : null;
-      const lastBucketStart = bucketTimes.length
-        ? new Date(bucketTimes.at(-1)!).toISOString()
-        : null;
-      const observedDurationMs =
-        bucketTimes.length > 1 ? bucketTimes.at(-1)! - bucketTimes[0]! : 0;
+      const coverage = computeCoverage(selectedBuckets, from, to);
       const rates = rateValues(totals.counters);
       const browserFreshnessP95Ms = totals.percentiles.eventTouchToQuerySettledMs.p95Ms;
       const browserChecksPass =
@@ -335,7 +378,7 @@ export function createRealtimeBrowserMetricsService(input: {
         rates.subscriptionPosts413429Rate < 0.001 &&
         rates.otherRealtimeHttp429Rate < 0.001 &&
         rates.browserHttp5xx === 0 &&
-        observedDurationMs >= 24 * 60 * 60 * 1_000;
+        coverage.observedDurationMs >= readinessMinCoverageMs;
 
       return {
         filters,
@@ -344,7 +387,7 @@ export function createRealtimeBrowserMetricsService(input: {
         authenticatedReports,
         unauthenticatedReports,
         realtimeIssueCount: result.realtimeIssueCount,
-        coverage: { firstBucketStart, lastBucketStart, observedDurationMs },
+        coverage,
         totals,
         readiness: {
           title: 'Browser Telemetry Readiness (Một phần Gate Promote — §11)',

@@ -13,6 +13,8 @@ type QueryDatabase = {
 
 type MetricQueryRow = Record<string, unknown> & {
   bucket_start: Date | string;
+  raw_first_bucket_start?: Date | string | null;
+  raw_last_bucket_start?: Date | string | null;
   portal: 'staff' | 'esp';
   release_sha: string;
   config_digest: string;
@@ -60,13 +62,30 @@ function readHistograms(row: MetricQueryRow): RealtimeMetricHistograms {
   return histograms as RealtimeMetricHistograms;
 }
 
-function mapMetricRow(row: MetricQueryRow): RealtimeBrowserMetricsBucket {
-  const bucketStart = row.bucket_start instanceof Date ? row.bucket_start : new Date(row.bucket_start);
-  if (!Number.isFinite(bucketStart.getTime())) {
-    throw new Error('Invalid realtime browser metrics bucket timestamp');
+function parseTimestamp(value: Date | string, errorMessage: string): Date {
+  const parsed = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(parsed.getTime())) {
+    throw new Error(errorMessage);
   }
+  return parsed;
+}
+
+function parseOptionalTimestamp(value: Date | string | null | undefined, fallback: Date): Date {
+  if (value === undefined || value === null) return fallback;
+  return parseTimestamp(value, 'Invalid realtime browser metrics raw bucket timestamp');
+}
+
+function mapMetricRow(row: MetricQueryRow): RealtimeBrowserMetricsBucket {
+  const bucketStart = parseTimestamp(
+    row.bucket_start,
+    'Invalid realtime browser metrics bucket timestamp'
+  );
+  const rawFirstBucketStart = parseOptionalTimestamp(row.raw_first_bucket_start, bucketStart);
+  const rawLastBucketStart = parseOptionalTimestamp(row.raw_last_bucket_start, bucketStart);
   return {
     bucketStart: bucketStart.toISOString(),
+    rawFirstBucketStart: rawFirstBucketStart.toISOString(),
+    rawLastBucketStart: rawLastBucketStart.toISOString(),
     portal: row.portal,
     releaseSha: row.release_sha.trimEnd(),
     configDigest: row.config_digest,
@@ -108,6 +127,8 @@ export class PostgresRealtimeBrowserMetricsRepository {
         role_bucket,
         v2_bundle_enabled,
         authenticated_context,
+        MIN(bucket_start) AS raw_first_bucket_start,
+        MAX(bucket_start) AS raw_last_bucket_start,
         SUM(sample_reports) AS sample_reports,
         ${metricsSelectColumns().join(',\n        ')}
       FROM realtime_browser_metric_buckets
