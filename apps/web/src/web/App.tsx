@@ -10,6 +10,7 @@ import { IssuesPage } from './pages/IssuesPage.js';
 import { UsersPage } from './pages/UsersPage.js';
 import { VariablesPage } from './pages/VariablesPage.js';
 import { DatabasePage } from './pages/DatabasePage.js';
+import { RealtimeMetricsPage } from './pages/RealtimeMetricsPage.js';
 import { navigate, useOpsRoute } from './routing.js';
 
 export function App() {
@@ -102,6 +103,8 @@ export function App() {
     >
       {route === '/' ? (
         <OverviewPage session={session} onUnauthorized={() => setSession(null)} />
+      ) : route === '/realtime' ? (
+        <RealtimeMetricsPage session={session} onUnauthorized={() => setSession(null)} />
       ) : route === '/issues' ? (
         <IssuesPage session={session} onUnauthorized={() => setSession(null)} />
       ) : route === '/users' ? (

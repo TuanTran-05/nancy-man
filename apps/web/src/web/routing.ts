@@ -1,9 +1,17 @@
 import { useEffect, useState } from 'react';
 
-export type OpsRoute = '/' | '/variables' | '/users' | '/issues' | '/bootstrap/mfa' | '/database';
+export type OpsRoute =
+  | '/'
+  | '/realtime'
+  | '/variables'
+  | '/users'
+  | '/issues'
+  | '/bootstrap/mfa'
+  | '/database';
 
 function normalizePath(pathname: string): OpsRoute {
   if (
+    pathname === '/realtime' ||
     pathname === '/variables' ||
     pathname === '/users' ||
     pathname === '/issues' ||

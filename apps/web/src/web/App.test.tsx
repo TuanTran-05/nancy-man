@@ -339,4 +339,200 @@ describe('dashboard shell', () => {
       screen.queryByText(/Beszel Hub|PocketBase|Restart|Terminal|Chạy SQL/i)
     ).not.toBeInTheDocument();
   });
+
+  it('mounts the read-only Realtime dashboard on /realtime and navigates via the Realtime tab', async () => {
+    const originalPath = window.location.pathname;
+    window.history.replaceState({}, '', '/realtime');
+    const calls: string[] = [];
+    const realtimePayload = {
+      filters: {
+        range: '24h',
+        portal: 'staff',
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity: '15m'
+      },
+      from: '2026-11-26T00:00:00.000Z',
+      to: '2026-11-27T00:00:00.000Z',
+      authenticatedReports: 12,
+      unauthenticatedReports: 1,
+      realtimeIssueCount: 0,
+      coverage: {
+        firstBucketStart: '2026-11-26T00:00:00.000Z',
+        lastBucketStart: '2026-11-27T00:00:00.000Z',
+        observedDurationMs: 86_400_000
+      },
+      totals: {
+        sampleReports: 12,
+        counters: {
+          v2StreamOpens: 12,
+          v2StreamCloses: 1,
+          v2StreamReconnects: 0,
+          v1StreamOpens: 0,
+          v1StreamCloses: 0,
+          v2CloseByReason: {
+            normal: 1,
+            error: 0,
+            leaseExpiry: 0,
+            outage: 0,
+            ownerSwitch: 0,
+            auth: 0,
+            cap429: 0,
+            accessReset: 0,
+            unmount: 0
+          },
+          ownerSwitchesToV2: 12,
+          ownerSwitchesToV1: 0,
+          ownerFlapCycles: 0,
+          fallbackToV1ByReason: {
+            watchdog: 0,
+            auth: 0,
+            capacity: 0,
+            degraded: 0,
+            unmanaged: 0
+          },
+          fallbackToPoll: 0,
+          fallback413: 0,
+          capabilityMissing: 0,
+          recoveryProbeAttempts: 0,
+          recoveryProbeSuccesses: 0,
+          recoveryProbeFailures: 0,
+          subscriptionPostsOk: 20,
+          subscriptionPostsSuperseded: 1,
+          subscriptionPosts409: 0,
+          subscriptionPosts413: 0,
+          subscriptionPosts429: 0,
+          subscriptionPostsOther4xx: 0,
+          subscriptionPosts5xx: 0,
+          subscriptionPostsAborted: 0,
+          subscriptionPostsNetworkError: 0,
+          watchdogResends: 0,
+          otherRealtimeHttpRequests: 15,
+          http401: 0,
+          http403: 0,
+          http429: 0,
+          http503: 0,
+          otherRealtimeHttp5xx: 0,
+          v2Snapshots: 12,
+          v2SnapshotTopics: 100,
+          v2SnapshotLegacy: 0,
+          v1Snapshots: 0,
+          topicChanges: 5,
+          legacyFrames: 0,
+          configFrames: 2,
+          storeResets: 0,
+          outOfOrder: 0,
+          duplicates: 0,
+          resyncs: 0,
+          queryFamiliesInvalidated: 10,
+          visibleRefetchesScheduled: 8,
+          safetyReconciliations: 0
+        },
+        histograms: {
+          subscriptionGenerationLagMs: {
+            count: 1,
+            sumMs: 50,
+            maxMs: 50,
+            buckets: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+          },
+          eventTouchToReceiptMs: {
+            count: 1,
+            sumMs: 120,
+            maxMs: 120,
+            buckets: [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+          },
+          receiptToQuerySettledMs: {
+            count: 1,
+            sumMs: 180,
+            maxMs: 180,
+            buckets: [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+          },
+          eventTouchToQuerySettledMs: {
+            count: 1,
+            sumMs: 300,
+            maxMs: 300,
+            buckets: [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+          }
+        },
+        percentiles: {
+          subscriptionGenerationLagMs: { p50Ms: 37.5, p95Ms: 48.75 },
+          eventTouchToReceiptMs: { p50Ms: 175, p95Ms: 242.5 },
+          receiptToQuerySettledMs: { p50Ms: 175, p95Ms: 242.5 },
+          eventTouchToQuerySettledMs: { p50Ms: 375, p95Ms: 487.5 }
+        }
+      },
+      readiness: {
+        title: 'Browser Telemetry Readiness (Một phần Gate Promote — §11)',
+        notice: 'Browser checks PASS ≠ đủ điều kiện promote `v2-primary`',
+        browserChecksPass: true,
+        browserFreshnessP95Ms: 487.5,
+        subscriptionPosts413429Rate: 0,
+        otherRealtimeHttp429Rate: 0,
+        browserHttp5xx: 0,
+        realtimeIssueCount: 0
+      },
+      series: [],
+      breakdown: []
+    };
+
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith('/api/v1/auth/session')) {
+        return new Response(
+          JSON.stringify({
+            userId: 'user-id',
+            username: 'ops',
+            role: 'ops_viewer',
+            csrfToken: 'csrf-token'
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.startsWith('/api/v1/monitoring/realtime-browser')) {
+        return new Response(JSON.stringify(realtimePayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (url.endsWith('/api/v1/issues?limit=100')) {
+        return new Response(JSON.stringify({ issues: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const user = userEvent.setup();
+    try {
+      render(<App />);
+      expect(
+        await screen.findByRole('heading', {
+          name: 'Browser Telemetry Readiness (Một phần Gate Promote — §11)'
+        })
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText('Browser checks PASS ≠ đủ điều kiện promote `v2-primary`')
+      ).toBeInTheDocument();
+      expect(calls).toContain(
+        '/api/v1/monitoring/realtime-browser?range=24h&portal=staff&roleBucket=all&authenticatedOnly=true'
+      );
+
+      await user.click(screen.getByRole('button', { name: 'Sự cố & Lỗi' }));
+      expect(
+        await screen.findByRole('heading', { name: 'Sự cố & Lỗi hệ thống' })
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Realtime' }));
+      expect(
+        await screen.findByRole('heading', {
+          name: 'Browser Telemetry Readiness (Một phần Gate Promote — §11)'
+        })
+      ).toBeInTheDocument();
+      expect(window.location.pathname).toBe('/realtime');
+    } finally {
+      window.history.replaceState({}, '', originalPath);
+    }
+  });
 });

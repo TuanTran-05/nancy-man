@@ -3,9 +3,12 @@ import { describe, expect, it } from 'vitest';
 import { navigate, readRoute } from './routing.js';
 
 describe('web routing', () => {
-  it('normalizes canonical routes including /database', () => {
+  it('normalizes canonical routes including /realtime and /database', () => {
     const originalPath = window.location.pathname;
     try {
+      window.history.replaceState({}, '', '/realtime');
+      expect(readRoute()).toBe('/realtime');
+
       window.history.replaceState({}, '', '/database');
       expect(readRoute()).toBe('/database');
 
@@ -41,9 +44,13 @@ describe('web routing', () => {
     }
   });
 
-  it('navigates to /database and dispatches popstate', () => {
+  it('navigates to /realtime and /database and dispatches popstate', () => {
     const originalPath = window.location.pathname;
     try {
+      navigate('/realtime');
+      expect(window.location.pathname).toBe('/realtime');
+      expect(readRoute()).toBe('/realtime');
+
       navigate('/database');
       expect(window.location.pathname).toBe('/database');
       expect(readRoute()).toBe('/database');

@@ -1,11 +1,22 @@
 import { captureBrowserException } from './telemetry/runtimeTelemetry.js';
 
 import type {
+  RealtimeBrowserMetricsFilters,
+  RealtimeBrowserMetricsResponse
+} from '../../../api/src/modules/monitoring/realtimeBrowserMetrics.js';
+import type { RealtimeMetricsRoleBucket } from '../../../api/src/modules/ingest/realtimeMetricsSummary.js';
+import type {
   DashboardOverview,
   Incident,
   InfrastructureHistoryRange,
   InfrastructureHistoryResponse
 } from '../shared/models.js';
+
+export type {
+  RealtimeBrowserMetricsFilters,
+  RealtimeBrowserMetricsResponse,
+  RealtimeMetricsRoleBucket
+};
 
 export type OpsRole = 'ops_owner' | 'ops_maintainer' | 'ops_viewer';
 export type OpsAccountStatus = 'pending_mfa' | 'active' | 'locked' | 'revoked';
@@ -525,3 +536,26 @@ export const updateIssueStatus = (
     headers: { 'X-Ops-CSRF': csrfToken },
     body: JSON.stringify({ status })
   });
+
+export interface RealtimeBrowserMetricsQuery {
+  range: RealtimeBrowserMetricsFilters['range'];
+  portal: RealtimeBrowserMetricsFilters['portal'];
+  roleBucket: RealtimeBrowserMetricsFilters['roleBucket'];
+  authenticatedOnly: boolean;
+  release?: string;
+  granularity?: RealtimeBrowserMetricsFilters['granularity'];
+}
+
+export const getRealtimeBrowserMetrics = (query: RealtimeBrowserMetricsQuery) => {
+  const params = new URLSearchParams({
+    range: query.range,
+    portal: query.portal,
+    roleBucket: query.roleBucket,
+    authenticatedOnly: String(query.authenticatedOnly)
+  });
+  if (query.release) params.set('release', query.release);
+  if (query.granularity) params.set('granularity', query.granularity);
+  return request<RealtimeBrowserMetricsResponse>(
+    `/api/v1/monitoring/realtime-browser?${params.toString()}`
+  );
+};
