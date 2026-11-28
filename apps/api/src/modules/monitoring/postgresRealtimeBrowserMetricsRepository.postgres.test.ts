@@ -37,6 +37,7 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T5 realtime browser metrics (real 
           return { rows: result.rows as T[] };
         }
       });
+      await pool.query('SELECT ensure_realtime_metric_dedup_partitions($1::date)', ['2026-11-26']);
       await pool.query(
         `INSERT INTO ingest_clients (id, client_name, client_kind, service_name)
          VALUES ($1, $2, 'browser', 'r08-t5-test')`,
@@ -119,6 +120,7 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T5 realtime browser metrics (real 
           return { rows: result.rows as T[] };
         }
       });
+      await pool.query('SELECT ensure_realtime_metric_dedup_partitions($1::date)', ['2026-11-26']);
       await pool.query(
         `INSERT INTO ingest_clients (id, client_name, client_kind, service_name)
          VALUES ($1, $2, 'browser', 'r08-t5-coverage-test')`,
@@ -179,8 +181,8 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T5 realtime browser metrics (real 
         expect(res.readiness.browserChecksPass).toBe(true);
       }
 
-      // 2. Clipped boundary: now = 2026-11-26T12:07:00Z -> [25T 12:07, 26T 12:07) excludes 25T 12:05
-      //    and clips 26T 12:05 at 12:07 -> 23h57m (< 24h), FAIL
+      // 2. Unaligned boundary with continuous 5m buckets (including 25T 12:05 overlapping 12:07 left edge
+      //    and 26T 12:05 overlapping 12:07 right edge) -> full 24h contiguous coverage, PASS
       const clippedService = createRealtimeBrowserMetricsService({
         repository,
         now: () => new Date('2026-11-26T12:07:00.000Z')
@@ -192,10 +194,26 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T5 realtime browser metrics (real 
         authenticatedOnly: true,
         granularity: '15m'
       });
-      expect(clippedRes.coverage.observedDurationMs).toBe(23 * 60 * 60 * 1_000 + 57 * 60 * 1_000);
-      expect(clippedRes.readiness.browserChecksPass).toBe(false);
+      expect(clippedRes.coverage.observedDurationMs).toBe(24 * 60 * 60 * 1_000);
+      expect(clippedRes.readiness.browserChecksPass).toBe(true);
 
-      // 3. Missing edge: remove 2026-11-26T11:55:00Z -> last 15m bin 11:45 is partial (ends at 11:55) -> 23h55m, FAIL
+      // 3. Deleting the left-edge overlapping bucket 25T 12:05 clips the left boundary to 12:10 -> 23h57m, FAIL
+      await pool.query(
+        `DELETE FROM realtime_browser_metric_buckets WHERE bucket_start = $1`,
+        [new Date('2026-11-25T12:05:00.000Z')]
+      );
+      const missingLeftEdgeRes = await clippedService.read({
+        range: '24h',
+        portal: 'staff',
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity: '15m'
+      });
+      expect(missingLeftEdgeRes.coverage.observedDurationMs).toBe(23 * 60 * 60 * 1_000 + 57 * 60 * 1_000);
+      expect(missingLeftEdgeRes.readiness.browserChecksPass).toBe(false);
+
+      // 4. Deleting trailing edge 2026-11-26T11:55:00Z (with 25T 12:05 already deleted above)
+      //    leaves [25T 12:10, 26T 11:55) as the longest contiguous stretch -> 23h45m, FAIL
       await pool.query(
         `DELETE FROM realtime_browser_metric_buckets WHERE bucket_start = $1`,
         [new Date('2026-11-26T11:55:00.000Z')]
@@ -212,8 +230,174 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T5 realtime browser metrics (real 
         granularity: '15m'
       });
       expect(missingEdgeRes.coverage.lastBucketStart).toBe('2026-11-26T11:45:00.000Z');
-      expect(missingEdgeRes.coverage.observedDurationMs).toBe(23 * 60 * 60 * 1_000 + 55 * 60 * 1_000);
+      expect(missingEdgeRes.coverage.observedDurationMs).toBe(23 * 60 * 60 * 1_000 + 45 * 60 * 1_000);
       expect(missingEdgeRes.readiness.browserChecksPass).toBe(false);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it('rejects sparse endpoint/mid-window gaps and passes full unaligned 24h windows with auth and filter isolation (PG)', async () => {
+    const pool = new Pool({ connectionString: integrationDatabaseUrl, max: 2 });
+    const ingestClientId = randomUUID();
+    try {
+      await migrateOpsDatabase({
+        query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+          const result = await pool.query(sql, [...parameters] as never[]);
+          return { rows: result.rows as T[] };
+        }
+      });
+      await pool.query('SELECT ensure_realtime_metric_dedup_partitions($1::date)', ['2026-02-04']);
+      await pool.query(`DELETE FROM realtime_browser_metric_buckets`);
+      await pool.query(`DELETE FROM realtime_metric_ingest_dedup`);
+      await pool.query(
+        `INSERT INTO ingest_clients (id, client_name, client_kind, service_name)
+         VALUES ($1, $2, 'browser', 'r08-t5-contiguous-test')`,
+        [ingestClientId, `r08-t5-contig-${randomUUID()}`]
+      );
+
+      const database = createPoolDatabase(pool);
+      const ingestStore = new PostgresIngestStore(database);
+      const insertBucket = async (input: {
+        bucketStart: string;
+        seq: number;
+        roleBucket?: 'teacher' | 'anonymous';
+        authenticatedContext?: boolean;
+        portal?: 'staff' | 'esp';
+      }) => {
+        const ms = Date.parse(input.bucketStart);
+        const epochSec = Math.floor(ms / 1_000);
+        const summary = createRealtimeMetricsSummary(input.bucketStart, {
+          idempotencyKey: `rtm:${epochSec}:0123456789ABCDEFGH:${input.seq}`,
+          portal: input.portal ?? 'staff',
+          roleBucket: input.roleBucket ?? 'teacher'
+        });
+        summary.summary.histograms.eventTouchToQuerySettledMs = {
+          count: 2,
+          sumMs: 20,
+          maxMs: 15,
+          buckets: [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        };
+        const hexFill = input.seq.toString(16).padStart(4, '0');
+        await ingestStore.insertMetricsSummary({
+          receivedAt: new Date(ms + 60_000),
+          ingestClientId,
+          idempotencyKey: summary.idempotencyKey,
+          payloadHash: `${hexFill}`.repeat(16),
+          summary,
+          roleBucket: input.roleBucket ?? 'teacher',
+          authenticatedContext: input.authenticatedContext ?? true
+        });
+      };
+
+      // 1. Two-endpoint sparse buckets across 24h must fail readiness
+      await insertBucket({ bucketStart: '2026-02-03T02:10:00.000Z', seq: 1 });
+      await insertBucket({ bucketStart: '2026-02-04T02:05:00.000Z', seq: 2 });
+
+      const repository = new PostgresRealtimeBrowserMetricsRepository(database);
+      const alignedService = createRealtimeBrowserMetricsService({
+        repository,
+        now: () => new Date('2026-02-04T02:10:00.000Z')
+      });
+      const twoEndpointRes = await alignedService.read({
+        range: '24h',
+        portal: 'staff',
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity: '15m'
+      });
+      expect(twoEndpointRes.coverage.observedDurationMs).toBe(5 * 60 * 1_000);
+      expect(twoEndpointRes.readiness.browserChecksPass).toBe(false);
+
+      // 2. Populate the remaining buckets for full continuous unaligned window [2026-02-03T02:11:30Z, 2026-02-04T02:11:30Z)
+      const fiveMinMs = 5 * 60 * 1_000;
+      let seq = 3;
+      for (
+        let ms = Date.parse('2026-02-03T02:15:00.000Z');
+        ms <= Date.parse('2026-02-04T02:10:00.000Z');
+        ms += fiveMinMs
+      ) {
+        if (ms === Date.parse('2026-02-04T02:05:00.000Z')) continue;
+        await insertBucket({ bucketStart: new Date(ms).toISOString(), seq });
+        seq += 1;
+      }
+
+      const unalignedService = createRealtimeBrowserMetricsService({
+        repository,
+        now: () => new Date('2026-02-04T02:11:30.000Z')
+      });
+      for (const granularity of ['5m', '15m', '1h'] as const) {
+        const unalignedRes = await unalignedService.read({
+          range: '24h',
+          portal: 'staff',
+          roleBucket: 'all',
+          authenticatedOnly: true,
+          granularity
+        });
+        expect(unalignedRes.coverage.observedDurationMs).toBe(24 * 60 * 60 * 1_000);
+        expect(unalignedRes.readiness.browserChecksPass).toBe(true);
+        // series & totals keep strict [from, to) scoping (left-edge 02:10 is not counted in totals)
+        expect(unalignedRes.totals.sampleReports).toBe(288);
+      }
+
+      // Filter isolation: esp portal only has 0 reports -> 0ms coverage
+      const espRes = await unalignedService.read({
+        range: '24h',
+        portal: 'esp',
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity: '15m'
+      });
+      expect(espRes.coverage.observedDurationMs).toBe(0);
+      expect(espRes.readiness.browserChecksPass).toBe(false);
+
+      // 3. Replace left-edge 2026-02-03T02:10 with unauthenticated bucket only:
+      //    authenticatedOnly=true drops to 23h56m30s (FAIL); authenticatedOnly=false passes 24h (PASS).
+      await pool.query(
+        `DELETE FROM realtime_browser_metric_buckets WHERE bucket_start = $1`,
+        [new Date('2026-02-03T02:10:00.000Z')]
+      );
+      await insertBucket({
+        bucketStart: '2026-02-03T02:10:00.000Z',
+        seq: 900,
+        roleBucket: 'anonymous',
+        authenticatedContext: false
+      });
+
+      const unauthLeftAuthOnly = await unalignedService.read({
+        range: '24h',
+        portal: 'staff',
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity: '15m'
+      });
+      expect(unauthLeftAuthOnly.coverage.observedDurationMs).toBe(24 * 60 * 60 * 1_000 - 210_000);
+      expect(unauthLeftAuthOnly.readiness.browserChecksPass).toBe(false);
+
+      const unauthLeftAll = await unalignedService.read({
+        range: '24h',
+        portal: 'staff',
+        roleBucket: 'all',
+        authenticatedOnly: false,
+        granularity: '15m'
+      });
+      expect(unauthLeftAll.coverage.observedDurationMs).toBe(24 * 60 * 60 * 1_000);
+      expect(unauthLeftAll.readiness.browserChecksPass).toBe(true);
+
+      // 4. Short mid-window 5m gap fails even on 7d range
+      await pool.query(
+        `DELETE FROM realtime_browser_metric_buckets WHERE bucket_start = $1`,
+        [new Date('2026-02-03T14:00:00.000Z')]
+      );
+      const midGapRes = await unalignedService.read({
+        range: '7d',
+        portal: 'staff',
+        roleBucket: 'all',
+        authenticatedOnly: false,
+        granularity: '1h'
+      });
+      expect(midGapRes.coverage.observedDurationMs).toBeLessThan(24 * 60 * 60 * 1_000);
+      expect(midGapRes.readiness.browserChecksPass).toBe(false);
     } finally {
       await pool.end();
     }

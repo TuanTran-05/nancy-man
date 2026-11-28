@@ -30,7 +30,13 @@ export type RealtimeBrowserMetricsRepositoryInput = {
   roleBucket: 'all' | RealtimeMetricsRoleBucket;
 };
 
+export type RealtimeBrowserMetricsCoverageBucket = {
+  bucketStart: string;
+  authenticatedContext: boolean;
+};
+
 export type RealtimeBrowserMetricsRepositoryResult = {
   buckets: RealtimeBrowserMetricsBucket[];
+  coverageBuckets?: RealtimeBrowserMetricsCoverageBucket[];
   realtimeIssueCount: number;
 };

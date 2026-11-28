@@ -4,7 +4,9 @@ import { realtimeMetricCounterFields, realtimeMetricHistogramFields } from '../i
 import type { RealtimeMetricsRoleBucket } from '../ingest/realtimeMetricsSummary.js';
 import type {
   RealtimeBrowserMetricsBucket,
+  RealtimeBrowserMetricsCoverageBucket,
   RealtimeBrowserMetricsRepositoryInput,
+  RealtimeBrowserMetricsRepositoryResult,
   RealtimeMetricCounters,
   RealtimeMetricHistograms
 } from './realtimeBrowserMetricsTypes.js';
@@ -67,7 +69,7 @@ export type RealtimeBrowserMetricsFilters = z.infer<typeof realtimeBrowserMetric
 export type RealtimeBrowserMetricsRepository = {
   read: (
     input: RealtimeBrowserMetricsRepositoryInput
-  ) => Promise<{ buckets: RealtimeBrowserMetricsBucket[]; realtimeIssueCount: number }>;
+  ) => Promise<RealtimeBrowserMetricsRepositoryResult>;
 };
 
 export type RealtimeMetricPercentiles = Record<
@@ -272,8 +274,74 @@ function groupBy<T>(items: readonly T[], keyOf: (item: T) => string): Map<string
   return groups;
 }
 
+type CoverageInterval = {
+  startMs: number;
+  endMs: number;
+};
+
+function clampCoverageInterval(
+  startMs: number,
+  endMs: number,
+  fromMs: number,
+  toMs: number
+): CoverageInterval | null {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
+  const clampedStartMs = Math.max(fromMs, startMs);
+  const clampedEndMs = Math.min(toMs, endMs);
+  return clampedEndMs > clampedStartMs ? { startMs: clampedStartMs, endMs: clampedEndMs } : null;
+}
+
+function collectCoverageIntervals(
+  buckets: readonly RealtimeBrowserMetricsBucket[],
+  coverageBuckets: readonly RealtimeBrowserMetricsCoverageBucket[] | undefined,
+  authenticatedOnly: boolean,
+  fromMs: number,
+  toMs: number
+): CoverageInterval[] {
+  const intervals: CoverageInterval[] = [];
+  if (coverageBuckets !== undefined) {
+    for (const entry of coverageBuckets) {
+      if (authenticatedOnly && !entry.authenticatedContext) continue;
+      const startMs = Date.parse(entry.bucketStart);
+      const interval = clampCoverageInterval(startMs, startMs + rawBucketDurationMs, fromMs, toMs);
+      if (interval) intervals.push(interval);
+    }
+    return intervals;
+  }
+  // Fallback for synthetic unit mocks without explicit raw coverageBuckets: never bridge across bucket gaps.
+  for (const bucket of buckets) {
+    const rawFirstMs = Date.parse(bucket.rawFirstBucketStart ?? bucket.bucketStart);
+    const rawLastMs = Date.parse(bucket.rawLastBucketStart ?? bucket.bucketStart);
+    const interval = clampCoverageInterval(rawFirstMs, rawLastMs + rawBucketDurationMs, fromMs, toMs);
+    if (interval) intervals.push(interval);
+  }
+  return intervals;
+}
+
+function longestContiguousDurationMs(intervals: CoverageInterval[]): number {
+  if (intervals.length === 0) return 0;
+  intervals.sort((left, right) => left.startMs - right.startMs || left.endMs - right.endMs);
+  let maxDurationMs = 0;
+  let currentStartMs = intervals[0]!.startMs;
+  let currentEndMs = intervals[0]!.endMs;
+
+  for (let index = 1; index < intervals.length; index += 1) {
+    const next = intervals[index]!;
+    if (next.startMs <= currentEndMs) {
+      if (next.endMs > currentEndMs) currentEndMs = next.endMs;
+      continue;
+    }
+    maxDurationMs = Math.max(maxDurationMs, currentEndMs - currentStartMs);
+    currentStartMs = next.startMs;
+    currentEndMs = next.endMs;
+  }
+  return Math.max(maxDurationMs, currentEndMs - currentStartMs);
+}
+
 function computeCoverage(
   buckets: readonly RealtimeBrowserMetricsBucket[],
+  coverageBuckets: readonly RealtimeBrowserMetricsCoverageBucket[] | undefined,
+  authenticatedOnly: boolean,
   from: Date,
   to: Date
 ): RealtimeBrowserMetricsResponse['coverage'] {
@@ -281,28 +349,12 @@ function computeCoverage(
   const toMs = to.getTime();
   let minBucketStartMs = Number.POSITIVE_INFINITY;
   let maxBucketStartMs = Number.NEGATIVE_INFINITY;
-  let minRawStartMs = Number.POSITIVE_INFINITY;
-  let maxRawEndMs = Number.NEGATIVE_INFINITY;
 
   for (const bucket of buckets) {
     const bucketStartMs = Date.parse(bucket.bucketStart);
-    if (Number.isFinite(bucketStartMs)) {
-      if (bucketStartMs < minBucketStartMs) minBucketStartMs = bucketStartMs;
-      if (bucketStartMs > maxBucketStartMs) maxBucketStartMs = bucketStartMs;
-    }
-
-    const rawFirstMs = Date.parse(bucket.rawFirstBucketStart ?? bucket.bucketStart);
-    const rawLastMs = Date.parse(bucket.rawLastBucketStart ?? bucket.bucketStart);
-    if (!Number.isFinite(rawFirstMs) || !Number.isFinite(rawLastMs)) continue;
-
-    // Clamp each raw 5m span to [from, to] so partial aggregated bins or
-    // boundary-clipped buckets never inflate observed coverage.
-    const effectiveStartMs = Math.max(fromMs, rawFirstMs);
-    const effectiveEndMs = Math.min(toMs, rawLastMs + rawBucketDurationMs);
-    if (effectiveEndMs <= effectiveStartMs) continue;
-
-    if (effectiveStartMs < minRawStartMs) minRawStartMs = effectiveStartMs;
-    if (effectiveEndMs > maxRawEndMs) maxRawEndMs = effectiveEndMs;
+    if (!Number.isFinite(bucketStartMs)) continue;
+    if (bucketStartMs < minBucketStartMs) minBucketStartMs = bucketStartMs;
+    if (bucketStartMs > maxBucketStartMs) maxBucketStartMs = bucketStartMs;
   }
 
   const firstBucketStart = Number.isFinite(minBucketStartMs)
@@ -311,10 +363,14 @@ function computeCoverage(
   const lastBucketStart = Number.isFinite(maxBucketStartMs)
     ? new Date(maxBucketStartMs).toISOString()
     : null;
-  const observedDurationMs =
-    Number.isFinite(minRawStartMs) && Number.isFinite(maxRawEndMs)
-      ? Math.max(0, maxRawEndMs - minRawStartMs)
-      : 0;
+  const intervals = collectCoverageIntervals(
+    buckets,
+    coverageBuckets,
+    authenticatedOnly,
+    fromMs,
+    toMs
+  );
+  const observedDurationMs = longestContiguousDurationMs(intervals);
 
   return { firstBucketStart, lastBucketStart, observedDurationMs };
 }
@@ -369,7 +425,13 @@ export function createRealtimeBrowserMetricsService(input: {
           left.releaseSha.localeCompare(right.releaseSha) || left.roleBucket.localeCompare(right.roleBucket)
         );
 
-      const coverage = computeCoverage(selectedBuckets, from, to);
+      const coverage = computeCoverage(
+        selectedBuckets,
+        result.coverageBuckets,
+        filters.authenticatedOnly,
+        from,
+        to
+      );
       const rates = rateValues(totals.counters);
       const browserFreshnessP95Ms = totals.percentiles.eventTouchToQuerySettledMs.p95Ms;
       const browserChecksPass =

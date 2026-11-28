@@ -1,6 +1,7 @@
 import { realtimeMetricCounterFields, realtimeMetricHistogramFields } from '../ingest/realtimeMetricsSqlFields.js';
 import type {
   RealtimeBrowserMetricsBucket,
+  RealtimeBrowserMetricsCoverageBucket,
   RealtimeBrowserMetricsRepositoryInput,
   RealtimeBrowserMetricsRepositoryResult,
   RealtimeMetricCounters,
@@ -22,6 +23,11 @@ type MetricQueryRow = Record<string, unknown> & {
   v2_bundle_enabled: boolean;
   authenticated_context: boolean;
   sample_reports: string | number;
+};
+
+type CoverageQueryRow = {
+  bucket_start: Date | string;
+  authenticated_context: boolean;
 };
 
 function integer(value: unknown, field: string): number {
@@ -98,6 +104,17 @@ function mapMetricRow(row: MetricQueryRow): RealtimeBrowserMetricsBucket {
   };
 }
 
+function mapCoverageBucketRow(row: CoverageQueryRow): RealtimeBrowserMetricsCoverageBucket {
+  const bucketStart = parseTimestamp(
+    row.bucket_start,
+    'Invalid realtime browser metrics coverage bucket timestamp'
+  );
+  return {
+    bucketStart: bucketStart.toISOString(),
+    authenticatedContext: Boolean(row.authenticated_context)
+  };
+}
+
 function metricsSelectColumns(): string[] {
   const counters = realtimeMetricCounterFields.map(({ column }) => `SUM(${column}) AS ${column}`);
   const histograms = realtimeMetricHistogramFields.flatMap(({ column }) => [
@@ -140,6 +157,19 @@ export class PostgresRealtimeBrowserMetricsRepository {
       GROUP BY 1, 2, 3, 4, 5, 6, 7
       ORDER BY 1, 2, 3, 4, 5, 6, 7
     `;
+    const coverageSql = `
+      SELECT DISTINCT
+        bucket_start,
+        authenticated_context
+      FROM realtime_browser_metric_buckets
+      WHERE bucket_start > ($1::timestamptz - interval '5 minutes')
+        AND bucket_start < $2
+        AND sample_reports > 0
+        AND ($3::text = 'all' OR portal = $3)
+        AND ($4::text IS NULL OR release_sha = $4::char(40))
+        AND ($5::text = 'all' OR role_bucket = $5)
+      ORDER BY bucket_start, authenticated_context
+    `;
     const issueSql = `
       SELECT COUNT(*) AS count
       FROM error_issues
@@ -148,6 +178,13 @@ export class PostgresRealtimeBrowserMetricsRepository {
         AND last_seen_at >= $1
         AND last_seen_at < $2
     `;
+    const filterParameters = [
+      input.from,
+      input.to,
+      input.portal,
+      input.release ?? null,
+      input.roleBucket
+    ];
     const parameters = [
       input.from,
       input.to,
@@ -156,12 +193,14 @@ export class PostgresRealtimeBrowserMetricsRepository {
       input.release ?? null,
       input.roleBucket
     ];
-    const [metrics, issues] = await Promise.all([
+    const [metrics, coverage, issues] = await Promise.all([
       this.database.query<MetricQueryRow>(metricSql, parameters),
+      this.database.query<CoverageQueryRow>(coverageSql, filterParameters),
       this.database.query<{ count: string | number }>(issueSql, [input.from, input.to])
     ]);
     return {
       buckets: metrics.rows.map(mapMetricRow),
+      coverageBuckets: coverage.rows.map(mapCoverageBucketRow),
       realtimeIssueCount: integer(issues.rows[0]?.count ?? 0, 'realtime_issue_count')
     };
   }

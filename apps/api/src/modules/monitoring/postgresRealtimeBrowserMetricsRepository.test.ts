@@ -39,9 +39,18 @@ describe('PostgreSQL realtime browser metrics repository', () => {
     const repository = new PostgresRealtimeBrowserMetricsRepository({
       query: async <T>(sql: string, parameters?: readonly unknown[]) => {
         calls.push({ sql, parameters });
-        return {
-          rows: (sql.includes('COUNT(*)') ? [{ count: '3' }] : [buildQueryRow()]) as T[]
-        };
+        if (sql.includes('COUNT(*)')) {
+          return { rows: [{ count: '3' }] as T[] };
+        }
+        if (sql.includes('SELECT DISTINCT')) {
+          return {
+            rows: [
+              { bucket_start: new Date('2026-11-26T11:45:00.000Z'), authenticated_context: true },
+              { bucket_start: new Date('2026-11-26T11:50:00.000Z'), authenticated_context: true }
+            ] as T[]
+          };
+        }
+        return { rows: [buildQueryRow()] as T[] };
       }
     });
 
@@ -54,7 +63,8 @@ describe('PostgreSQL realtime browser metrics repository', () => {
       roleBucket: 'teacher'
     });
 
-    const metricQuery = calls.find(({ sql }) => sql.includes('FROM realtime_browser_metric_buckets'));
+    const metricQuery = calls.find(({ sql }) => sql.includes('date_bin($3::interval'));
+    const coverageQuery = calls.find(({ sql }) => sql.includes('SELECT DISTINCT'));
     const issueQuery = calls.find(({ sql }) => sql.includes('FROM error_issues'));
     expect(metricQuery?.sql).toContain('date_bin($3::interval');
     expect(metricQuery?.sql).toContain('MIN(bucket_start) AS raw_first_bucket_start');
@@ -74,9 +84,23 @@ describe('PostgreSQL realtime browser metrics repository', () => {
       'a'.repeat(40),
       'teacher'
     ]);
+    expect(coverageQuery?.sql).toContain("bucket_start > ($1::timestamptz - interval '5 minutes')");
+    expect(coverageQuery?.sql).toContain('AND bucket_start < $2');
+    expect(coverageQuery?.sql).toContain('AND sample_reports > 0');
+    expect(coverageQuery?.parameters).toEqual([
+      new Date('2026-11-25T12:00:00.000Z'),
+      new Date('2026-11-26T12:00:00.000Z'),
+      'all',
+      'a'.repeat(40),
+      'teacher'
+    ]);
     expect(issueQuery?.sql).toContain("source = 'browser'");
     expect(issueQuery?.sql).toContain("left(error_code, 9) = 'REALTIME_'");
     expect(result.realtimeIssueCount).toBe(3);
+    expect(result.coverageBuckets).toEqual([
+      { bucketStart: '2026-11-26T11:45:00.000Z', authenticatedContext: true },
+      { bucketStart: '2026-11-26T11:50:00.000Z', authenticatedContext: true }
+    ]);
     expect(result.buckets).toHaveLength(1);
     expect(result.buckets[0]).toMatchObject({
       bucketStart: '2026-11-26T11:45:00.000Z',

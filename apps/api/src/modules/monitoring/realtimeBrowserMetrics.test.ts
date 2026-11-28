@@ -98,6 +98,13 @@ function aggregateFiveMinuteBuckets(
     });
 }
 
+function toCoverageBuckets(
+  rawStarts: readonly string[],
+  authenticatedContext = true
+): Array<{ bucketStart: string; authenticatedContext: boolean }> {
+  return rawStarts.map((bucketStart) => ({ bucketStart, authenticatedContext }));
+}
+
 describe('realtime browser metrics calculations', () => {
   it('interpolates percentile ranks within the matching finite and overflow buckets', () => {
     expect(
@@ -361,8 +368,8 @@ describe('realtime browser metrics calculations', () => {
   });
 
   it('clamps boundary-clipped buckets to query [from, to] across supported ranges and granularities', async () => {
-    // Query window [25T 12:07, 26T 12:07): raw buckets inside [from, to) are 25T 12:10 .. 26T 12:05
-    // 26T 12:05 is cut at to = 12:07, so observed coverage is 23h57m (< 24h)
+    // Query window [25T 12:07, 26T 12:07): without left-edge 25T 12:05 bucket,
+    // coverage starts at 12:10 and clips 26T 12:05 at 12:07 -> 23h57m (< 24h)
     const clipped24hRaw = buildRawFiveMinuteStarts(
       '2026-11-25T12:07:00.000Z',
       '2026-11-26T12:07:00.000Z'
@@ -370,7 +377,13 @@ describe('realtime browser metrics calculations', () => {
     for (const granularity of ['5m', '15m', '1h'] as const) {
       const buckets = aggregateFiveMinuteBuckets(clipped24hRaw, granularity);
       const service = createRealtimeBrowserMetricsService({
-        repository: { read: async () => ({ buckets, realtimeIssueCount: 0 }) },
+        repository: {
+          read: async () => ({
+            buckets,
+            coverageBuckets: toCoverageBuckets(clipped24hRaw),
+            realtimeIssueCount: 0
+          })
+        },
         now: () => new Date('2026-11-26T12:07:00.000Z')
       });
       const result = await service.read({
@@ -384,11 +397,17 @@ describe('realtime browser metrics calculations', () => {
       expect(result.readiness.browserChecksPass).toBe(false);
     }
 
-    // Single raw 5m bucket at 12:00 clipped by to = 12:02 in 1h range at 15m/1h granularity -> 2m
+    // Single raw 5m bucket at 12:00 clipped by to = 12:02 in 1h range at 5m/15m/1h granularity -> 2m
     for (const granularity of ['5m', '15m', '1h'] as const) {
       const singleClipped = aggregateFiveMinuteBuckets(['2026-11-26T12:00:00.000Z'], granularity);
       const service = createRealtimeBrowserMetricsService({
-        repository: { read: async () => ({ buckets: singleClipped, realtimeIssueCount: 0 }) },
+        repository: {
+          read: async () => ({
+            buckets: singleClipped,
+            coverageBuckets: toCoverageBuckets(['2026-11-26T12:00:00.000Z']),
+            realtimeIssueCount: 0
+          })
+        },
         now: () => new Date('2026-11-26T12:02:00.000Z')
       });
       const result = await service.read({
@@ -402,13 +421,17 @@ describe('realtime browser metrics calculations', () => {
       expect(result.readiness.browserChecksPass).toBe(false);
     }
 
-    // Full 1h range at 1h granularity gives 1h (not 0), fails 24h gate; 7d and 30d at 1h pass
-    const full1hBuckets = aggregateFiveMinuteBuckets(
-      buildRawFiveMinuteStarts('2026-11-26T11:00:00.000Z', '2026-11-26T12:00:00.000Z'),
-      '1h'
-    );
+    // Full 1h range at 1h granularity gives 1h, fails 24h gate
+    const full1hRaw = buildRawFiveMinuteStarts('2026-11-26T11:00:00.000Z', '2026-11-26T12:00:00.000Z');
+    const full1hBuckets = aggregateFiveMinuteBuckets(full1hRaw, '1h');
     const service1h = createRealtimeBrowserMetricsService({
-      repository: { read: async () => ({ buckets: full1hBuckets, realtimeIssueCount: 0 }) },
+      repository: {
+        read: async () => ({
+          buckets: full1hBuckets,
+          coverageBuckets: toCoverageBuckets(full1hRaw),
+          realtimeIssueCount: 0
+        })
+      },
       now: () => new Date('2026-11-26T12:00:00.000Z')
     });
     const res1h = await service1h.read({
@@ -420,38 +443,179 @@ describe('realtime browser metrics calculations', () => {
     });
     expect(res1h.coverage.observedDurationMs).toBe(60 * 60 * 1_000);
     expect(res1h.readiness.browserChecksPass).toBe(false);
+  });
 
-    for (const [range, days] of [
-      ['7d', 7],
-      ['30d', 30]
-    ] as const) {
-      const fromIso = new Date(Date.parse('2026-11-26T12:00:00.000Z') - days * 86_400_000).toISOString();
-      const rangeBuckets = [
-        bucket({
-          bucketStart: fromIso,
-          rawFirstBucketStart: fromIso,
-          rawLastBucketStart: fromIso,
-          eventTouchToQuerySettledMs: passingLatency
-        }),
-        bucket({
-          bucketStart: '2026-11-26T11:00:00.000Z',
-          rawFirstBucketStart: '2026-11-26T11:00:00.000Z',
-          rawLastBucketStart: '2026-11-26T11:55:00.000Z'
-        })
-      ];
-      const rangeService = createRealtimeBrowserMetricsService({
-        repository: { read: async () => ({ buckets: rangeBuckets, realtimeIssueCount: 0 }) },
-        now: () => new Date('2026-11-26T12:00:00.000Z')
+  it('requires contiguous 5m coverage without bridging endpoint or mid-window gaps', async () => {
+    // 1. Two-endpoint sparse data across [2026-02-03T02:10, 2026-02-04T02:10) -> only 5m contiguous, FAIL
+    const endpointStarts = ['2026-02-03T02:10:00.000Z', '2026-02-04T02:05:00.000Z'];
+    for (const granularity of ['5m', '15m', '1h'] as const) {
+      const buckets = aggregateFiveMinuteBuckets(endpointStarts, granularity);
+      const service = createRealtimeBrowserMetricsService({
+        repository: {
+          read: async () => ({
+            buckets,
+            coverageBuckets: toCoverageBuckets(endpointStarts),
+            realtimeIssueCount: 0
+          })
+        },
+        now: () => new Date('2026-02-04T02:10:00.000Z')
       });
-      const rangeRes = await rangeService.read({
+      const result = await service.read({
+        range: '24h',
+        portal: 'staff',
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity
+      });
+      expect(result.coverage.observedDurationMs).toBe(5 * 60 * 1_000);
+      expect(result.readiness.browserChecksPass).toBe(false);
+    }
+
+    // 2. Single 5m gap inside an otherwise full 24h window splits coverage into 12h + 11h55m -> FAIL
+    const full24h = buildRawFiveMinuteStarts('2026-02-03T02:10:00.000Z', '2026-02-04T02:10:00.000Z');
+    const withMiddleGap = [...full24h.slice(0, 144), ...full24h.slice(145)];
+    for (const granularity of ['5m', '15m', '1h'] as const) {
+      const buckets = aggregateFiveMinuteBuckets(withMiddleGap, granularity);
+      const service = createRealtimeBrowserMetricsService({
+        repository: {
+          read: async () => ({
+            buckets,
+            coverageBuckets: toCoverageBuckets(withMiddleGap),
+            realtimeIssueCount: 0
+          })
+        },
+        now: () => new Date('2026-02-04T02:10:00.000Z')
+      });
+      const result = await service.read({
+        range: '24h',
+        portal: 'staff',
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity
+      });
+      expect(result.coverage.observedDurationMs).toBe(12 * 60 * 60 * 1_000);
+      expect(result.readiness.browserChecksPass).toBe(false);
+    }
+
+    // 3. 7d / 30d with sparse endpoints (two 12h runs separated by a gap) still fails;
+    //    only a contiguous >= 24h stretch passes.
+    const twoTwelveHourRuns = [
+      ...buildRawFiveMinuteStarts('2026-01-29T00:00:00.000Z', '2026-01-29T12:00:00.000Z'),
+      ...buildRawFiveMinuteStarts('2026-02-03T12:00:00.000Z', '2026-02-04T00:00:00.000Z')
+    ];
+    for (const range of ['7d', '30d'] as const) {
+      const splitService = createRealtimeBrowserMetricsService({
+        repository: {
+          read: async () => ({
+            buckets: aggregateFiveMinuteBuckets(twoTwelveHourRuns, '1h'),
+            coverageBuckets: toCoverageBuckets(twoTwelveHourRuns),
+            realtimeIssueCount: 0
+          })
+        },
+        now: () => new Date('2026-02-04T02:10:00.000Z')
+      });
+      const splitResult = await splitService.read({
         range,
         portal: 'staff',
         roleBucket: 'all',
         authenticatedOnly: true,
         granularity: '1h'
       });
-      expect(rangeRes.coverage.observedDurationMs).toBe(days * 86_400_000);
-      expect(rangeRes.readiness.browserChecksPass).toBe(true);
+      expect(splitResult.coverage.observedDurationMs).toBe(12 * 60 * 60 * 1_000);
+      expect(splitResult.readiness.browserChecksPass).toBe(false);
+
+      const continuous24hPlusGap = [
+        '2026-01-29T00:00:00.000Z',
+        ...buildRawFiveMinuteStarts('2026-02-03T02:10:00.000Z', '2026-02-04T02:10:00.000Z')
+      ];
+      const passService = createRealtimeBrowserMetricsService({
+        repository: {
+          read: async () => ({
+            buckets: aggregateFiveMinuteBuckets(continuous24hPlusGap, '1h'),
+            coverageBuckets: toCoverageBuckets(continuous24hPlusGap),
+            realtimeIssueCount: 0
+          })
+        },
+        now: () => new Date('2026-02-04T02:10:00.000Z')
+      });
+      const passResult = await passService.read({
+        range,
+        portal: 'staff',
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity: '1h'
+      });
+      expect(passResult.coverage.observedDurationMs).toBe(24 * 60 * 60 * 1_000);
+      expect(passResult.readiness.browserChecksPass).toBe(true);
     }
+  });
+
+  it('counts left-boundary overlapping 5m bucket for unaligned 24h windows while keeping series/totals scoped to [from, to)', async () => {
+    const windowFromIso = '2026-02-03T02:11:30.000Z';
+    const windowToIso = '2026-02-04T02:11:30.000Z';
+    const leftEdgeBucket = '2026-02-03T02:10:00.000Z';
+    const interiorStarts = buildRawFiveMinuteStarts(windowFromIso, windowToIso); // 02:15 .. next day 02:10
+    const allCoverageStarts = [leftEdgeBucket, ...interiorStarts];
+
+    for (const granularity of ['5m', '15m', '1h'] as const) {
+      const seriesBuckets = aggregateFiveMinuteBuckets(interiorStarts, granularity);
+      const service = createRealtimeBrowserMetricsService({
+        repository: {
+          read: async () => ({
+            buckets: seriesBuckets,
+            coverageBuckets: toCoverageBuckets(allCoverageStarts, true),
+            realtimeIssueCount: 0
+          })
+        },
+        now: () => new Date(windowToIso)
+      });
+
+      const result = await service.read({
+        range: '24h',
+        portal: 'staff',
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity
+      });
+
+      expect(result.coverage.observedDurationMs).toBe(24 * 60 * 60 * 1_000);
+      expect(result.readiness.browserChecksPass).toBe(true);
+      expect(result.totals.sampleReports).toBe(seriesBuckets.length);
+    }
+
+    // Left-edge bucket with only unauthenticated context must not satisfy authenticatedOnly=true
+    const unauthLeftService = createRealtimeBrowserMetricsService({
+      repository: {
+        read: async () => ({
+          buckets: aggregateFiveMinuteBuckets(interiorStarts, '15m'),
+          coverageBuckets: [
+            { bucketStart: leftEdgeBucket, authenticatedContext: false },
+            ...toCoverageBuckets(interiorStarts, true)
+          ],
+          realtimeIssueCount: 0
+        })
+      },
+      now: () => new Date(windowToIso)
+    });
+
+    const authOnlyRes = await unauthLeftService.read({
+      range: '24h',
+      portal: 'staff',
+      roleBucket: 'all',
+      authenticatedOnly: true,
+      granularity: '15m'
+    });
+    expect(authOnlyRes.coverage.observedDurationMs).toBe(24 * 60 * 60 * 1_000 - 210_000);
+    expect(authOnlyRes.readiness.browserChecksPass).toBe(false);
+
+    const allContextsRes = await unauthLeftService.read({
+      range: '24h',
+      portal: 'staff',
+      roleBucket: 'all',
+      authenticatedOnly: false,
+      granularity: '15m'
+    });
+    expect(allContextsRes.coverage.observedDurationMs).toBe(24 * 60 * 60 * 1_000);
+    expect(allContextsRes.readiness.browserChecksPass).toBe(true);
   });
 });
