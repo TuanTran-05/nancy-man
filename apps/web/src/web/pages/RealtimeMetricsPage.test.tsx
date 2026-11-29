@@ -353,4 +353,152 @@ describe('RealtimeMetricsPage', () => {
     expect(screen.getByText('Release SHA phải gồm đúng 40 ký tự hex thường.')).toBeInTheDocument();
     expect(calls).toHaveLength(1);
   });
+
+  it('aborts superseded filter requests and ignores delayed out-of-order responses so the latest filter wins', async () => {
+    function createDeferred<T>() {
+      let resolve!: (value: T) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    const requests: Array<{
+      url: string;
+      signal: AbortSignal | null | undefined;
+      deferred: ReturnType<typeof createDeferred<Response>>;
+    }> = [];
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const deferred = createDeferred<Response>();
+      requests.push({ url: String(input), signal: init?.signal, deferred });
+      return deferred.promise;
+    }) as typeof fetch;
+
+    const user = userEvent.setup();
+    render(<RealtimeMetricsPage session={baseSession} onUnauthorized={vi.fn()} />);
+
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].url).toContain('portal=staff');
+
+    // Switch filter before the first request finishes.
+    await user.selectOptions(screen.getByLabelText('Portal'), 'esp');
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1].url).toContain('portal=esp');
+    expect(requests[0].signal?.aborted).toBe(true);
+    expect(requests[1].signal?.aborted).toBe(false);
+
+    // Even if the older request rejects late with AbortError while the newer one is pending,
+    // loading must remain active and no error banner may be shown.
+    requests[0].deferred.reject(new DOMException('The operation was aborted.', 'AbortError'));
+    await Promise.resolve();
+    expect(screen.getByRole('button', { name: 'Đang tải…' })).toBeDisabled();
+    expect(screen.queryByText('Không thể tải số liệu realtime browser.')).not.toBeInTheDocument();
+
+    // Newer filter response arrives first.
+    const newerPayload = makeResponse({
+      filters: {
+        range: '24h',
+        portal: 'esp',
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity: '15m'
+      },
+      readiness: {
+        title: 'Browser Telemetry Readiness (Một phần Gate Promote — §11)',
+        notice: 'Browser checks PASS ≠ đủ điều kiện promote `v2-primary`',
+        browserChecksPass: true,
+        browserFreshnessP95Ms: 120,
+        subscriptionPosts413429Rate: 0.0001,
+        otherRealtimeHttp429Rate: 0.0001,
+        browserHttp5xx: 0,
+        realtimeIssueCount: 0
+      }
+    });
+    requests[1].deferred.resolve(
+      new Response(JSON.stringify(newerPayload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    );
+
+    expect(await screen.findByText('PASS (Phần Browser)')).toBeInTheDocument();
+    expect(screen.getByTestId('browser-freshness-p95')).toHaveTextContent('120 ms');
+
+    // Now switch to a third filter and simulate the older request resolving late with stale data
+    // (as if transport ignored AbortSignal): the newer metrics must still win.
+    await user.selectOptions(screen.getByLabelText('Khoảng thời gian'), '7d');
+    await waitFor(() => expect(requests).toHaveLength(3));
+    expect(requests[2].url).toContain('range=7d&portal=esp');
+
+    await user.selectOptions(screen.getByLabelText('Khoảng thời gian'), '1h');
+    await waitFor(() => expect(requests).toHaveLength(4));
+    expect(requests[3].url).toContain('range=1h&portal=esp');
+    expect(requests[2].signal?.aborted).toBe(true);
+
+    const latestPayload = makeResponse({
+      filters: {
+        range: '1h',
+        portal: 'esp',
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity: '5m'
+      },
+      readiness: {
+        title: 'Browser Telemetry Readiness (Một phần Gate Promote — §11)',
+        notice: 'Browser checks PASS ≠ đủ điều kiện promote `v2-primary`',
+        browserChecksPass: true,
+        browserFreshnessP95Ms: 240,
+        subscriptionPosts413429Rate: 0.0002,
+        otherRealtimeHttp429Rate: 0.0001,
+        browserHttp5xx: 0,
+        realtimeIssueCount: 0
+      }
+    });
+    requests[3].deferred.resolve(
+      new Response(JSON.stringify(latestPayload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId('browser-freshness-p95')).toHaveTextContent('240 ms')
+    );
+
+    const stalePayload = makeResponse({
+      filters: {
+        range: '7d',
+        portal: 'esp',
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity: '1h'
+      },
+      readiness: {
+        title: 'Browser Telemetry Readiness (Một phần Gate Promote — §11)',
+        notice: 'Browser checks PASS ≠ đủ điều kiện promote `v2-primary`',
+        browserChecksPass: false,
+        browserFreshnessP95Ms: 1999,
+        subscriptionPosts413429Rate: 0.05,
+        otherRealtimeHttp429Rate: 0.02,
+        browserHttp5xx: 44,
+        realtimeIssueCount: 12
+      }
+    });
+    requests[2].deferred.resolve(
+      new Response(JSON.stringify(stalePayload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(screen.getByTestId('browser-freshness-p95')).toHaveTextContent('240 ms');
+    expect(screen.getByText('PASS (Phần Browser)')).toBeInTheDocument();
+    expect(screen.getByTestId('browser-http-5xx-total')).toHaveTextContent('0');
+    expect(screen.getByRole('button', { name: 'Làm mới' })).toBeEnabled();
+  });
 });

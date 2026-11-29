@@ -546,7 +546,10 @@ export interface RealtimeBrowserMetricsQuery {
   granularity?: RealtimeBrowserMetricsFilters['granularity'];
 }
 
-export const getRealtimeBrowserMetrics = (query: RealtimeBrowserMetricsQuery) => {
+export const getRealtimeBrowserMetrics = (
+  query: RealtimeBrowserMetricsQuery,
+  init: RequestInit = {}
+) => {
   const params = new URLSearchParams({
     range: query.range,
     portal: query.portal,
@@ -556,6 +559,7 @@ export const getRealtimeBrowserMetrics = (query: RealtimeBrowserMetricsQuery) =>
   if (query.release) params.set('release', query.release);
   if (query.granularity) params.set('granularity', query.granularity);
   return request<RealtimeBrowserMetricsResponse>(
-    `/api/v1/monitoring/realtime-browser?${params.toString()}`
+    `/api/v1/monitoring/realtime-browser?${params.toString()}`,
+    init
   );
 };

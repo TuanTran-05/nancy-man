@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   getRealtimeBrowserMetrics,
   type RealtimeBrowserMetricsFilters,
@@ -81,12 +81,41 @@ export function RealtimeMetricsPage({
   const [data, setData] = useState<RealtimeBrowserMetricsResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const latestRequestIdRef = useRef(0);
+  const activeAbortControllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      latestRequestIdRef.current += 1;
+      activeAbortControllerRef.current?.abort();
+      activeAbortControllerRef.current = null;
+    };
+  }, []);
 
   const trimmedRelease = releaseInput.trim().toLowerCase();
   const releaseValid = trimmedRelease === '' || releaseShaPattern.test(trimmedRelease);
 
+  const cancelActiveRequest = useCallback(() => {
+    latestRequestIdRef.current += 1;
+    activeAbortControllerRef.current?.abort();
+    activeAbortControllerRef.current = null;
+  }, []);
+
   const refresh = useCallback(async () => {
-    if (!releaseValid) return;
+    if (!releaseValid) {
+      cancelActiveRequest();
+      setLoading(false);
+      return;
+    }
+
+    cancelActiveRequest();
+    const controller = new AbortController();
+    activeAbortControllerRef.current = controller;
+    const requestId = latestRequestIdRef.current;
+
     setLoading(true);
     setErrorMessage(null);
     const query: RealtimeBrowserMetricsQuery = {
@@ -97,7 +126,14 @@ export function RealtimeMetricsPage({
       ...(trimmedRelease ? { release: trimmedRelease } : {})
     };
     try {
-      const response = await getRealtimeBrowserMetrics(query);
+      const response = await getRealtimeBrowserMetrics(query, { signal: controller.signal });
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        requestId !== latestRequestIdRef.current
+      ) {
+        return;
+      }
       setData(response);
     } catch (error) {
       void captureBrowserException(error, {
@@ -105,6 +141,13 @@ export function RealtimeMetricsPage({
         source: 'browser',
         route: () => globalThis.location?.pathname
       });
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        requestId !== latestRequestIdRef.current
+      ) {
+        return;
+      }
       const status = (error as { status?: number }).status;
       if (
         status === 401 ||
@@ -116,17 +159,34 @@ export function RealtimeMetricsPage({
       }
       setErrorMessage('Không thể tải số liệu realtime browser.');
     } finally {
-      setLoading(false);
+      if (mountedRef.current && requestId === latestRequestIdRef.current) {
+        if (activeAbortControllerRef.current === controller) {
+          activeAbortControllerRef.current = null;
+        }
+        setLoading(false);
+      }
     }
-  }, [authenticatedOnly, onUnauthorized, portal, range, releaseValid, roleBucket, trimmedRelease]);
+  }, [
+    authenticatedOnly,
+    cancelActiveRequest,
+    onUnauthorized,
+    portal,
+    range,
+    releaseValid,
+    roleBucket,
+    trimmedRelease
+  ]);
 
   useEffect(() => {
     void refresh();
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') void refresh();
     }, 30_000);
-    return () => window.clearInterval(timer);
-  }, [refresh]);
+    return () => {
+      window.clearInterval(timer);
+      cancelActiveRequest();
+    };
+  }, [cancelActiveRequest, refresh]);
 
   const counters = data?.totals.counters;
   const percentiles = data?.totals.percentiles;
