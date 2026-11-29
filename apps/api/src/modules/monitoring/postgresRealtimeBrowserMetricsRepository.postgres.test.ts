@@ -504,11 +504,18 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T5 realtime browser metrics (real 
           const isMetricsQuery = sql.includes('date_bin($3::interval');
           const isSeparateCoverageQuery = sql.includes('SELECT DISTINCT') && !isMetricsQuery;
           if (isSeparateCoverageQuery) await coverageReadBarrier;
-          const result = await pool.query<T>(sql, [...parameters] as never[]);
           if (isMetricsQuery) {
-            signalMetricsSnapshot();
-            await metricsReadBarrier;
+            const client = await pool.connect();
+            try {
+              const result = await client.query<T>(sql, [...parameters] as never[]);
+              signalMetricsSnapshot();
+              await metricsReadBarrier;
+              return { rows: result.rows };
+            } finally {
+              client.release();
+            }
           }
+          const result = await pool.query<T>(sql, [...parameters] as never[]);
           return { rows: result.rows };
         }
       };
