@@ -321,6 +321,11 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T5 realtime browser metrics (real 
         await insertBucket({ bucketStart: new Date(ms).toISOString(), seq });
         seq += 1;
       }
+      await insertBucket({
+        bucketStart: '2026-02-03T02:15:00.000Z',
+        seq: 1_000,
+        portal: 'esp'
+      });
 
       const unalignedService = createRealtimeBrowserMetricsService({
         repository,
@@ -340,7 +345,7 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T5 realtime browser metrics (real 
         expect(unalignedRes.totals.sampleReports).toBe(288);
       }
 
-      // Filter isolation: esp portal only has 0 reports -> 0ms coverage
+      // Both portals have data at this bucket; each filtered read must see only its own row.
       const espRes = await unalignedService.read({
         range: '24h',
         portal: 'esp',
@@ -348,7 +353,8 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T5 realtime browser metrics (real 
         authenticatedOnly: true,
         granularity: '15m'
       });
-      expect(espRes.coverage.observedDurationMs).toBe(0);
+      expect(espRes.totals.sampleReports).toBe(1);
+      expect(espRes.coverage.observedDurationMs).toBe(5 * 60 * 1_000);
       expect(espRes.readiness.browserChecksPass).toBe(false);
 
       // 3. Replace left-edge 2026-02-03T02:10 with unauthenticated bucket only:
@@ -399,6 +405,156 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T5 realtime browser metrics (real 
       expect(midGapRes.coverage.observedDurationMs).toBeLessThan(24 * 60 * 60 * 1_000);
       expect(midGapRes.readiness.browserChecksPass).toBe(false);
     } finally {
+      await pool.end();
+    }
+  });
+
+  it('keeps filtered metrics and coverage on one snapshot across a concurrent metrics ingest (PG)', async () => {
+    const pool = new Pool({ connectionString: integrationDatabaseUrl, max: 3 });
+    const ingestClientId = randomUUID();
+    let resumeMetricsRead: () => void = () => undefined;
+    let resumeCoverageRead: () => void = () => undefined;
+    let signalMetricsSnapshot: () => void = () => undefined;
+    const metricsSnapshotCaptured = new Promise<void>((resolve) => {
+      signalMetricsSnapshot = resolve;
+    });
+    const metricsReadBarrier = new Promise<void>((resolve) => {
+      resumeMetricsRead = resolve;
+    });
+    const coverageReadBarrier = new Promise<void>((resolve) => {
+      resumeCoverageRead = resolve;
+    });
+    try {
+      await migrateOpsDatabase({
+        query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+          const result = await pool.query(sql, [...parameters] as never[]);
+          return { rows: result.rows as T[] };
+        }
+      });
+      await pool.query('SELECT ensure_realtime_metric_dedup_partitions($1::date)', ['2026-03-17']);
+      await pool.query(
+        `INSERT INTO ingest_clients (id, client_name, client_kind, service_name)
+         VALUES ($1, $2, 'browser', 'r08-t5-race-test')`,
+        [ingestClientId, `r08-t5-race-${randomUUID()}`]
+      );
+
+      const ingestStore = new PostgresIngestStore(createPoolDatabase(pool));
+      const insertBucket = async (
+        bucketStart: string,
+        seq: number,
+        options: {
+          portal?: 'staff' | 'esp';
+          roleBucket?: 'teacher' | 'anonymous';
+          authenticatedContext?: boolean;
+          subscriptionPosts5xx?: number;
+        } = {}
+      ) => {
+        const ms = Date.parse(bucketStart);
+        const epochSec = Math.floor(ms / 1_000);
+        const roleBucket = options.roleBucket ?? 'teacher';
+        const summary = createRealtimeMetricsSummary(bucketStart, {
+          idempotencyKey: `rtm:${epochSec}:0123456789ABCDEFGH:${seq}`,
+          portal: options.portal ?? 'staff',
+          roleBucket
+        });
+        summary.context.release = '9'.repeat(40);
+        summary.summary.counters.subscriptionPosts5xx = options.subscriptionPosts5xx ?? 0;
+        summary.summary.histograms.eventTouchToQuerySettledMs = {
+          count: 2,
+          sumMs: 20,
+          maxMs: 15,
+          buckets: [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        };
+        const hexFill = seq.toString(16).padStart(4, '0');
+        await ingestStore.insertMetricsSummary({
+          receivedAt: new Date(ms + 60_000),
+          ingestClientId,
+          idempotencyKey: summary.idempotencyKey,
+          payloadHash: `${hexFill}`.repeat(16),
+          summary,
+          roleBucket,
+          authenticatedContext: options.authenticatedContext ?? true
+        });
+      };
+
+      let seq = 1;
+      for (
+        let ms = Date.parse('2026-03-17T02:10:00.000Z');
+        ms < Date.parse('2026-03-18T02:05:00.000Z');
+        ms += 5 * 60 * 1_000
+      ) {
+        await insertBucket(new Date(ms).toISOString(), seq);
+        seq += 1;
+      }
+      expect(seq - 1).toBe(287);
+      await insertBucket('2026-03-18T02:05:00.000Z', seq, {
+        portal: 'esp',
+        subscriptionPosts5xx: 100
+      });
+      seq += 1;
+      await insertBucket('2026-03-18T02:05:00.000Z', seq, {
+        roleBucket: 'anonymous',
+        authenticatedContext: false,
+        subscriptionPosts5xx: 100
+      });
+      seq += 1;
+
+      const snapshotDatabase = {
+        query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+          const isMetricsQuery = sql.includes('date_bin($3::interval');
+          const isSeparateCoverageQuery = sql.includes('SELECT DISTINCT') && !isMetricsQuery;
+          if (isSeparateCoverageQuery) await coverageReadBarrier;
+          const result = await pool.query<T>(sql, [...parameters] as never[]);
+          if (isMetricsQuery) {
+            signalMetricsSnapshot();
+            await metricsReadBarrier;
+          }
+          return { rows: result.rows };
+        }
+      };
+      const service = createRealtimeBrowserMetricsService({
+        repository: new PostgresRealtimeBrowserMetricsRepository(snapshotDatabase),
+        now: () => new Date('2026-03-18T02:10:00.000Z')
+      });
+      const inFlightRead = service.read({
+        range: '24h',
+        portal: 'staff',
+        release: '9'.repeat(40),
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity: '5m'
+      });
+
+      await metricsSnapshotCaptured;
+      await insertBucket('2026-03-18T02:05:00.000Z', seq, { subscriptionPosts5xx: 1 });
+      resumeCoverageRead();
+      resumeMetricsRead();
+
+      const interleaved = await inFlightRead;
+      expect(interleaved.authenticatedReports).toBe(287);
+      expect(interleaved.unauthenticatedReports).toBe(1);
+      expect(interleaved.totals.sampleReports).toBe(287);
+      expect(interleaved.readiness.browserHttp5xx).toBe(0);
+      expect(interleaved.coverage.observedDurationMs).toBe(86_100_000);
+      expect(interleaved.readiness.browserChecksPass).toBe(false);
+
+      const afterCommit = await service.read({
+        range: '24h',
+        portal: 'staff',
+        release: '9'.repeat(40),
+        roleBucket: 'all',
+        authenticatedOnly: true,
+        granularity: '5m'
+      });
+      expect(afterCommit.authenticatedReports).toBe(288);
+      expect(afterCommit.unauthenticatedReports).toBe(1);
+      expect(afterCommit.totals.sampleReports).toBe(288);
+      expect(afterCommit.readiness.browserHttp5xx).toBe(1);
+      expect(afterCommit.coverage.observedDurationMs).toBe(24 * 60 * 60 * 1_000);
+      expect(afterCommit.readiness.browserChecksPass).toBe(false);
+    } finally {
+      resumeCoverageRead();
+      resumeMetricsRead();
       await pool.end();
     }
   });

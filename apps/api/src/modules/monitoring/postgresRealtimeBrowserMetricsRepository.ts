@@ -30,6 +30,11 @@ type CoverageQueryRow = {
   authenticated_context: boolean;
 };
 
+type SnapshotQueryRow = {
+  row_type: 'metric' | 'coverage';
+  row_data: MetricQueryRow | CoverageQueryRow;
+};
+
 function integer(value: unknown, field: string): number {
   const parsed = typeof value === 'number' ? value : Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 0) {
@@ -116,14 +121,17 @@ function mapCoverageBucketRow(row: CoverageQueryRow): RealtimeBrowserMetricsCove
 }
 
 function metricsSelectColumns(): string[] {
-  const counters = realtimeMetricCounterFields.map(({ column }) => `SUM(${column}) AS ${column}`);
+  const counters = realtimeMetricCounterFields.map(
+    ({ column }) => `SUM(${column})::text AS ${column}`
+  );
   const histograms = realtimeMetricHistogramFields.flatMap(({ column }) => [
-    `SUM(${column}_count) AS ${column}_count`,
-    `SUM(${column}_sum_ms) AS ${column}_sum_ms`,
-    `MAX(${column}_max_ms) AS ${column}_max_ms`,
+    `SUM(${column}_count)::text AS ${column}_count`,
+    `SUM(${column}_sum_ms)::text AS ${column}_sum_ms`,
+    `MAX(${column}_max_ms)::text AS ${column}_max_ms`,
     ...Array.from(
       { length: 12 },
-      (_, index) => `SUM(${column}_buckets[${index + 1}]) AS ${column}_bucket_${index + 1}`
+      (_, index) =>
+        `SUM(${column}_buckets[${index + 1}])::text AS ${column}_bucket_${index + 1}`
     )
   ]);
   return [...counters, ...histograms];
@@ -135,7 +143,8 @@ export class PostgresRealtimeBrowserMetricsRepository {
   async read(
     input: RealtimeBrowserMetricsRepositoryInput
   ): Promise<RealtimeBrowserMetricsRepositoryResult> {
-    const metricSql = `
+    const snapshotSql = `
+      WITH metrics AS (
       SELECT
         date_bin($3::interval, bucket_start, TIMESTAMPTZ '2000-01-01 00:00:00+00') AS bucket_start,
         portal,
@@ -146,7 +155,7 @@ export class PostgresRealtimeBrowserMetricsRepository {
         authenticated_context,
         MIN(bucket_start) AS raw_first_bucket_start,
         MAX(bucket_start) AS raw_last_bucket_start,
-        SUM(sample_reports) AS sample_reports,
+        SUM(sample_reports)::text AS sample_reports,
         ${metricsSelectColumns().join(',\n        ')}
       FROM realtime_browser_metric_buckets
       WHERE bucket_start >= $1
@@ -155,9 +164,7 @@ export class PostgresRealtimeBrowserMetricsRepository {
         AND ($5::text IS NULL OR release_sha = $5::char(40))
         AND ($6::text = 'all' OR role_bucket = $6)
       GROUP BY 1, 2, 3, 4, 5, 6, 7
-      ORDER BY 1, 2, 3, 4, 5, 6, 7
-    `;
-    const coverageSql = `
+      ), coverage AS (
       SELECT DISTINCT
         bucket_start,
         authenticated_context
@@ -165,10 +172,19 @@ export class PostgresRealtimeBrowserMetricsRepository {
       WHERE bucket_start > ($1::timestamptz - interval '5 minutes')
         AND bucket_start < $2
         AND sample_reports > 0
-        AND ($3::text = 'all' OR portal = $3)
-        AND ($4::text IS NULL OR release_sha = $4::char(40))
-        AND ($5::text = 'all' OR role_bucket = $5)
-      ORDER BY bucket_start, authenticated_context
+        AND ($4::text = 'all' OR portal = $4)
+        AND ($5::text IS NULL OR release_sha = $5::char(40))
+        AND ($6::text = 'all' OR role_bucket = $6)
+      ), snapshot_rows AS (
+        SELECT 'metric'::text AS row_type, to_jsonb(metric_row) AS row_data
+        FROM metrics AS metric_row
+        UNION ALL
+        SELECT 'coverage'::text AS row_type, to_jsonb(coverage_row) AS row_data
+        FROM coverage AS coverage_row
+      )
+      SELECT row_type, row_data
+      FROM snapshot_rows
+      ORDER BY row_type, row_data ->> 'bucket_start'
     `;
     const issueSql = `
       SELECT COUNT(*) AS count
@@ -178,13 +194,6 @@ export class PostgresRealtimeBrowserMetricsRepository {
         AND last_seen_at >= $1
         AND last_seen_at < $2
     `;
-    const filterParameters = [
-      input.from,
-      input.to,
-      input.portal,
-      input.release ?? null,
-      input.roleBucket
-    ];
     const parameters = [
       input.from,
       input.to,
@@ -193,14 +202,17 @@ export class PostgresRealtimeBrowserMetricsRepository {
       input.release ?? null,
       input.roleBucket
     ];
-    const [metrics, coverage, issues] = await Promise.all([
-      this.database.query<MetricQueryRow>(metricSql, parameters),
-      this.database.query<CoverageQueryRow>(coverageSql, filterParameters),
+    const [snapshot, issues] = await Promise.all([
+      this.database.query<SnapshotQueryRow>(snapshotSql, parameters),
       this.database.query<{ count: string | number }>(issueSql, [input.from, input.to])
     ]);
     return {
-      buckets: metrics.rows.map(mapMetricRow),
-      coverageBuckets: coverage.rows.map(mapCoverageBucketRow),
+      buckets: snapshot.rows
+        .filter((row) => row.row_type === 'metric')
+        .map((row) => mapMetricRow(row.row_data as MetricQueryRow)),
+      coverageBuckets: snapshot.rows
+        .filter((row) => row.row_type === 'coverage')
+        .map((row) => mapCoverageBucketRow(row.row_data as CoverageQueryRow)),
       realtimeIssueCount: integer(issues.rows[0]?.count ?? 0, 'realtime_issue_count')
     };
   }

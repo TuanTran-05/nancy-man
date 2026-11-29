@@ -53,7 +53,11 @@ function zeroes(keys: readonly string[]): Record<string, number> {
 
 export function createRealtimeMetricsSummary(
   bucketStart = '2026-08-23T08:00:00.000Z',
-  options: { idempotencyKey?: string; roleBucket?: RealtimeMetricsSummaryEnvelopeV1['context']['roleBucket'] } = {}
+  options: {
+    idempotencyKey?: string;
+    portal?: RealtimeMetricsSummaryEnvelopeV1['context']['portal'];
+    roleBucket?: RealtimeMetricsSummaryEnvelopeV1['context']['roleBucket'];
+  } = {}
 ): RealtimeMetricsSummaryEnvelopeV1 {
   const bucketStartEpochSeconds = Math.floor(Date.parse(bucketStart) / 1_000);
   const histograms = {
@@ -75,7 +79,7 @@ export function createRealtimeMetricsSummary(
     context: {
       release: '0123456789abcdef0123456789abcdef01234567',
       service: 'edutrack-web',
-      portal: 'staff',
+      portal: options.portal ?? 'staff',
       environment: 'production',
       roleBucket: options.roleBucket ?? 'admin',
       v2BundleEnabled: true,
