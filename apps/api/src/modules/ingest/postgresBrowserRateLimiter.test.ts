@@ -111,4 +111,130 @@ describe('PostgresBrowserRateLimiter', () => {
       true
     );
   });
+
+  it('allows 2,000 metrics samples per portal-role fingerprint in one minute', async () => {
+    const limiter = new PostgresBrowserRateLimiter({
+      database: createDatabase(),
+      pepper: 'rate-limit-pepper',
+      now: () => new Date('2026-08-22T10:00:42.000Z')
+    });
+
+    for (let index = 0; index < 2_000; index += 1) {
+      await expect(
+        limiter.allow({
+          clientId: 'a6e29f97-e6d4-4c52-a3e1-c0f75b3ad922',
+          clientIp: `198.51.100.${index}`,
+          fingerprint: 'metrics:staff:teacher',
+          eventType: 'realtime_metrics_summary'
+        })
+      ).resolves.toBe(true);
+    }
+
+    await expect(
+      limiter.allow({
+        clientId: 'a6e29f97-e6d4-4c52-a3e1-c0f75b3ad922',
+        clientIp: '198.51.100.2001',
+        fingerprint: 'metrics:staff:teacher',
+        eventType: 'realtime_metrics_summary'
+      })
+    ).resolves.toBe(false);
+  });
+
+  it('keeps metrics IP and session limits at 60 and 20 per minute', async () => {
+    const ipLimiter = new PostgresBrowserRateLimiter({
+      database: createDatabase(),
+      pepper: 'rate-limit-pepper',
+      now: () => new Date('2026-08-22T10:00:42.000Z')
+    });
+    for (let index = 0; index < 60; index += 1) {
+      await expect(
+        ipLimiter.allow({
+          clientId: 'a6e29f97-e6d4-4c52-a3e1-c0f75b3ad922',
+          clientIp: '203.0.113.60',
+          fingerprint: `metrics:staff:teacher:${index}`,
+          eventType: 'realtime_metrics_summary'
+        })
+      ).resolves.toBe(true);
+    }
+    await expect(
+      ipLimiter.allow({
+        clientId: 'a6e29f97-e6d4-4c52-a3e1-c0f75b3ad922',
+        clientIp: '203.0.113.60',
+        fingerprint: 'metrics:staff:teacher:over-limit',
+        eventType: 'realtime_metrics_summary'
+      })
+    ).resolves.toBe(false);
+
+    const sessionLimiter = new PostgresBrowserRateLimiter({
+      database: createDatabase(),
+      pepper: 'rate-limit-pepper',
+      now: () => new Date('2026-08-22T10:00:42.000Z')
+    });
+    for (let index = 0; index < 20; index += 1) {
+      await expect(
+        sessionLimiter.allow({
+          clientId: 'a6e29f97-e6d4-4c52-a3e1-c0f75b3ad922',
+          clientIp: `203.0.113.${index}`,
+          sessionHash: 'metrics-session',
+          fingerprint: `metrics:staff:teacher:${index}`,
+          eventType: 'realtime_metrics_summary'
+        })
+      ).resolves.toBe(true);
+    }
+    await expect(
+      sessionLimiter.allow({
+        clientId: 'a6e29f97-e6d4-4c52-a3e1-c0f75b3ad922',
+        clientIp: '203.0.113.21',
+        sessionHash: 'metrics-session',
+        fingerprint: 'metrics:staff:teacher:over-limit',
+        eventType: 'realtime_metrics_summary'
+      })
+    ).resolves.toBe(false);
+  });
+
+  it('isolates metrics IP and session buckets from legacy error traffic', async () => {
+    const limiter = new PostgresBrowserRateLimiter({
+      database: createDatabase(),
+      pepper: 'rate-limit-pepper',
+      now: () => new Date('2026-08-22T10:00:42.000Z')
+    });
+
+    for (let index = 0; index < 60; index += 1) {
+      await expect(
+        limiter.allow({
+          clientId: 'a6e29f97-e6d4-4c52-a3e1-c0f75b3ad922',
+          clientIp: '203.0.113.70',
+          fingerprint: `legacy-${index}`
+        })
+      ).resolves.toBe(true);
+    }
+    await expect(
+      limiter.allow({
+        clientId: 'a6e29f97-e6d4-4c52-a3e1-c0f75b3ad922',
+        clientIp: '203.0.113.70',
+        fingerprint: 'metrics:staff:teacher',
+        eventType: 'realtime_metrics_summary'
+      })
+    ).resolves.toBe(true);
+
+    for (let index = 0; index < 20; index += 1) {
+      await expect(
+        limiter.allow({
+          clientId: 'a6e29f97-e6d4-4c52-a3e1-c0f75b3ad922',
+          clientIp: `203.0.113.${80 + index}`,
+          sessionHash: 'shared-session',
+          fingerprint: `legacy-session-${index}`
+        })
+      ).resolves.toBe(true);
+    }
+    await expect(
+      limiter.allow({
+        clientId: 'a6e29f97-e6d4-4c52-a3e1-c0f75b3ad922',
+        clientIp: '203.0.113.110',
+        sessionHash: 'shared-session',
+        fingerprint: 'metrics:staff:teacher:session',
+        eventType: 'realtime_metrics_summary'
+      })
+    ).resolves.toBe(true);
+  });
 });

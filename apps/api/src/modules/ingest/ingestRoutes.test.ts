@@ -35,13 +35,17 @@ describe('ingest routes', () => {
           headers: {
             Origin: 'https://thienuy.edu.vn',
             'Content-Type': 'application/json',
-            'X-Ops-Project-Key': 'public-browser-key'
+            'X-Ops-Project-Key': 'public-browser-key',
+            'X-Ops-Telemetry-Context': 'signed-context-token'
           },
           body: JSON.stringify({ schemaVersion: 1 })
         });
 
         expect(response.status).toBe(202);
         expect(response.headers.get('access-control-allow-origin')).toBe('https://thienuy.edu.vn');
+        expect(response.headers.get('access-control-allow-headers')).toContain(
+          'X-Ops-Telemetry-Context'
+        );
         await expect(response.json()).resolves.toEqual({
           accepted: true,
           duplicate: false,
@@ -76,6 +80,7 @@ describe('ingest routes', () => {
       {
         origin: 'https://thienuy.edu.vn',
         projectKey: 'public-browser-key',
+        telemetryContextToken: 'signed-context-token',
         rawBody: '{"schemaVersion":1}'
       }
     ]);
@@ -94,6 +99,34 @@ describe('ingest routes', () => {
 
         expect(response.status).toBe(403);
         expect(response.headers.get('access-control-allow-origin')).toBeNull();
+      },
+      {
+        browser: { ingest: async () => ({ status: 401, accepted: false, code: 'UNUSED' }) },
+        server: {
+          ingest: async () => ({ status: 401, accepted: false, code: 'UNUSED' }),
+          ingestBatch: async () => ({ status: 401, accepted: false, code: 'UNUSED' })
+        },
+        browserCorsOrigins: ['https://thienuy.edu.vn']
+      }
+    );
+  });
+
+  it('allows the telemetry context header on configured browser preflight', async () => {
+    await withServer(
+      async (baseUrl) => {
+        const response = await fetch(`${baseUrl}/api/v1/ingest/browser`, {
+          method: 'OPTIONS',
+          headers: {
+            Origin: 'https://thienuy.edu.vn',
+            'Access-Control-Request-Method': 'POST',
+            'Access-Control-Request-Headers': 'content-type,x-ops-project-key,x-ops-telemetry-context'
+          }
+        });
+
+        expect(response.status).toBe(204);
+        expect(response.headers.get('access-control-allow-headers')).toContain(
+          'X-Ops-Telemetry-Context'
+        );
       },
       {
         browser: { ingest: async () => ({ status: 401, accepted: false, code: 'UNUSED' }) },

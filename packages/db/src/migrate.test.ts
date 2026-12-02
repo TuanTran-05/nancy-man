@@ -14,7 +14,9 @@ const requiredTables = [
   'ops_sql_elevations',
   'ops_audit_entries',
   'ops_audit_checkpoints',
-  'service_heartbeats'
+  'service_heartbeats',
+  'realtime_metric_ingest_dedup',
+  'realtime_browser_metric_buckets'
 ];
 
 describe('Ops database migration runner', () => {
@@ -58,7 +60,8 @@ describe('Ops database migration runner', () => {
       '0020_ingest_processing_completed_at',
       '0021_telemetry_source_clients',
       '0022_database_pii_reveal',
-      '0023_database_pii_grant_binding'
+      '0023_database_pii_grant_binding',
+      '0024_realtime_browser_metrics'
     ]);
     const migrationSql = executed.join('\n');
     for (const table of requiredTables) {
@@ -67,9 +70,14 @@ describe('Ops database migration runner', () => {
     expect(migrationSql).toMatch(/CREATE TABLE IF NOT EXISTS ingest_envelopes/);
     expect(migrationSql).toContain('audit_completed_at');
     expect(migrationSql).toContain('ops_secret_elevations_database_pii_grants_binding_active_idx');
+    expect(migrationSql).toContain('PARTITION BY RANGE (bucket_date)');
+    expect(migrationSql).toMatch(
+      /PRIMARY KEY \(bucket_date, ingest_client_id, idempotency_key\)/u
+    );
+    expect(migrationSql).toContain('ensure_realtime_metric_dedup_partitions');
   });
 
-  it('upgrades a database with pinned 0022 applied by running additive 0023', async () => {
+  it('upgrades a database with pinned 0022 applied through 0024', async () => {
     const executed: string[] = [];
     const applied = new Map(
       opsMigrationManifest
@@ -92,13 +100,48 @@ describe('Ops database migration runner', () => {
       }
     });
 
-    expect(result.appliedMigrations).toEqual(['0023_database_pii_grant_binding']);
+    expect(result.appliedMigrations).toEqual([
+      '0023_database_pii_grant_binding',
+      '0024_realtime_browser_metrics'
+    ]);
     expect(executed.join('\n')).toContain('ops_secret_elevations');
     expect(executed.join('\n')).toContain('database_pii_grants_binding');
+    expect(executed.join('\n')).toContain('realtime_metric_ingest_dedup');
     expect(executed.join('\n')).toContain('audit_completed_at');
     expect(executed.join('\n')).not.toContain(
       'DROP CONSTRAINT IF EXISTS ops_secret_elevations_capability_check'
     );
+  });
+
+  it('upgrades a database with 0023 applied by running only 0024', async () => {
+    const executed: string[] = [];
+    const lastExistingMigrationIndex = opsMigrationManifest.findIndex(
+      ({ id }) => id === '0023_database_pii_grant_binding'
+    );
+    const applied = new Map(
+      opsMigrationManifest
+        .slice(0, lastExistingMigrationIndex + 1)
+        .map(({ id, checksum }) => [id, checksum])
+    );
+
+    const result = await migrateOpsDatabase({
+      query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+        if (sql.includes('SELECT migration_id AS')) {
+          return {
+            rows: [...applied].map(([migrationId, checksum]) => ({ migrationId, checksum })) as T[]
+          };
+        }
+        if (sql.includes('INSERT INTO ops_schema_migrations')) {
+          applied.set(String(parameters[0]), String(parameters[1]));
+        }
+        executed.push(sql);
+        return { rows: [] as T[] };
+      }
+    });
+
+    expect(result.appliedMigrations).toEqual(['0024_realtime_browser_metrics']);
+    expect(executed.join('\n')).toContain('realtime_metric_ingest_dedup');
+    expect(executed.join('\n')).toContain('realtime_browser_metric_buckets');
   });
 
   it('is idempotent when the migration is already recorded', async () => {

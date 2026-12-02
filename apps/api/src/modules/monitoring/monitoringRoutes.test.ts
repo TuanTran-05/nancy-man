@@ -11,8 +11,10 @@ const principal = {
   role: 'ops_owner' as const
 };
 
+type TestPrincipal = Omit<typeof principal, 'role'> & { role: 'ops_viewer' | 'ops_maintainer' | 'ops_owner' };
+
 function appFor(
-  input: { principal?: typeof principal | null; client?: Record<string, unknown> } = {}
+  input: { principal?: TestPrincipal | null; client?: Record<string, unknown> } = {}
 ) {
   const client = {
     getOverview: vi.fn(async () => ({
@@ -40,18 +42,20 @@ function appFor(
     disableZaloLink: vi.fn(async () => undefined),
     ...input.client
   };
+  const realtimeMetrics = { read: vi.fn(async () => ({ result: 'metrics' })) };
   const app = express();
   app.use(
     '/api/v1',
     createMonitoringRouter({
       client: client as never,
+      realtimeMetrics: realtimeMetrics as never,
       session: {
         authorize: async () => (input.principal === undefined ? principal : input.principal)
       },
       allowedOrigin: 'https://man.thienuy.edu.vn'
     })
   );
-  return { app, client };
+  return { app, client, realtimeMetrics };
 }
 
 describe('canonical monitoring routes', () => {
@@ -127,5 +131,36 @@ describe('canonical monitoring routes', () => {
       userId: principal.userId,
       role: principal.role
     });
+  });
+
+  it('serves realtime browser metrics to health readers with strict filters and no-store headers', async () => {
+    const value = appFor({ principal: { ...principal, role: 'ops_viewer' } });
+    const response = await request(value.app).get('/api/v1/monitoring/realtime-browser').expect(200);
+
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.headers.pragma).toBe('no-cache');
+    expect(value.realtimeMetrics.read).toHaveBeenCalledWith({
+      range: '24h',
+      portal: 'staff',
+      roleBucket: 'all',
+      authenticatedOnly: true,
+      granularity: '15m'
+    });
+
+    await request(value.app)
+      .get('/api/v1/monitoring/realtime-browser?unknown=value')
+      .expect(400)
+      .expect('Cache-Control', 'no-store');
+    expect(value.realtimeMetrics.read).toHaveBeenCalledTimes(1);
+  });
+
+  it('denies realtime browser metrics when the session role lacks health:read', async () => {
+    const unsupported = { ...principal, role: 'invalid-role' as TestPrincipal['role'] };
+    const value = appFor({ principal: unsupported });
+    await request(value.app)
+      .get('/api/v1/monitoring/realtime-browser')
+      .expect(403)
+      .expect('Cache-Control', 'no-store');
+    expect(value.realtimeMetrics.read).not.toHaveBeenCalled();
   });
 });

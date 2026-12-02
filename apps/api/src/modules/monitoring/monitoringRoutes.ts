@@ -2,8 +2,13 @@ import { captureOpsException } from '../../telemetry/runtimeTelemetry.js';
 
 import express, { type Request, type Response, type Router } from 'express';
 import { z } from 'zod';
-import type { OpsRole } from '../../../../../packages/security/src/sessions.js';
+import { assertPermission, type OpsRole } from '../../../../../packages/security/src/sessions.js';
 import type { LegacyMonitoringClient } from './legacyMonitoringClient.js';
+import {
+  realtimeBrowserMetricsQuerySchema,
+  type RealtimeBrowserMetricsFilters,
+  type RealtimeBrowserMetricsResponse
+} from './realtimeBrowserMetrics.js';
 
 type Principal = {
   sessionId: string;
@@ -42,6 +47,9 @@ function adapterPrincipal(value: Principal): { userId: string; role: OpsRole } {
 
 export function createMonitoringRouter(input: {
   client: MonitoringClient;
+  realtimeMetrics: {
+    read: (filters: RealtimeBrowserMetricsFilters) => Promise<RealtimeBrowserMetricsResponse>;
+  };
   session: {
     authorize: (input: {
       cookieHeader?: string;
@@ -114,6 +122,22 @@ export function createMonitoringRouter(input: {
     await proxy(response, () =>
       input.client.getInfrastructureHistory({ ...adapterPrincipal(value), range: parsed.data })
     );
+  });
+  router.get('/monitoring/realtime-browser', async (request, response) => {
+    const value = await principal(request, response, false);
+    if (!value) return;
+    try {
+      assertPermission(value.role, 'health:read');
+    } catch {
+      response.status(403).json({ code: 'PERMISSION_DENIED' });
+      return;
+    }
+    const parsed = realtimeBrowserMetricsQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      response.status(400).json({ code: 'INVALID_REALTIME_BROWSER_QUERY' });
+      return;
+    }
+    await proxy(response, () => input.realtimeMetrics.read(parsed.data));
   });
   router.post('/monitoring/incidents/:id/ack', async (request, response) => {
     const value = await principal(request, response, true);

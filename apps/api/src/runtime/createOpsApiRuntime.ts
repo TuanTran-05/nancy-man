@@ -32,6 +32,8 @@ import { AccountService } from '../modules/accounts/accountService.js';
 import { PostgresAccountRepository } from '../modules/accounts/postgresAccountRepository.js';
 import { createHash } from 'node:crypto';
 import { LegacyMonitoringClient } from '../modules/monitoring/legacyMonitoringClient.js';
+import { PostgresRealtimeBrowserMetricsRepository } from '../modules/monitoring/postgresRealtimeBrowserMetricsRepository.js';
+import { createRealtimeBrowserMetricsService } from '../modules/monitoring/realtimeBrowserMetrics.js';
 import { ConfigAgentClient } from '../infrastructure/configAgentClient.js';
 import { StepUpError, type StepUpBinding } from '../modules/auth/stepUpService.js';
 import type { Catalog } from '../../../../packages/config-contracts/src/catalog.js';
@@ -92,6 +94,9 @@ export function createOpsApiRuntime(input: {
   const monitoringClient = new LegacyMonitoringClient({
     secret: input.legacyMonitoringHmacSecret,
     ...(input.legacyMonitoringBaseUrl ? { baseUrl: input.legacyMonitoringBaseUrl } : {})
+  });
+  const realtimeMetrics = createRealtimeBrowserMetricsService({
+    repository: new PostgresRealtimeBrowserMetricsRepository(input.database)
   });
   const variablesAuthorization = new Map<string, StepUpBinding>();
   const variableUnlockWindows = new Map<string, { startedAt: number; count: number }>();
@@ -452,6 +457,7 @@ export function createOpsApiRuntime(input: {
       },
       monitoring: {
         client: monitoringClient,
+        realtimeMetrics,
         ...(input.monitoringAllowedOrigin ? { allowedOrigin: input.monitoringAllowedOrigin } : {}),
         session: {
           authorize: (request) =>

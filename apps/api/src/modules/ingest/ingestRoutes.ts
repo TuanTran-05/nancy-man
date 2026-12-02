@@ -37,7 +37,10 @@ function clientIp(request: Request): string {
 function setBrowserCors(response: Response, origin: string): void {
   response.setHeader('Access-Control-Allow-Origin', origin);
   response.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  response.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Ops-Project-Key');
+  response.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, X-Ops-Project-Key, X-Ops-Telemetry-Context'
+  );
   response.setHeader('Access-Control-Max-Age', '600');
   response.setHeader('Vary', 'Origin');
 }
@@ -54,6 +57,7 @@ export function createIngestRouter(input: {
       projectKey?: string;
       clientIp: string;
       rawBody: string;
+      telemetryContextToken?: string;
     }) => Promise<BrowserResult>;
   };
   server: {
@@ -81,11 +85,13 @@ export function createIngestRouter(input: {
     try {
       const origin = request.get('origin');
       const projectKey = request.get('X-Ops-Project-Key');
+      const telemetryContextToken = request.get('X-Ops-Telemetry-Context');
       const result = await input.browser.ingest({
         ...(origin ? { origin } : {}),
         ...(projectKey ? { projectKey } : {}),
         clientIp: clientIp(request),
-        rawBody: rawBody(request)
+        rawBody: rawBody(request),
+        ...(telemetryContextToken ? { telemetryContextToken } : {})
       });
       if (origin && browserOrigins.has(origin)) {
         setBrowserCors(response, origin);
