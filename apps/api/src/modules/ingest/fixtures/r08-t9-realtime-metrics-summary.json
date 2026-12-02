@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "eventType": "realtime_metrics_summary",
+  "contractVersion": 1,
+  "eventId": "EVT_W80BPR815KYYXXDTXRFV7TNFQP",
+  "idempotencyKey": "rtm:1795980600:YAED6DC43W7TEENF5DS6:1",
+  "capturedAt": "2026-11-29T19:32:00.000Z",
+  "source": "browser",
+  "context": {
+    "release": "75a2d7bc9e42de93594c06060597b391071e66cf",
+    "configDigest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "service": "edutrack-web",
+    "portal": "staff",
+    "environment": "production",
+    "roleBucket": "other",
+    "v2BundleEnabled": true,
+    "sampleType": "periodic"
+  },
+  "summary": {
+    "bucketStart": "2026-11-29T19:30:00.000Z",
+    "windowDurationMs": 1,
+    "counters": {
+      "v2StreamOpens": 1,
+      "v2StreamCloses": 0,
+      "v2StreamReconnects": 0,
+      "v1StreamOpens": 0,
+      "v1StreamCloses": 0,
+      "v2CloseByReason": {
+        "normal": 0,
+        "error": 0,
+        "leaseExpiry": 0,
+        "outage": 0,
+        "ownerSwitch": 0,
+        "auth": 0,
+        "cap429": 0,
+        "accessReset": 0,
+        "unmount": 0
+      },
+      "ownerSwitchesToV2": 0,
+      "ownerSwitchesToV1": 0,
+      "ownerFlapCycles": 0,
+      "fallbackToV1ByReason": {
+        "watchdog": 0,
+        "auth": 0,
+        "capacity": 0,
+        "degraded": 0,
+        "unmanaged": 0
+      },
+      "fallbackToPoll": 0,
+      "fallback413": 0,
+      "capabilityMissing": 0,
+      "recoveryProbeAttempts": 0,
+      "recoveryProbeSuccesses": 0,
+      "recoveryProbeFailures": 0,
+      "subscriptionPostsOk": 0,
+      "subscriptionPostsSuperseded": 0,
+      "subscriptionPosts409": 0,
+      "subscriptionPosts413": 0,
+      "subscriptionPosts429": 0,
+      "subscriptionPostsOther4xx": 0,
+      "subscriptionPosts5xx": 0,
+      "subscriptionPostsAborted": 0,
+      "subscriptionPostsNetworkError": 0,
+      "watchdogResends": 0,
+      "otherRealtimeHttpRequests": 0,
+      "http401": 0,
+      "http403": 0,
+      "http429": 0,
+      "http503": 0,
+      "otherRealtimeHttp5xx": 0,
+      "v2Snapshots": 0,
+      "v2SnapshotTopics": 0,
+      "v2SnapshotLegacy": 0,
+      "v1Snapshots": 0,
+      "topicChanges": 0,
+      "legacyFrames": 0,
+      "configFrames": 0,
+      "storeResets": 0,
+      "outOfOrder": 0,
+      "duplicates": 1,
+      "resyncs": 0,
+      "queryFamiliesInvalidated": 0,
+      "visibleRefetchesScheduled": 0,
+      "safetyReconciliations": 0
+    },
+    "histograms": {
+      "subscriptionGenerationLagMs": {
+        "count": 0,
+        "sumMs": 0,
+        "maxMs": 0,
+        "buckets": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      },
+      "eventTouchToReceiptMs": {
+        "count": 0,
+        "sumMs": 0,
+        "maxMs": 0,
+        "buckets": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      },
+      "receiptToQuerySettledMs": {
+        "count": 0,
+        "sumMs": 0,
+        "maxMs": 0,
+        "buckets": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      },
+      "eventTouchToQuerySettledMs": {
+        "count": 0,
+        "sumMs": 0,
+        "maxMs": 0,
+        "buckets": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      }
+    }
+  }
+}
