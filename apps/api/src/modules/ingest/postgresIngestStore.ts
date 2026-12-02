@@ -27,6 +27,18 @@ type PersistedRawIngestRecord = {
 type ExistingIdempotency = { eventId: string; payloadHash: string };
 type ExistingMetricsIdempotency = { payloadHash: string };
 
+function isMissingMetricsDedupPartitionError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const postgresError = error as { code?: unknown; message?: unknown };
+  return (
+    postgresError.code === '23514' &&
+    typeof postgresError.message === 'string' &&
+    /no partition of relation ["']?realtime_metric_ingest_dedup["']? found for row/iu.test(
+      postgresError.message
+    )
+  );
+}
+
 const metricKeyColumns = [
   'bucket_start',
   'portal',
@@ -288,8 +300,7 @@ export class PostgresIngestStore {
     const placeholders = values.map((_, index) => `$${index + 1}`);
 
     return this.database.transaction(async (database) => {
-      const accepted = await database.query<ExistingMetricsIdempotency>(
-        `
+      const dedupInsert = `
           INSERT INTO realtime_metric_ingest_dedup (
             bucket_date,
             ingest_client_id,
@@ -299,9 +310,35 @@ export class PostgresIngestStore {
           ) VALUES ($1::date, $2, $3, $4, $5)
           ON CONFLICT (bucket_date, ingest_client_id, idempotency_key) DO NOTHING
           RETURNING payload_hash AS "payloadHash"
-        `,
-        [bucketDate, record.ingestClientId, record.idempotencyKey, record.payloadHash, record.receivedAt]
-      );
+        `;
+      const dedupInsertParameters = [
+        bucketDate,
+        record.ingestClientId,
+        record.idempotencyKey,
+        record.payloadHash,
+        record.receivedAt
+      ];
+      const partitionSavepoint = 'realtime_metric_dedup_partition_retry';
+      await database.query(`SAVEPOINT ${partitionSavepoint}`);
+      let accepted: { rows: ExistingMetricsIdempotency[] };
+      try {
+        accepted = await database.query<ExistingMetricsIdempotency>(
+          dedupInsert,
+          dedupInsertParameters
+        );
+      } catch (error) {
+        if (!isMissingMetricsDedupPartitionError(error)) throw error;
+        await database.query(`ROLLBACK TO SAVEPOINT ${partitionSavepoint}`);
+        await database.query(
+          'SELECT ensure_realtime_metric_dedup_partitions($1::date)',
+          [bucketDate]
+        );
+        accepted = await database.query<ExistingMetricsIdempotency>(
+          dedupInsert,
+          dedupInsertParameters
+        );
+      }
+      await database.query(`RELEASE SAVEPOINT ${partitionSavepoint}`);
 
       if (!accepted.rows[0]) {
         const existing = await database.query<ExistingMetricsIdempotency>(

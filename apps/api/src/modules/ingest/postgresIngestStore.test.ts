@@ -155,6 +155,62 @@ describe('PostgreSQL ingest store', () => {
     );
   });
 
+  it('ensures a missing metrics dedup partition and retries the insert once', async () => {
+    const queries: Array<{ sql: string; parameters?: readonly unknown[] }> = [];
+    const input = metricsRecord();
+    let insertAttempts = 0;
+    const store = new PostgresIngestStore(
+      transactionalDatabase(async <T>(sql: string, parameters?: readonly unknown[]) => {
+        queries.push({ sql, parameters });
+        if (sql.includes('INSERT INTO realtime_metric_ingest_dedup')) {
+          insertAttempts += 1;
+          if (insertAttempts === 1) {
+            throw Object.assign(
+              new Error('no partition of relation "realtime_metric_ingest_dedup" found for row'),
+              { code: '23514' }
+            );
+          }
+          return { rows: [{ payloadHash: input.payloadHash }] as T[] };
+        }
+        return { rows: [] as T[] };
+      })
+    );
+
+    await expect(store.insertMetricsSummary(input)).resolves.toEqual({ duplicate: false });
+
+    expect(insertAttempts).toBe(2);
+    expect(queries.map(({ sql }) => sql)).toEqual(
+      expect.arrayContaining([
+        'SAVEPOINT realtime_metric_dedup_partition_retry',
+        'ROLLBACK TO SAVEPOINT realtime_metric_dedup_partition_retry',
+        expect.stringContaining('SELECT ensure_realtime_metric_dedup_partitions($1::date)'),
+        'RELEASE SAVEPOINT realtime_metric_dedup_partition_retry'
+      ])
+    );
+    const ensure = queries.find(({ sql }) => sql.includes('ensure_realtime_metric_dedup_partitions'));
+    expect(ensure?.parameters).toEqual(['2026-08-23']);
+  });
+
+  it('does not repair unrelated check violations from the dedup insert', async () => {
+    const queries: string[] = [];
+    const store = new PostgresIngestStore(
+      transactionalDatabase(async <T>(sql: string) => {
+        queries.push(sql);
+        if (sql.includes('INSERT INTO realtime_metric_ingest_dedup')) {
+          throw Object.assign(new Error('new row violates check constraint'), { code: '23514' });
+        }
+        return { rows: [] as T[] };
+      })
+    );
+
+    await expect(store.insertMetricsSummary(metricsRecord())).rejects.toThrow(
+      'new row violates check constraint'
+    );
+    expect(queries.some((sql) => sql.includes('ensure_realtime_metric_dedup_partitions'))).toBe(
+      false
+    );
+  });
+
   it('rejects a metrics counter without a SQL mapping before writing', async () => {
     const queries: string[] = [];
     const input = metricsRecord();

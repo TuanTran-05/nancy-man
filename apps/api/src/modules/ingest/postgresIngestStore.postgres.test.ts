@@ -10,6 +10,7 @@ import { PostgresIngestStore } from './postgresIngestStore.js';
 import { createRealtimeMetricsSummary } from './realtimeMetricsSummary.testSupport.js';
 
 const integrationDatabaseUrl = process.env.R08_T4_TEST_DATABASE_URL;
+const partitionDatabaseUrl = process.env.OPS_R08_PARTITION_TEST_DATABASE_URL;
 
 if (integrationDatabaseUrl) {
   const target = new URL(integrationDatabaseUrl);
@@ -22,6 +23,22 @@ if (integrationDatabaseUrl) {
     !/^orch_codex_r08_t4_[a-z0-9_]+$/u.test(databaseName)
   ) {
     throw new Error('R08_T4_TEST_DATABASE_URL must target an owned R08-T4 database on port 56471');
+  }
+}
+
+if (partitionDatabaseUrl) {
+  const target = new URL(partitionDatabaseUrl);
+  const databaseName = target.pathname.slice(1);
+  if (
+    (target.protocol !== 'postgres:' && target.protocol !== 'postgresql:') ||
+    target.hostname !== '127.0.0.1' ||
+    target.port !== '56471' ||
+    target.username !== 'deploy' ||
+    !/^orch_codex_r08_partition_[a-z0-9_]+$/u.test(databaseName)
+  ) {
+    throw new Error(
+      'OPS_R08_PARTITION_TEST_DATABASE_URL must target an owned R08 partition test DB on port 56471'
+    );
   }
 }
 
@@ -159,6 +176,71 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T4 metrics ingest (real PostgreSQL
         [ingestClientId]
       );
       expect(legacyRows.rows[0]?.count).toBe('0');
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
+describe.skipIf(!partitionDatabaseUrl)('R08 partition repair (real PostgreSQL)', () => {
+  it('creates a bucket partition outside the current +7-day window and retries ingest', async () => {
+    const pool = new Pool({ connectionString: partitionDatabaseUrl, max: 2 });
+    const ingestClientId = randomUUID();
+    try {
+      await migrateOpsDatabase({
+        query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+          const result = await pool.query(sql, [...parameters] as never[]);
+          return { rows: result.rows as T[] };
+        }
+      });
+
+      const offsetDays = 30 + (Number.parseInt(randomUUID().slice(0, 8), 16) % 365);
+      const { rows: bucketDateRows } = await pool.query<{ bucketDate: string }>(
+        "SELECT to_char(current_date + $1::int, 'YYYY-MM-DD') AS \"bucketDate\"",
+        [offsetDays]
+      );
+      const bucketDate = bucketDateRows[0]!.bucketDate;
+      const partitionName = `realtime_metric_ingest_dedup_${bucketDate.replaceAll('-', '')}`;
+      const before = await pool.query<{ relation: string | null }>(
+        'SELECT to_regclass($1) AS relation',
+        [`public.${partitionName}`]
+      );
+      expect(before.rows[0]?.relation).toBeNull();
+
+      await pool.query(
+        `INSERT INTO ingest_clients (id, client_name, client_kind, service_name)
+         VALUES ($1, $2, 'browser', 'r08-partition-test')`,
+        [ingestClientId, `r08-partition-${randomUUID()}`]
+      );
+      const bucketStart = `${bucketDate}T08:00:00.000Z`;
+      const summary = createRealtimeMetricsSummary(bucketStart);
+      summary.context.release = randomUUID().replaceAll('-', '').padEnd(40, '0').slice(0, 40);
+      const store = new PostgresIngestStore(createPoolDatabase(pool));
+
+      await expect(
+        store.insertMetricsSummary({
+          ingestClientId,
+          idempotencyKey: summary.idempotencyKey,
+          payloadHash: 'd'.repeat(64),
+          receivedAt: new Date(bucketStart),
+          summary,
+          roleBucket: 'admin',
+          authenticatedContext: true
+        })
+      ).resolves.toEqual({ duplicate: false });
+
+      const after = await pool.query<{ relation: string | null }>(
+        'SELECT to_regclass($1) AS relation',
+        [`public.${partitionName}`]
+      );
+      expect(after.rows[0]?.relation).toBe(partitionName);
+      const dedup = await pool.query<{ bucketDate: string }>(
+        `SELECT to_char(bucket_date, 'YYYY-MM-DD') AS "bucketDate"
+         FROM realtime_metric_ingest_dedup
+         WHERE ingest_client_id = $1 AND idempotency_key = $2`,
+        [ingestClientId, summary.idempotencyKey]
+      );
+      expect(dedup.rows).toEqual([{ bucketDate }]);
     } finally {
       await pool.end();
     }

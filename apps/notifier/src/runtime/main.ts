@@ -14,6 +14,7 @@ import {
 import { installNodeTelemetryLifecycle } from '../../../../packages/telemetry-sdk/src/nodeLifecycle.js';
 import { PostgresAlertOutbox } from '../outbox/postgresAlertOutbox.js';
 import { PostgresAlertScheduler } from '../outbox/postgresAlertScheduler.js';
+import { PostgresMetricDedupPartitionScheduler } from '../outbox/postgresMetricDedupPartitionScheduler.js';
 import {
   captureOpsException,
   createNotifierRuntimeTelemetry,
@@ -85,10 +86,21 @@ export async function startOpsNotifier(
       database,
       outbox: new PostgresAlertOutbox(database)
     });
+    const partitionScheduler = new PostgresMetricDedupPartitionScheduler({
+      database,
+      onError: (error) =>
+        captureOpsException(error, {
+          code: 'REALTIME_METRIC_DEDUP_PARTITION_ENSURE_FAILED',
+          source: 'database',
+          level: 'warning'
+        })
+    });
     let stopping = false;
     const finished = (async () => {
       while (!stopping) {
-        await scheduler.schedule(new Date());
+        const now = new Date();
+        await partitionScheduler.schedule(now);
+        await scheduler.schedule(now);
         if (!stopping) await wait(pollIntervalMs);
       }
     })();
