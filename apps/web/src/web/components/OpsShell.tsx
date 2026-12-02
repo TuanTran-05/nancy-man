@@ -38,6 +38,13 @@ export function OpsShell({
         </button>
         <button
           type="button"
+          className={activeRoute === '/realtime' ? 'nav-active' : undefined}
+          onClick={() => navigate('/realtime')}
+        >
+          Realtime
+        </button>
+        <button
+          type="button"
           className={activeRoute === '/issues' ? 'nav-active' : undefined}
           onClick={() => navigate('/issues')}
         >
