@@ -132,12 +132,17 @@ const expectedTrustRoot = [
     '0024_realtime_browser_metrics',
     '0024_realtime_browser_metrics.sql',
     '866ba5c72b375d387b7723cc44bffe4e4c03f3c1b6a5a7cd22feec1e8de66407'
+  ],
+  [
+    '0025_realtime_metric_dedup_partition_lock',
+    '0025_realtime_metric_dedup_partition_lock.sql',
+    '1080b132c411bb3316eef622909fd8ef3ed19cb6790d417ac2eeac39c2ebdf5d'
   ]
 ] as const;
 
 describe('Ops migration manifest', () => {
   it('keeps 0022 pinned and registers the additive database PII grant binding migration', () => {
-    expect(opsMigrationTrustRoot.at(-2)?.id).toBe('0023_database_pii_grant_binding');
+    expect(opsMigrationTrustRoot.at(-3)?.id).toBe('0023_database_pii_grant_binding');
     expect(opsMigrationTrustRoot.find(({ id }) => id === '0022_database_pii_reveal')).toEqual({
       id: '0022_database_pii_reveal',
       fileName: '0022_database_pii_reveal.sql',
@@ -155,7 +160,7 @@ describe('Ops migration manifest', () => {
   });
 
   it('registers R08-T1 with a daily partition key in the dedup primary key', () => {
-    expect(opsMigrationTrustRoot.at(-1)?.id).toBe('0024_realtime_browser_metrics');
+    expect(opsMigrationTrustRoot.at(-2)?.id).toBe('0024_realtime_browser_metrics');
     const metricsMigration = opsMigrationManifest.find(
       ({ id }) => id === '0024_realtime_browser_metrics'
     );
@@ -164,6 +169,21 @@ describe('Ops migration manifest', () => {
       /PRIMARY KEY \(bucket_date, ingest_client_id, idempotency_key\)/u
     );
     expect(metricsMigration?.sql).toContain('ensure_realtime_metric_dedup_partitions');
+  });
+
+  it('pins the forward R08 partition fix with a transaction-scoped advisory lock', () => {
+    const partitionLockMigration = opsMigrationManifest.find(
+      ({ id }) => id === '0025_realtime_metric_dedup_partition_lock'
+    );
+
+    expect(opsMigrationTrustRoot.at(-1)?.id).toBe('0025_realtime_metric_dedup_partition_lock');
+    expect(partitionLockMigration?.sql).toMatch(
+      /pg_advisory_xact_lock\(\s*hashtextextended\(/u
+    );
+    expect(partitionLockMigration?.sql).toContain(
+      'ops:realtime_metric_ingest_dedup:partition-ensure'
+    );
+    expect(partitionLockMigration?.sql).not.toMatch(/\bDROP\s+(?:TABLE|FUNCTION)\b/iu);
   });
 
   it('attests every canonical SQL byte sequence against the pinned trust root', () => {
