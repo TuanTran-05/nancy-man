@@ -37,6 +37,10 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T4 metrics ingest (real PostgreSQL
           return { rows: result.rows as T[] };
         }
       });
+      const bucketStart = '2026-11-25T23:55:00.000Z';
+      await pool.query('SELECT ensure_realtime_metric_dedup_partitions($1::date)', [
+        bucketStart.slice(0, 10)
+      ]);
       await pool.query(
         `INSERT INTO ingest_clients (id, client_name, client_kind, service_name)
          VALUES ($1, $2, 'browser', 'r08-t4-test')`,
@@ -62,7 +66,6 @@ describe.skipIf(!integrationDatabaseUrl)('R08-T4 metrics ingest (real PostgreSQL
         rateLimiter: { allow: async () => true },
         now: () => new Date(currentTime)
       });
-      const bucketStart = '2026-11-25T23:55:00.000Z';
       const summary = createRealtimeMetricsSummary(bucketStart);
       summary.context.release = randomUUID().replaceAll('-', '').padEnd(40, '0').slice(0, 40);
       summary.summary.counters.v2StreamOpens = 2;
