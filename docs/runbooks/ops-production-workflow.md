@@ -38,6 +38,28 @@ After the final Nginx reload has succeeded, a failure to remove only the bounded
 
 The scripts emit only release identifiers, safe status codes, and bounded paths. Never pass environment values, credentials, database URLs, or data through their arguments or logs.
 
+## Topology and freeze fence (OM-05)
+
+`deploy/ops/release-topology.json` declares what a release installs: `units` (the eight current units must stay present), `nginx.vhosts` (`name`, `file`, `serverNames`, optional `retiredFlag` host path), `nginx.externalVhosts` (vhosts Ops does not install, such as `vps.thienuy.edu.vn`, that still need the fence include), `listeners`, optional `binLinks` (`from` absolute link path, `to` path inside the release) and `freezeFloor: true` (the release ships the `edutrack-ops freeze` CLI). Activate reads the topology of the target release and of the current release (a release without the file is the legacy eight-unit/man shape): units only in the target get `enable --now`, units only in the current topology get `disable --now`, and a rollback reverses both. A vhost whose `retiredFlag` file exists (for example `/etc/edutrack-ops/man-retired`) is neither installed nor required.
+
+Operator step performed ONCE as root before the first release that declares `freezeFloor` (activate never creates or edits it):
+
+```bash
+install -d -m 0755 -o root -g root /etc/nginx/edutrack-freeze.d
+```
+
+Then add `include /etc/nginx/edutrack-freeze.d/*.conf;` to the `vps.thienuy.edu.vn` server block in `/etc/nginx/sites-enabled/edutrack`. That vhost belongs to the Platform and is NOT part of the Ops topology; Ops only requires the include. The Ops-owned man vhost carries the include itself.
+
+When either the current or the target topology has `freezeFloor`, activate holds `flock /run/edutrack-ops/activate.lock` (shared with `edutrack-ops freeze on|off`) from preflight until after the post-reload check and reads the database freeze flag LIVE twice (preflight and immediately before the Nginx reload) with `runuser -u edutrack-ops-api -- <release>/apps/api/dist/bin/edutrack-ops freeze status --live`. The CLI of the current release is used when it has `freezeFloor`, otherwise the CLI of the target release (bootstrap). The cached `/run/edutrack-ops/freeze-state` is never consulted. The CLI reads its own credential file; activate passes no DSN or password through arguments, environment, or logs.
+
+| Exit | Code | Meaning |
+|---|---|---|
+| 3 | `FREEZE_FENCE_MISSING` | freeze is on and `/etc/nginx/edutrack-freeze.d` has no `*.conf` |
+| 4 | `FREEZE_INCLUDE_MISSING` | an active server name has a proxying `server` block in the effective `nginx -T` without the include (checked before and after the reload) |
+| 5 | `FREEZE_STATE_UNKNOWN` | the live read failed (CLI absent/failed, credential file absent) |
+
+Exits 3, 4 (before reload) and 5 roll back the candidate without reloading Nginx. Activate never writes to or deletes `/etc/nginx/edutrack-freeze.d`. When no release declares `freezeFloor`, none of these checks run and behavior is unchanged.
+
 ## Test boundary
 
-Automated tests may set the release test mode only with an explicit temporary root matching `/tmp/edutrack-ops-release-test-*`. The root and test command stubs must be non-symlink descendants of that fixture root. Production mode has fixed deployment destinations and rejects every test override. Do not use test mode for a production operation.
+Automated tests (`deploy/ops/activate-release.test.ts`, `release-assets.test.ts`) may set the release test mode only with an explicit temporary root matching `/tmp/edutrack-ops-release-test-*`; host paths (`/etc/edutrack-ops/*`, `/run/edutrack-ops/*`, the fence directory and `binLinks.from`) then live under `<root>/installed`, and `systemctl`, `nginx` and `runuser` are stubs (`EDUTRACK_OPS_TEST_SYSTEMCTL|NGINX|RUNUSER`). The root and test command stubs must be non-symlink descendants of that fixture root. Production mode has fixed deployment destinations and rejects every test override. Do not use test mode for a production operation.

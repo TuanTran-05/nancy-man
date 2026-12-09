@@ -70,6 +70,15 @@ if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then
   NGINX="$(test_command "${EDUTRACK_OPS_TEST_NGINX:-}")" || fail RELEASE_TEST_NGINX_INVALID
   readonly NGINX
   readonly SYSTEMD_ANALYZE="$SYSTEMCTL"
+  readonly HOST_PREFIX="$RELEASE_ROOT/installed"
+  readonly FENCE_DIRECTORY="$HOST_PREFIX/nginx-freeze.d"
+  readonly LOCK_DIRECTORY="$HOST_PREFIX/run"
+  if [[ -n "${EDUTRACK_OPS_TEST_RUNUSER:-}" ]]; then
+    RUNUSER="$(test_command "$EDUTRACK_OPS_TEST_RUNUSER")" || fail RELEASE_TEST_RUNUSER_INVALID
+  else
+    RUNUSER=''
+  fi
+  readonly RUNUSER
 else
   [[ -z "${EDUTRACK_OPS_RELEASE_TEST_ROOT:-}${EDUTRACK_OPS_TEST_SYSTEMCTL:-}${EDUTRACK_OPS_TEST_NGINX:-}" ]] || fail RELEASE_TEST_OVERRIDE_FORBIDDEN
   readonly RELEASE_ROOT=/srv/edutrack-ops
@@ -82,7 +91,15 @@ else
   readonly SYSTEMCTL=/usr/bin/systemctl
   readonly NGINX=/usr/sbin/nginx
   readonly SYSTEMD_ANALYZE=/usr/bin/systemd-analyze
+  readonly HOST_PREFIX=''
+  readonly FENCE_DIRECTORY=/etc/nginx/edutrack-freeze.d
+  readonly LOCK_DIRECTORY=/run/edutrack-ops
+  readonly RUNUSER=/usr/sbin/runuser
 fi
+readonly FREEZE_INCLUDE='include /etc/nginx/edutrack-freeze.d/*.conf;'
+readonly CLI_RELATIVE=apps/api/dist/bin/edutrack-ops
+# Host-absolute paths declared by a topology (retiredFlag, binLinks.from) live under HOST_PREFIX in test mode.
+host_path() { printf '%s%s\n' "$HOST_PREFIX" "$1"; }
 
 readonly SHA="${1:-}"
 [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || fail RELEASE_SHA_INVALID
@@ -90,10 +107,6 @@ readonly RELEASE="$RELEASE_ROOT/releases/$SHA"
 [[ -d "$RELEASE" && ! -L "$RELEASE" ]] || fail RELEASE_TARGET_ABSENT
 [[ -f "$RELEASE/.release-source.json" && -f "$RELEASE/.release-manifest.json" ]] || fail RELEASE_MARKER_ABSENT
 node "$MANIFEST_TOOL" verify "$RELEASE" >/dev/null
-node -e '
-const fs=require("node:fs"); const value=fs.readFileSync(process.argv[1],"utf8");
-if (!/location (?:\^~ )?\/api\/v1\//.test(value) || !/location = \/api\/zalo-bot\/webhook/.test(value) || !/location = \/api\/session \{[\s\S]*?return 410;/.test(value) || /location \/api\/ \{/.test(value)) process.exit(1);
-' "$RELEASE/deploy/ops/nginx/man.thienuy.edu.vn-api.conf" || fail RELEASE_PUBLIC_ROUTING_INVALID
 
 # shellcheck disable=SC2016 # JavaScript template interpolation must reach Node literally.
 node -e '
@@ -106,19 +119,135 @@ if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then
   test_directory_path "$NGINX_DIRECTORY"
 fi
 
-readonly UNITS=(
-  edutrack-ops-api.service
-  edutrack-ops-web.service
-  edutrack-ops-collector.service
-  edutrack-ops-collector-failed@.service
-  edutrack-ops-processor.service
-  edutrack-ops-notifier.service
-  edutrack-ops-sql-worker.service
-  edutrack-ops-migrate.service
-)
+# ---- Topology (release-topology.json) -------------------------------------------------------
+# Emits tab-separated lines: floor, unit, vhost, ext, listener, bin. A release without a topology
+# file is the legacy shape (the eight units and the man vhost), so older releases keep working.
+topology_lines() {
+  node -e '
+const fs = require("node:fs");
+const [file, mode] = process.argv.slice(1);
+const LEGACY_UNITS = [
+  "edutrack-ops-api.service", "edutrack-ops-web.service", "edutrack-ops-collector.service",
+  "edutrack-ops-collector-failed@.service", "edutrack-ops-processor.service",
+  "edutrack-ops-notifier.service", "edutrack-ops-sql-worker.service", "edutrack-ops-migrate.service"
+];
+const bad = () => process.exit(1);
+let t;
+if (!fs.existsSync(file)) {
+  if (mode === "required") process.exit(2);
+  t = {
+    units: LEGACY_UNITS,
+    nginx: {
+      vhosts: [{ name: "man", file: "man.thienuy.edu.vn-api.conf", serverNames: ["man.thienuy.edu.vn"], retiredFlag: "/etc/edutrack-ops/man-retired" }],
+      externalVhosts: [{ serverNames: ["vps.thienuy.edu.vn"] }]
+    },
+    listeners: []
+  };
+} else {
+  try { t = JSON.parse(fs.readFileSync(file, "utf8")); } catch { bad(); }
+}
+const unitRe = /^edutrack-ops-[a-z0-9-]+(?:@)?\.service$/;
+const fileRe = /^[A-Za-z0-9][A-Za-z0-9._-]*\.conf$/;
+const hostRe = /^[A-Za-z0-9.*-]+$/;
+const absRe = /^\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
+const relRe = /^(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
+if (!t || typeof t !== "object" || !Array.isArray(t.units) || !t.nginx || !Array.isArray(t.nginx.vhosts)) bad();
+if (!t.units.every((u) => typeof u === "string" && unitRe.test(u)) || new Set(t.units).size !== t.units.length) bad();
+if (!LEGACY_UNITS.every((u) => t.units.includes(u))) bad();
+const out = [["floor", t.freezeFloor === true ? "1" : "0"]];
+for (const u of t.units) out.push(["unit", u]);
+for (const v of t.nginx.vhosts) {
+  if (!v || typeof v.name !== "string" || !/^[a-z0-9-]+$/.test(v.name) || typeof v.file !== "string" || !fileRe.test(v.file)) bad();
+  if (!Array.isArray(v.serverNames) || v.serverNames.length === 0 || !v.serverNames.every((n) => typeof n === "string" && hostRe.test(n))) bad();
+  if (v.retiredFlag !== undefined && (typeof v.retiredFlag !== "string" || !absRe.test(v.retiredFlag) || v.retiredFlag.includes(".."))) bad();
+  out.push(["vhost", v.name, v.file, v.retiredFlag ?? "-", v.serverNames.join(",")]);
+}
+for (const e of t.nginx.externalVhosts ?? []) {
+  if (!e || !Array.isArray(e.serverNames) || e.serverNames.length === 0 || !e.serverNames.every((n) => typeof n === "string" && hostRe.test(n))) bad();
+  out.push(["ext", e.serverNames.join(",")]);
+}
+for (const l of t.listeners ?? []) {
+  if (!l || typeof l.unit !== "string" || !unitRe.test(l.unit) || !Number.isInteger(l.port) || l.port < 1 || l.port > 65535) bad();
+  out.push(["listener", l.unit, String(l.port)]);
+}
+for (const b of t.binLinks ?? []) {
+  if (!b || typeof b.from !== "string" || !absRe.test(b.from) || b.from.includes("..") || typeof b.to !== "string" || !relRe.test(b.to) || b.to.includes("..")) bad();
+  out.push(["bin", b.from, b.to]);
+}
+process.stdout.write(out.map((line) => line.join("\t")).join("\n") + "\n");
+' "$1" "$2"
+}
+topo_field() { awk -F'\t' -v kind="$2" '$1 == kind { print }' <<< "$1"; }
+
+TARGET_TOPOLOGY="$(topology_lines "$RELEASE/deploy/ops/release-topology.json" required)" || {
+  [[ -f "$RELEASE/deploy/ops/release-topology.json" ]] && fail RELEASE_TOPOLOGY_INVALID
+  fail RELEASE_TOPOLOGY_ABSENT
+}
+readonly TARGET_TOPOLOGY
+[[ ! -L "$RELEASE/deploy/ops/release-topology.json" ]] || fail RELEASE_TOPOLOGY_INVALID
+
+previous=''
+if [[ -L "$RELEASE_ROOT/current" ]]; then
+  candidate="$(readlink -f -- "$RELEASE_ROOT/current" 2>/dev/null || true)"
+  [[ "$candidate" == "$RELEASE_ROOT/releases/"* && -d "$candidate" && ! -L "$candidate" ]] || fail RELEASE_PREVIOUS_POINTER_INVALID
+  previous="$candidate"
+elif [[ -e "$RELEASE_ROOT/current" ]]; then
+  fail RELEASE_PREVIOUS_POINTER_INVALID
+fi
+if [[ -n "$previous" && -f "$previous/deploy/ops/release-topology.json" && ! -L "$previous/deploy/ops/release-topology.json" ]]; then
+  CURRENT_TOPOLOGY="$(topology_lines "$previous/deploy/ops/release-topology.json" required)" || fail RELEASE_PREVIOUS_TOPOLOGY_INVALID
+else
+  CURRENT_TOPOLOGY="$(topology_lines /nonexistent optional)"
+fi
+readonly CURRENT_TOPOLOGY
+
+topology_units() { topo_field "$1" unit | cut -f2; }
+# Active vhost lines (name, file, retiredFlag, names) of a topology: retired vhosts are dropped.
+topology_active_vhosts() {
+  local line flag
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    flag="$(cut -f4 <<< "$line")"
+    if [[ "$flag" != '-' && -e "$(host_path "$flag")" ]]; then continue; fi
+    printf '%s\n' "$line"
+  done < <(topo_field "$1" vhost)
+}
+topology_active_names() {
+  { topology_active_vhosts "$1" | cut -f5; topo_field "$1" ext | cut -f2; } | tr ',' '\n' | awk 'NF' | sort -u
+}
+
+mapfile -t UNITS < <(topology_units "$TARGET_TOPOLOGY")
+mapfile -t CURRENT_UNITS < <(topology_units "$CURRENT_TOPOLOGY")
+mapfile -t NEW_UNITS < <(comm -23 <(printf '%s\n' "${UNITS[@]}" | sort) <(printf '%s\n' "${CURRENT_UNITS[@]}" | sort))
+mapfile -t REMOVED_UNITS < <(comm -13 <(printf '%s\n' "${UNITS[@]}" | sort) <(printf '%s\n' "${CURRENT_UNITS[@]}" | sort))
+mapfile -t ACTIVE_VHOST_LINES < <(topology_active_vhosts "$TARGET_TOPOLOGY")
+mapfile -t BIN_LINES < <(topo_field "$TARGET_TOPOLOGY" bin)
+TARGET_FLOOR="$(topo_field "$TARGET_TOPOLOGY" floor | cut -f2)"
+CURRENT_FLOOR="$(topo_field "$CURRENT_TOPOLOGY" floor | cut -f2)"
+FLOOR_ACTIVE=0
+FREEZE_CLI_RELEASE="$RELEASE"
+if [[ "$CURRENT_FLOOR" == 1 ]]; then FLOOR_ACTIVE=1; FREEZE_CLI_RELEASE="$previous"; fi
+if [[ "$TARGET_FLOOR" == 1 ]]; then FLOOR_ACTIVE=1; fi
+
 for unit in "${UNITS[@]}"; do [[ -f "$RELEASE/deploy/ops/systemd/$unit" && ! -L "$RELEASE/deploy/ops/systemd/$unit" ]] || fail RELEASE_UNIT_ASSET_ABSENT; done
-readonly VHOST=man.thienuy.edu.vn-api.conf
-[[ -f "$RELEASE/deploy/ops/nginx/$VHOST" && ! -L "$RELEASE/deploy/ops/nginx/$VHOST" ]] || fail RELEASE_NGINX_ASSET_ABSENT
+VHOST_FILES=()
+for line in "${ACTIVE_VHOST_LINES[@]}"; do
+  file="$(cut -f3 <<< "$line")"
+  [[ -f "$RELEASE/deploy/ops/nginx/$file" && ! -L "$RELEASE/deploy/ops/nginx/$file" ]] || fail RELEASE_NGINX_ASSET_ABSENT
+  VHOST_FILES+=("$file")
+  if [[ "$file" == man.thienuy.edu.vn-api.conf ]]; then
+    node -e '
+const fs=require("node:fs"); const value=fs.readFileSync(process.argv[1],"utf8");
+if (!/location (?:\^~ )?\/api\/v1\//.test(value) || !/location = \/api\/zalo-bot\/webhook/.test(value) || !/location = \/api\/session \{[\s\S]*?return 410;/.test(value) || /location \/api\/ \{/.test(value)) process.exit(1);
+' "$RELEASE/deploy/ops/nginx/$file" || fail RELEASE_PUBLIC_ROUTING_INVALID
+  fi
+done
+BIN_FROM=(); BIN_TO=()
+for line in "${BIN_LINES[@]}"; do
+  to="$(cut -f3 <<< "$line")"
+  [[ -f "$RELEASE/$to" && ! -L "$RELEASE/$to" ]] || fail RELEASE_BINLINK_TARGET_ABSENT
+  BIN_FROM+=("$(cut -f2 <<< "$line")"); BIN_TO+=("$to")
+done
 for required in \
   apps/api/dist/apps/api/src/runtime/main.js \
   apps/notifier/dist/apps/notifier/src/runtime/main.js \
@@ -140,18 +269,70 @@ else
 fi
 nginx_preflight="$(mktemp "$TEMP_DIRECTORY/edutrack-ops-nginx-preflight.XXXXXX")"
 trap 'rm -f -- "$nginx_preflight"' EXIT
-printf 'events {}\nhttp { include %s; }\n' "$RELEASE/deploy/ops/nginx/$VHOST" > "$nginx_preflight"
+{
+  printf 'events {}\nhttp {'
+  for file in "${VHOST_FILES[@]}"; do printf ' include %s;' "$RELEASE/deploy/ops/nginx/$file"; done
+  printf ' }\n'
+} > "$nginx_preflight"
 "$NGINX" -t -c "$nginx_preflight" >/dev/null 2>&1 || fail RELEASE_NGINX_PREFLIGHT_FAILED
 rm -f -- "$nginx_preflight"
 trap - EXIT
 
-previous=''
-if [[ -L "$RELEASE_ROOT/current" ]]; then
-  candidate="$(readlink -f -- "$RELEASE_ROOT/current" 2>/dev/null || true)"
-  [[ "$candidate" == "$RELEASE_ROOT/releases/"* && -d "$candidate" && ! -L "$candidate" ]] || fail RELEASE_PREVIOUS_POINTER_INVALID
-  previous="$candidate"
-elif [[ -e "$RELEASE_ROOT/current" ]]; then
-  fail RELEASE_PREVIOUS_POINTER_INVALID
+# ---- Freeze fence (only once a release declares freezeFloor) --------------------------------
+# The DB freeze flag is read LIVE through the edutrack-ops CLI (never from /run/.../freeze-state),
+# as the service user. The CLI reads its own credential; nothing secret is on argv, env or logs.
+freeze_live() {
+  local cli="$FREEZE_CLI_RELEASE/$CLI_RELATIVE" out
+  local -a clean_env=(PATH=/usr/bin:/bin)
+  [[ -n "${EDUTRACK_OPS_RELEASE_TEST_ROOT:-}" ]] && clean_env+=("EDUTRACK_OPS_RELEASE_TEST_ROOT=$EDUTRACK_OPS_RELEASE_TEST_ROOT")
+  [[ -f "$cli" && -x "$cli" && ! -L "$cli" && -n "$RUNUSER" && -x "$RUNUSER" ]] || return 1
+  out="$(env -i "${clean_env[@]}" "$RUNUSER" -u edutrack-ops-api -- "$cli" freeze status --live 2>/dev/null)" || return 1
+  [[ "$out" == on || "$out" == off ]] || return 1
+  printf '%s\n' "$out"
+}
+fence_present() {
+  [[ -d "$FENCE_DIRECTORY" && ! -L "$FENCE_DIRECTORY" ]] || return 1
+  compgen -G "$FENCE_DIRECTORY/*.conf" >/dev/null
+}
+GATE_CODE=0
+GATE_MESSAGE=''
+freeze_gate() {
+  local state
+  state="$(freeze_live)" || { GATE_CODE=5; GATE_MESSAGE=FREEZE_STATE_UNKNOWN; return 1; }
+  if [[ "$state" == on ]] && ! fence_present; then GATE_CODE=3; GATE_MESSAGE=FREEZE_FENCE_MISSING; return 1; fi
+  return 0
+}
+# Every active (non-retired Ops vhost + external) server name must have the fence include in EACH of
+# its proxying server blocks of the effective nginx configuration. Redirect-only blocks are exempt.
+validate_fence_include() {
+  local names_topology="$1" names
+  names="$(topology_active_names "$names_topology")"
+  "$NGINX" -T 2>/dev/null | node -e '
+const text = require("node:fs").readFileSync(0, "utf8").replace(/#[^\n]*/g, "");
+const required = process.argv.slice(1);
+const include = /include\s+\/etc\/nginx\/edutrack-freeze\.d\/\*\.conf\s*;/;
+const blocks = [];
+const re = /\bserver\s*\{/g;
+let match;
+while ((match = re.exec(text))) {
+  let depth = 1, i = re.lastIndex;
+  while (i < text.length && depth > 0) { const c = text[i++]; if (c === "{") depth++; else if (c === "}") depth--; }
+  const body = text.slice(re.lastIndex, i);
+  const names = [...body.matchAll(/server_name\s+([^;]+);/g)].flatMap((m) => m[1].trim().split(/\s+/));
+  blocks.push({ names, proxy: /\bproxy_pass\b/.test(body), include: include.test(body) });
+  re.lastIndex = i;
+}
+for (const name of required) {
+  const proxying = blocks.filter((b) => b.names.includes(name) && b.proxy);
+  if (proxying.length === 0 || proxying.some((b) => !b.include)) process.exit(1);
+}
+' ${names}
+}
+if [[ "$FLOOR_ACTIVE" == 1 ]]; then
+  if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then ensure_test_directory "$LOCK_DIRECTORY"; else mkdir -p -- "$LOCK_DIRECTORY"; fi
+  exec 9>"$LOCK_DIRECTORY/activate.lock"
+  flock -w 60 9 || fail ACTIVATE_LOCK_BUSY
+  if ! freeze_gate; then printf '%s\n' "$GATE_MESSAGE" >&2; exit "$GATE_CODE"; fi
 fi
 
 readonly SERVICES=(
@@ -174,13 +355,15 @@ cleanup_transaction() {
 trap cleanup_transaction EXIT
 chmod 0700 -- "$transaction_directory" || fail RELEASE_TRANSACTION_DIRECTORY_INVALID
 
-declare -a CONFIG_DESTINATIONS CONFIG_SOURCES CONFIG_STATE CONFIG_MODE SERVICE_ACTIVE CANDIDATE_ATTEMPTED
+declare -a CONFIG_DESTINATIONS CONFIG_SOURCES CONFIG_STATE CONFIG_MODE SERVICE_ACTIVE CANDIDATE_ATTEMPTED REMOVED_ACTIVE BIN_STATE BIN_PREVIOUS
 for unit in "${UNITS[@]}"; do
   CONFIG_DESTINATIONS+=("$UNIT_DIRECTORY/$unit")
   CONFIG_SOURCES+=("$RELEASE/deploy/ops/systemd/$unit")
 done
-CONFIG_DESTINATIONS+=("$NGINX_DIRECTORY/$VHOST")
-CONFIG_SOURCES+=("$RELEASE/deploy/ops/nginx/$VHOST")
+for file in "${VHOST_FILES[@]}"; do
+  CONFIG_DESTINATIONS+=("$NGINX_DIRECTORY/$file")
+  CONFIG_SOURCES+=("$RELEASE/deploy/ops/nginx/$file")
+done
 for index in "${!CONFIG_DESTINATIONS[@]}"; do
   if [[ -e "${CONFIG_DESTINATIONS[$index]}" || -L "${CONFIG_DESTINATIONS[$index]}" ]]; then
     [[ -f "${CONFIG_DESTINATIONS[$index]}" && ! -L "${CONFIG_DESTINATIONS[$index]}" ]] || fail RELEASE_PRIOR_CONFIG_INVALID
@@ -194,15 +377,40 @@ done
 for service in "${SERVICES[@]}"; do
   if "$SYSTEMCTL" is-active --quiet "$service"; then SERVICE_ACTIVE+=(active); else SERVICE_ACTIVE+=(inactive); fi
 done
+for unit in "${REMOVED_UNITS[@]}"; do
+  if "$SYSTEMCTL" is-active --quiet "$unit"; then REMOVED_ACTIVE+=(active); else REMOVED_ACTIVE+=(inactive); fi
+done
+for index in "${!BIN_FROM[@]}"; do
+  destination="$(host_path "${BIN_FROM[$index]}")"
+  if [[ -L "$destination" ]]; then
+    BIN_STATE[index]=link
+    BIN_PREVIOUS[index]="$(readlink -- "$destination")"
+  elif [[ -e "$destination" ]]; then
+    fail RELEASE_BINLINK_DESTINATION_INVALID
+  else
+    BIN_STATE[index]=absent
+  fi
+done
 
 rollback() {
-  local primary="$1" rollback_failed=0 index service state
+  local primary="$1" code="${2:-1}" skip_reload="${3:-0}" rollback_failed=0 index service state destination
   for index in "${!SERVICES[@]}"; do
     if [[ "${CANDIDATE_ATTEMPTED[$index]:-0}" == 1 ]]; then
       "$SYSTEMCTL" stop "${SERVICES[$index]}" >/dev/null 2>&1 || rollback_failed=1
     fi
   done
+  for service in "${NEW_UNITS[@]}"; do
+    "$SYSTEMCTL" disable --now "$service" >/dev/null 2>&1 || rollback_failed=1
+  done
   if [[ -n "$previous" ]]; then swap_pointer "$previous" || rollback_failed=1; else rm -f -- "$RELEASE_ROOT/current" || rollback_failed=1; fi
+  for index in "${!BIN_FROM[@]}"; do
+    destination="$(host_path "${BIN_FROM[$index]}")"
+    if [[ "${BIN_STATE[$index]}" == link ]]; then
+      replace_link "${BIN_PREVIOUS[$index]}" "$destination" || rollback_failed=1
+    else
+      rm -f -- "$destination" || rollback_failed=1
+    fi
+  done
   for index in "${!CONFIG_DESTINATIONS[@]}"; do
     if [[ "${CONFIG_STATE[$index]}" == present ]]; then
       install -D -m "${CONFIG_MODE[$index]}" -- "$transaction_directory/config-$index" "${CONFIG_DESTINATIONS[$index]}" || rollback_failed=1
@@ -216,18 +424,33 @@ rollback() {
     state="${SERVICE_ACTIVE[$index]}"
     if [[ "$state" == active ]]; then "$SYSTEMCTL" start "$service" >/dev/null 2>&1 || rollback_failed=1; fi
   done
-  "$NGINX" -s reload >/dev/null 2>&1 || rollback_failed=1
+  for index in "${!REMOVED_UNITS[@]}"; do
+    if [[ "${REMOVED_ACTIVE[$index]}" == active ]]; then "$SYSTEMCTL" enable --now "${REMOVED_UNITS[$index]}" >/dev/null 2>&1 || rollback_failed=1; fi
+  done
+  if [[ "$skip_reload" != 1 ]]; then
+    "$NGINX" -s reload >/dev/null 2>&1 || rollback_failed=1
+    # The restored configuration is live again: re-check the freeze include against the previous
+    # topology. Warn only (own marker); the primary exit code and message are unchanged.
+    if [[ "$FLOOR_ACTIVE" == 1 ]] && ! validate_fence_include "$CURRENT_TOPOLOGY"; then
+      printf 'RELEASE_ROLLBACK_FREEZE_INCLUDE_MISSING\n' >&2
+    fi
+  fi
   cleanup_transaction || rollback_failed=1
   trap - EXIT
   if [[ "$rollback_failed" == 1 ]]; then printf 'RELEASE_ROLLBACK_FAILED primary=%s\n' "$primary" >&2; fi
   printf '%s\n' "$primary" >&2
-  exit 1
+  exit "$code"
 }
 
 swap_pointer() {
   local target="$1" temporary="$RELEASE_ROOT/.current.${SHA}.$$"
   ln -s -- "$target" "$temporary" || return 1
   if ! mv -T -- "$temporary" "$RELEASE_ROOT/current"; then rm -f -- "$temporary"; return 1; fi
+}
+replace_link() {
+  local target="$1" destination="$2" temporary="${2}.activate.$$"
+  ln -s -- "$target" "$temporary" || return 1
+  if ! mv -T -- "$temporary" "$destination"; then rm -f -- "$temporary"; return 1; fi
 }
 
 for service in edutrack-ops-web.service edutrack-ops-collector.service; do "$SYSTEMCTL" stop "$service" || rollback RELEASE_WRITER_COHORT_STOP_FAILED; done
@@ -236,8 +459,10 @@ for service in edutrack-ops-web.service edutrack-ops-collector.service; do "$SYS
 if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then
   ensure_test_directory "$UNIT_DIRECTORY"
   ensure_test_directory "$NGINX_DIRECTORY"
+  for index in "${!BIN_FROM[@]}"; do ensure_test_directory "$(dirname -- "$(host_path "${BIN_FROM[$index]}")")"; done
 else
   mkdir -p -- "$UNIT_DIRECTORY" "$NGINX_DIRECTORY" || rollback RELEASE_CONFIG_DIRECTORY_FAILED
+  for index in "${!BIN_FROM[@]}"; do [[ -d "$(dirname -- "${BIN_FROM[$index]}")" ]] || rollback RELEASE_BINLINK_DIRECTORY_ABSENT; done
 fi
 for index in "${!CONFIG_DESTINATIONS[@]}"; do
   if [[ -e "${CONFIG_DESTINATIONS[$index]}" || -L "${CONFIG_DESTINATIONS[$index]}" ]]; then
@@ -248,6 +473,9 @@ done
 "$SYSTEMCTL" daemon-reload || rollback RELEASE_DAEMON_RELOAD_FAILED
 
 swap_pointer "$RELEASE" || rollback RELEASE_POINTER_SWAP_FAILED
+for index in "${!BIN_FROM[@]}"; do
+  replace_link "$RELEASE/${BIN_TO[$index]}" "$(host_path "${BIN_FROM[$index]}")" || rollback RELEASE_BINLINK_FAILED
+done
 
 for index in 0 1 2 3 4; do
   service="${SERVICES[$index]}"
@@ -259,7 +487,18 @@ for index in 5 6; do
   CANDIDATE_ATTEMPTED[index]=1
   "$SYSTEMCTL" start "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
 done
+for service in "${NEW_UNITS[@]}"; do "$SYSTEMCTL" enable --now "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED; done
+for service in "${REMOVED_UNITS[@]}"; do "$SYSTEMCTL" disable --now "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED; done
+
+if [[ "$FLOOR_ACTIVE" == 1 ]]; then
+  # Second LIVE read right before reload: the flag may have turned on after the preflight.
+  if ! freeze_gate; then rollback "$GATE_MESSAGE" "$GATE_CODE" 1; fi
+  validate_fence_include "$TARGET_TOPOLOGY" || rollback FREEZE_INCLUDE_MISSING 4 1
+fi
 "$NGINX" -s reload || rollback RELEASE_NGINX_RELOAD_FAILED
+if [[ "$FLOOR_ACTIVE" == 1 ]]; then
+  validate_fence_include "$TARGET_TOPOLOGY" || rollback FREEZE_INCLUDE_MISSING 4
+fi
 if ! cleanup_transaction 2>/dev/null; then
   artifact_basename="${transaction_directory##*/}"
   trap - EXIT

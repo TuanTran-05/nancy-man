@@ -1,0 +1,569 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { describe, expect, it } from 'vitest';
+
+const activate = fileURLToPath(new URL('./activate-release.sh', import.meta.url));
+const manifestTool = fileURLToPath(new URL('./release-manifest.mjs', import.meta.url));
+
+const CORE_UNITS = [
+  'edutrack-ops-api.service',
+  'edutrack-ops-web.service',
+  'edutrack-ops-collector.service',
+  'edutrack-ops-collector-failed@.service',
+  'edutrack-ops-processor.service',
+  'edutrack-ops-notifier.service',
+  'edutrack-ops-sql-worker.service',
+  'edutrack-ops-migrate.service'
+];
+const INGEST_UNIT = 'edutrack-ops-ingest.service';
+const MAN_VHOST = 'man.thienuy.edu.vn-api.conf';
+const RETIRED_FLAG = '/etc/edutrack-ops/man-retired';
+const INCLUDE_LINE = 'include /etc/nginx/edutrack-freeze.d/*.conf;';
+const ROUTING = `server {
+  server_name man.thienuy.edu.vn;
+  ${INCLUDE_LINE}
+  location ^~ /api/v1/ { proxy_pass http://127.0.0.1:3100; }
+  location = /api/zalo-bot/webhook { proxy_pass http://127.0.0.1:3101; }
+  location = /api/session { return 410; }
+  location / { proxy_pass http://127.0.0.1:3101; }
+}
+`;
+const SECRET = 'SECRET_SENTINEL';
+
+type Topology = {
+  units: string[];
+  nginx: {
+    vhosts: Array<{ name: string; file: string; serverNames: string[]; retiredFlag?: string }>;
+    externalVhosts: Array<{ serverNames: string[] }>;
+  };
+  listeners: Array<{ unit: string; port: number }>;
+  binLinks?: Array<{ from: string; to: string }>;
+  freezeFloor?: true;
+};
+
+function topology(extra: Partial<Topology> = {}): Topology {
+  return {
+    units: [...CORE_UNITS],
+    nginx: {
+      vhosts: [
+        {
+          name: 'man',
+          file: MAN_VHOST,
+          serverNames: ['man.thienuy.edu.vn'],
+          retiredFlag: RETIRED_FLAG
+        }
+      ],
+      externalVhosts: [{ serverNames: ['vps.thienuy.edu.vn'] }]
+    },
+    listeners: [
+      { unit: 'edutrack-ops-api.service', port: 3100 },
+      { unit: 'edutrack-ops-web.service', port: 3101 }
+    ],
+    ...extra
+  };
+}
+
+function fixtureRoot(): string {
+  const directory = mkdtempSync(join(tmpdir(), 'edutrack-ops-release-test-activate-'));
+  mkdirSync(join(directory, 'releases'), { recursive: true });
+  mkdirSync(join(directory, 'stubs'), { recursive: true });
+  return directory;
+}
+
+function executable(path: string, body: string): string {
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeFileSync(path, `#!/usr/bin/env bash\nset -uo pipefail\n${body}\n`);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+const FREEZE_CLI = `
+ROOT="$EDUTRACK_OPS_RELEASE_TEST_ROOT"
+printf '%s\\n' "$*" >> "$ROOT/cli-argv.log"
+env >> "$ROOT/cli-env.log"
+LOCK="$ROOT/installed/run/activate.lock"
+if flock -n "$LOCK" true 2>/dev/null; then echo free >> "$ROOT/cli-lock.log"; else echo held >> "$ROOT/cli-lock.log"; fi
+[ -f "$ROOT/credential" ] || exit 1
+[ ! -f "$ROOT/freeze-exit" ] || exit "$(cat "$ROOT/freeze-exit")"
+n=$(( $(cat "$ROOT/freeze-count" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$ROOT/freeze-count"
+line="$(sed -n "\${n}p" "$ROOT/freeze-sequence")"
+[ -n "$line" ] || line="$(tail -n 1 "$ROOT/freeze-sequence")"
+printf '%s\\n' "$line"
+`;
+
+function makeRelease(
+  root: string,
+  sha: string,
+  topo: Topology | null,
+  options: { cli?: boolean } = {}
+): string {
+  const release = join(root, 'releases', sha);
+  for (const file of [
+    'apps/api/dist/apps/api/src/runtime/main.js',
+    'apps/notifier/dist/apps/notifier/src/runtime/main.js',
+    'apps/processor/dist/apps/processor/src/runtime/main.js',
+    'apps/sql-worker/dist/apps/sql-worker/src/index.js',
+    'apps/web/dist/server/web-entry.js',
+    'apps/web/dist/server/collector-entry.js',
+    'apps/web/dist/server/failsafe-entry.js'
+  ]) {
+    mkdirSync(join(release, file, '..'), { recursive: true });
+    writeFileSync(join(release, file), `// ${file}\n`);
+  }
+  const units = new Set([...CORE_UNITS, ...(topo?.units ?? [])]);
+  for (const unit of units) {
+    mkdirSync(join(release, 'deploy/ops/systemd'), { recursive: true });
+    writeFileSync(join(release, 'deploy/ops/systemd', unit), `[Unit]\nDescription=${unit} ${sha.slice(0, 4)}\n`);
+  }
+  mkdirSync(join(release, 'deploy/ops/nginx'), { recursive: true });
+  writeFileSync(join(release, 'deploy/ops/nginx', MAN_VHOST), ROUTING);
+  if (topo) {
+    writeFileSync(join(release, 'deploy/ops/release-topology.json'), `${JSON.stringify(topo, null, 2)}\n`);
+  }
+  if (options.cli) executable(join(release, 'apps/api/dist/bin/edutrack-ops'), FREEZE_CLI);
+  for (const link of topo?.binLinks ?? []) {
+    executable(join(release, link.to), 'exit 0');
+  }
+  const generated = spawnSync(process.execPath, [manifestTool, 'generate', release], {
+    encoding: 'utf8'
+  });
+  if (generated.status !== 0) throw new Error(generated.stderr);
+  const digest = createHash('sha256')
+    .update(`${JSON.stringify(JSON.parse(readFileSync(join(release, '.release-manifest.json'), 'utf8')))}\n`)
+    .digest('hex');
+  writeFileSync(
+    join(release, '.release-source.json'),
+    `${JSON.stringify({ gitSha: sha, treeSha: 'b'.repeat(40), manifestDigest: digest })}\n`
+  );
+  return release;
+}
+
+function nginxConfig(
+  blocks: Array<{ names: string[]; include: boolean; proxy?: boolean }>
+): string {
+  return `${blocks
+    .map(
+      (block) =>
+        `server {\n  listen 443 ssl;\n  server_name ${block.names.join(' ')};\n${
+          block.include ? `  ${INCLUDE_LINE}\n` : ''
+        }  location / { ${block.proxy === false ? 'return 308 https://x;' : 'proxy_pass http://127.0.0.1:3101;'} }\n}\n`
+    )
+    .join('')}`;
+}
+
+const GOOD_NGINX = nginxConfig([
+  { names: ['man.thienuy.edu.vn'], include: true },
+  { names: ['vps.thienuy.edu.vn'], include: true }
+]);
+
+type Setup = {
+  root: string;
+  prev: string;
+  next: string;
+};
+
+function setup(options: {
+  previous?: Topology | null;
+  target: Topology;
+  previousCli?: boolean;
+  targetCli?: boolean;
+  active?: string[];
+  freeze?: string[];
+  fence?: boolean;
+  credential?: boolean;
+  nginxT?: string;
+  /** Effective `nginx -T` output after the Nth `nginx -s reload` (index = reloads so far; 0 = before any). */
+  nginxTByReload?: Record<number, string>;
+  systemctlExtra?: string;
+}): Setup {
+  const root = fixtureRoot();
+  const prevSha = 'a'.repeat(40);
+  const nextSha = 'c'.repeat(40);
+  const previousTopo = options.previous === undefined ? topology() : options.previous;
+  const prev = makeRelease(root, prevSha, previousTopo, { cli: options.previousCli });
+  const next = makeRelease(root, nextSha, options.target, { cli: options.targetCli });
+  symlinkSync(prev, join(root, 'current'));
+  mkdirSync(join(root, 'installed/systemd'), { recursive: true });
+  mkdirSync(join(root, 'installed/nginx'), { recursive: true });
+  mkdirSync(join(root, 'installed/run'), { recursive: true });
+  if (options.fence !== undefined) {
+    mkdirSync(join(root, 'installed/nginx-freeze.d'), { recursive: true });
+    if (options.fence) writeFileSync(join(root, 'installed/nginx-freeze.d/00-freeze.conf'), 'return 503;\n');
+  }
+  if (options.credential !== false) writeFileSync(join(root, 'credential'), `postgresql://u:${SECRET}@db/x\n`);
+  writeFileSync(join(root, 'freeze-sequence'), `${(options.freeze ?? ['off']).join('\n')}\n`);
+  writeFileSync(join(root, 'active.txt'), `${(options.active ?? []).join('\n')}\n`);
+  writeFileSync(join(root, 'nginx-T.txt'), options.nginxT ?? GOOD_NGINX);
+  for (const [count, text] of Object.entries(options.nginxTByReload ?? {})) {
+    writeFileSync(join(root, `nginx-T-${count}.txt`), text);
+  }
+  executable(
+    join(root, 'stubs/systemctl'),
+    `printf '%s\\n' "$*" >> "$EDUTRACK_OPS_RELEASE_TEST_ROOT/calls.log"
+case "$1" in
+  verify) exit 0;;
+  is-active) grep -qx "$3" "$EDUTRACK_OPS_RELEASE_TEST_ROOT/active.txt" && exit 0 || exit 1;;
+esac
+${options.systemctlExtra ?? ''}
+exit 0`
+  );
+  executable(
+    join(root, 'stubs/nginx'),
+    `R="$EDUTRACK_OPS_RELEASE_TEST_ROOT"
+printf 'nginx %s\\n' "$*" >> "$R/calls.log"
+n=$(cat "$R/reload-count" 2>/dev/null || echo 0)
+case "$1" in
+  -s) [ "$2" = reload ] && echo $((n + 1)) > "$R/reload-count";;
+  -T) if [ -f "$R/nginx-T-$n.txt" ]; then cat "$R/nginx-T-$n.txt"; else cat "$R/nginx-T.txt"; fi;;
+esac
+exit 0`
+  );
+  executable(
+    join(root, 'stubs/runuser'),
+    `printf '%s\\n' "$*" >> "$EDUTRACK_OPS_RELEASE_TEST_ROOT/runuser.log"
+[ "$1" = -u ] && shift 2
+[ "$1" = -- ] && shift
+exec "$@"`
+  );
+  return { root, prev, next };
+}
+
+function runActivate(
+  s: Setup,
+  args: string[] = ['c'.repeat(40)],
+  extraEnv: Record<string, string> = {}
+): { status: number | null; stdout: string; stderr: string; calls: string } {
+  const result = spawnSync('bash', [activate, ...args], {
+    env: {
+      ...process.env,
+      ...extraEnv,
+      EDUTRACK_OPS_RELEASE_TEST_MODE: '1',
+      EDUTRACK_OPS_RELEASE_TEST_ROOT: s.root,
+      EDUTRACK_OPS_TEST_SYSTEMCTL: join(s.root, 'stubs/systemctl'),
+      EDUTRACK_OPS_TEST_NGINX: join(s.root, 'stubs/nginx'),
+      EDUTRACK_OPS_TEST_RUNUSER: join(s.root, 'stubs/runuser')
+    },
+    encoding: 'utf8'
+  });
+  const callsPath = join(s.root, 'calls.log');
+  return {
+    status: result.status,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    calls: existsSync(callsPath) ? readFileSync(callsPath, 'utf8') : ''
+  };
+}
+
+const read = (path: string) => readFileSync(path, 'utf8');
+const reloads = (calls: string) => calls.split('\n').filter((line) => line === 'nginx -s reload').length;
+
+describe('topology-driven activate-release', () => {
+  it('installs units declared by target topology and stops units only in current topology', () => {
+    const withIngest = topology({ units: [...CORE_UNITS, INGEST_UNIT] });
+    const forward = setup({ previous: topology(), target: withIngest });
+    const forwardResult = runActivate(forward);
+    expect(forwardResult.status).toBe(0);
+    expect(forwardResult.calls).toContain(`enable --now ${INGEST_UNIT}`);
+    expect(read(join(forward.root, 'installed/systemd', INGEST_UNIT))).toContain('Description');
+
+    const backward = setup({ previous: withIngest, target: topology(), active: [INGEST_UNIT] });
+    const backwardResult = runActivate(backward);
+    expect(backwardResult.status).toBe(0);
+    expect(backwardResult.calls).toContain(`disable --now ${INGEST_UNIT}`);
+  });
+
+  it('rolls back new units and restores previous vhost files, removing vhosts not in previous topology', () => {
+    const extraVhost = { name: 'extra', file: 'extra.conf', serverNames: ['extra.example'] };
+    const target = topology({
+      units: [...CORE_UNITS, INGEST_UNIT],
+      nginx: { ...topology().nginx, vhosts: [...topology().nginx.vhosts, extraVhost] }
+    });
+    const s = setup({
+      previous: topology(),
+      target,
+      systemctlExtra: `case "$*" in "restart edutrack-ops-sql-worker.service") exit 9;; esac`
+    });
+    writeFileSync(join(s.next, 'deploy/ops/nginx/extra.conf'), 'server { server_name extra.example; }\n');
+    writeFileSync(join(s.root, 'installed/nginx', MAN_VHOST), 'old-man-vhost\n');
+    // rebuild manifest after adding the extra vhost asset
+    spawnSync(process.execPath, [manifestTool, 'generate', s.next]);
+    const digest = createHash('sha256')
+      .update(`${JSON.stringify(JSON.parse(read(join(s.next, '.release-manifest.json'))))}\n`)
+      .digest('hex');
+    writeFileSync(
+      join(s.next, '.release-source.json'),
+      `${JSON.stringify({ gitSha: 'c'.repeat(40), treeSha: 'b'.repeat(40), manifestDigest: digest })}\n`
+    );
+    const result = runActivate(s);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('RELEASE_ACTIVATION_SERVICE_FAILED');
+    expect(read(join(s.root, 'installed/nginx', MAN_VHOST))).toBe('old-man-vhost\n');
+    expect(existsSync(join(s.root, 'installed/nginx/extra.conf'))).toBe(false);
+    expect(readlinkSync(join(s.root, 'current'))).toBe(s.prev);
+    expect(result.calls).toContain(`disable --now ${INGEST_UNIT}`);
+  });
+
+  it('never writes or deletes the freeze fence directory', () => {
+    const s = setup({
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      freeze: ['on']
+    });
+    const fenceFile = join(s.root, 'installed/nginx-freeze.d/00-freeze.conf');
+    const before = read(fenceFile);
+    expect(runActivate(s).status).toBe(0);
+    expect(read(fenceFile)).toBe(before);
+    // rollback path
+    const failing = setup({
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      freeze: ['on'],
+      systemctlExtra: `case "$*" in "restart edutrack-ops-api.service") exit 9;; esac`
+    });
+    const failingFile = join(failing.root, 'installed/nginx-freeze.d/00-freeze.conf');
+    const failingBefore = read(failingFile);
+    expect(runActivate(failing).status).toBe(1);
+    expect(read(failingFile)).toBe(failingBefore);
+  });
+
+  it('refuses when DB freeze flag is on and fence dir is empty', () => {
+    const s = setup({
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: false,
+      freeze: ['on']
+    });
+    const result = runActivate(s);
+    expect(result.status).toBe(3);
+    expect(result.stderr).toContain('FREEZE_FENCE_MISSING');
+    expect(readlinkSync(join(s.root, 'current'))).toBe(s.prev);
+    expect(reloads(result.calls)).toBe(0);
+  });
+
+  it('decides only on a live read, never on the cache file or an assume flag', () => {
+    const s = setup({
+      previous: topology({ freezeFloor: true }),
+      previousCli: true,
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: false
+    });
+    writeFileSync(join(s.root, 'installed/run/freeze-state'), 'off\n');
+    writeFileSync(join(s.root, 'freeze-exit'), '7');
+    const result = runActivate(s);
+    expect(result.status).toBe(5);
+    expect(result.stderr).toContain('FREEZE_STATE_UNKNOWN');
+    expect(read(join(s.root, 'runuser.log'))).toContain(
+      `${join(s.prev, 'apps/api/dist/bin/edutrack-ops')} freeze status --live`
+    );
+    expect(reloads(result.calls)).toBe(0);
+    const assume = runActivate(s, ['--assume-no-freeze']);
+    expect(assume.status).not.toBe(0);
+    expect(assume.stderr).toContain('RELEASE_SHA_INVALID');
+  });
+
+  it('stops when freeze turns on between preflight and reload', () => {
+    const s = setup({
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: false,
+      freeze: ['off', 'on']
+    });
+    const result = runActivate(s);
+    expect(result.status).toBe(3);
+    expect(result.stderr).toContain('FREEZE_FENCE_MISSING');
+    expect(read(join(s.root, 'freeze-count'))).toBe('2\n');
+    expect(reloads(result.calls)).toBe(0);
+    expect(readlinkSync(join(s.root, 'current'))).toBe(s.prev);
+  });
+
+  it('bootstrap before floor reads freeze live via the target release CLI without leaking the credential', () => {
+    const s = setup({
+      previous: topology(),
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      freeze: ['off']
+    });
+    const result = runActivate(s);
+    expect(result.status).toBe(0);
+    const log = read(join(s.root, 'runuser.log'));
+    const targetCli = join(s.next, 'apps/api/dist/bin/edutrack-ops');
+    expect(log.split('\n').filter((line) => line.includes(`${targetCli} freeze status --live`))).toHaveLength(2);
+    expect(log).toContain('-u edutrack-ops-api');
+    for (const text of [log, read(join(s.root, 'cli-argv.log')), read(join(s.root, 'cli-env.log')), result.stdout, result.stderr, result.calls]) {
+      expect(text).not.toContain(SECRET);
+    }
+
+    const noCredential = setup({
+      previous: topology(),
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      credential: false
+    });
+    const missing = runActivate(noCredential);
+    expect(missing.status).toBe(5);
+    expect(missing.stderr).toContain('FREEZE_STATE_UNKNOWN');
+  });
+
+  it('holds the activate lock for every freeze read between preflight and reload', () => {
+    const s = setup({ target: topology({ freezeFloor: true }), targetCli: true, fence: true });
+    expect(runActivate(s).status).toBe(0);
+    expect(read(join(s.root, 'cli-lock.log')).trim().split('\n')).toEqual(['held', 'held']);
+  });
+
+  it('creates binLinks pointing at the target release and restores them on rollback', () => {
+    const link = { from: '/usr/local/bin/edutrack-ops', to: 'apps/api/dist/bin/edutrack-ops' };
+    const ok = setup({ target: topology({ binLinks: [link] }) });
+    expect(runActivate(ok).status).toBe(0);
+    expect(readlinkSync(join(ok.root, 'installed/usr/local/bin/edutrack-ops'))).toBe(
+      join(ok.next, link.to)
+    );
+
+    const failing = setup({
+      target: topology({ binLinks: [link] }),
+      systemctlExtra: `case "$*" in "restart edutrack-ops-api.service") exit 9;; esac`
+    });
+    mkdirSync(join(failing.root, 'installed/usr/local/bin'), { recursive: true });
+    symlinkSync('/previous/target', join(failing.root, 'installed/usr/local/bin/edutrack-ops'));
+    expect(runActivate(failing).status).toBe(1);
+    expect(readlinkSync(join(failing.root, 'installed/usr/local/bin/edutrack-ops'))).toBe('/previous/target');
+
+    const fresh = setup({
+      target: topology({ binLinks: [link] }),
+      systemctlExtra: `case "$*" in "restart edutrack-ops-api.service") exit 9;; esac`
+    });
+    expect(runActivate(fresh).status).toBe(1);
+    expect(existsSync(join(fresh.root, 'installed/usr/local/bin/edutrack-ops'))).toBe(false);
+  });
+
+  it('skips a vhost with retiredFlag when the flag file exists', () => {
+    const s = setup({ target: topology() });
+    mkdirSync(join(s.root, 'installed/etc/edutrack-ops'), { recursive: true });
+    writeFileSync(join(s.root, 'installed/etc/edutrack-ops/man-retired'), '');
+    expect(runActivate(s).status).toBe(0);
+    expect(existsSync(join(s.root, 'installed/nginx', MAN_VHOST))).toBe(false);
+
+    const live = setup({ target: topology() });
+    expect(runActivate(live).status).toBe(0);
+    expect(existsSync(join(live.root, 'installed/nginx', MAN_VHOST))).toBe(true);
+  });
+
+  it('validates the include inside every active proxying server block before reload', () => {
+    const missingOne = nginxConfig([
+      { names: ['man.thienuy.edu.vn'], include: true },
+      { names: ['man.thienuy.edu.vn'], include: false },
+      { names: ['vps.thienuy.edu.vn'], include: true }
+    ]);
+    const s = setup({
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      nginxT: missingOne
+    });
+    const result = runActivate(s);
+    expect(result.status).toBe(4);
+    expect(result.stderr).toContain('FREEZE_INCLUDE_MISSING');
+    expect(reloads(result.calls)).toBe(0);
+
+    const vpsMissing = setup({
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      nginxT: nginxConfig([
+        { names: ['man.thienuy.edu.vn'], include: true },
+        { names: ['vps.thienuy.edu.vn'], include: false }
+      ])
+    });
+    expect(runActivate(vpsMissing).status).toBe(4);
+
+    const redirectOnly = setup({
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      nginxT: `${nginxConfig([{ names: ['man.thienuy.edu.vn'], include: false, proxy: false }])}${GOOD_NGINX}`
+    });
+    expect(runActivate(redirectOnly).status).toBe(0);
+  });
+
+  it('re-validates the include after reload and rolls back with a second reload when it is gone (exit 4)', () => {
+    const missingOne = nginxConfig([
+      { names: ['man.thienuy.edu.vn'], include: true },
+      { names: ['vps.thienuy.edu.vn'], include: false }
+    ]);
+    const s = setup({
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      nginxT: GOOD_NGINX, // before the first reload the candidate looks fine
+      nginxTByReload: { 1: missingOne, 2: GOOD_NGINX } // after reload #1 the live config lost the include
+    });
+    const result = runActivate(s);
+    expect(result.status).toBe(4);
+    expect(result.stderr).toContain('FREEZE_INCLUDE_MISSING');
+    expect(reloads(result.calls)).toBe(2);
+    expect(readlinkSync(join(s.root, 'current'))).toBe(s.prev);
+    expect(result.stderr).not.toContain('RELEASE_ROLLBACK_FREEZE_INCLUDE_MISSING');
+  });
+
+  it('checks the include again on the restored configuration after a post-reload rollback', () => {
+    const missingOne = nginxConfig([
+      { names: ['man.thienuy.edu.vn'], include: true },
+      { names: ['vps.thienuy.edu.vn'], include: false }
+    ]);
+    const s = setup({
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      nginxT: GOOD_NGINX,
+      nginxTByReload: { 1: missingOne, 2: missingOne } // rolled-back config still lacks the include
+    });
+    const result = runActivate(s);
+    expect(result.status).toBe(4); // primary exit code is unchanged
+    expect(result.stderr).toContain('FREEZE_INCLUDE_MISSING');
+    expect(result.stderr).toContain('RELEASE_ROLLBACK_FREEZE_INCLUDE_MISSING');
+    expect(reloads(result.calls)).toBe(2);
+  });
+
+  it('does not leak a credential reference from the caller environment into the freeze CLI', () => {
+    const s = setup({ target: topology({ freezeFloor: true }), targetCli: true, fence: true });
+    const result = runActivate(s, ['c'.repeat(40)], {
+      OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE: `postgresql://u:${SECRET}@x/db`
+    });
+    expect(result.status).toBe(0);
+    expect(read(join(s.root, 'cli-env.log'))).not.toContain(SECRET);
+    expect(read(join(s.root, 'cli-env.log'))).not.toContain('OPS_PLATFORM_VERIFIER');
+  });
+
+  it('after man is retired only the vps block is required', () => {
+    const s = setup({
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      nginxT: nginxConfig([{ names: ['vps.thienuy.edu.vn'], include: true }])
+    });
+    mkdirSync(join(s.root, 'installed/etc/edutrack-ops'), { recursive: true });
+    writeFileSync(join(s.root, 'installed/etc/edutrack-ops/man-retired'), '');
+    const result = runActivate(s);
+    expect(result.status).toBe(0);
+    expect(reloads(result.calls)).toBe(1);
+  });
+});
