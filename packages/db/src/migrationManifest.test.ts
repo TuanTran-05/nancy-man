@@ -141,7 +141,7 @@ const expectedTrustRoot = [
   [
     '0026_platform_identity_foundation',
     '0026_platform_identity_foundation.sql',
-    'dae01bb4fb984f56552179ff70c76a26110a4b5d7966b21d3d2e2403cc34b41d'
+    'c7c05bddd30d1810bef90ca477f91eaa1528a7ca7bee70e6d4670fd15aa0dde6'
   ],
   [
     '0027_dual_principal_actors',

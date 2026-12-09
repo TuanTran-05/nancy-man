@@ -8,7 +8,7 @@ describe('issue routes', () => {
       '/issues',
       createIssueRouter({
         authorize: async () => ({ role: 'ops_viewer', userId: 'viewer-id' }),
-        inbox: { list: async () => [{ id: 'issue' }] }
+        inbox: { list: async () => ({ issues: [{ id: 'issue' }] }) }
       })
     );
     const server = app.listen(0, '127.0.0.1');
@@ -33,7 +33,7 @@ describe('issue routes', () => {
       '/issues',
       createIssueRouter({
         authorize: async () => ({ role: 'ops_maintainer', userId: 'maintainer-id' }),
-        inbox: { list: async () => [] },
+        inbox: { list: async () => ({ issues: [] }) },
         workflow: {
           transition: async () => true,
           comment: async (input) => {
@@ -79,7 +79,7 @@ describe('issue routes', () => {
       '/issues',
       createIssueRouter({
         authorize: async () => ({ role: 'ops_maintainer', userId: 'maintainer-id' }),
-        inbox: { list: async () => [] },
+        inbox: { list: async () => ({ issues: [] }) },
         workflow: {
           transition: async () => true,
           assign: async (input) => {

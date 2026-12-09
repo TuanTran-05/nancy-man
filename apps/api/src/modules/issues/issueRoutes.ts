@@ -12,7 +12,7 @@ export function createIssueRouter(input: {
     mutation: boolean;
   }) => Promise<{ role: OpsRole; userId: string } | null>;
   inbox: {
-    list: (input: { limit: number }) => Promise<unknown[]>;
+    list: (input: { limit: number }) => Promise<{ issues: unknown[] }>;
     detail?: (issueId: string) => Promise<unknown | null>;
   };
   workflow?: {
@@ -58,7 +58,7 @@ export function createIssueRouter(input: {
       }
       const rawLimit = Number(request.query.limit ?? '50');
       const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? rawLimit : 50;
-      return response.status(200).json({ issues: await input.inbox.list({ limit }) });
+      return response.status(200).json({ issues: (await input.inbox.list({ limit })).issues });
     } catch (error) {
       captureOpsException(error, {
         code: 'UNHANDLED_OPS_EXCEPTION',

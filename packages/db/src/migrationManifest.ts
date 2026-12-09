@@ -144,7 +144,7 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
   {
     id: '0026_platform_identity_foundation',
     fileName: '0026_platform_identity_foundation.sql',
-    checksum: 'dae01bb4fb984f56552179ff70c76a26110a4b5d7966b21d3d2e2403cc34b41d'
+    checksum: 'c7c05bddd30d1810bef90ca477f91eaa1528a7ca7bee70e6d4670fd15aa0dde6'
   },
   {
     id: '0027_dual_principal_actors',
