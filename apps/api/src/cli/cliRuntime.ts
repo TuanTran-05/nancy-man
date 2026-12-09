@@ -19,18 +19,18 @@ import { readOpsRuntimeConfig } from '../runtime/runtimeConfig.js';
 import { withFlock } from './fileLock.js';
 import { createReservationCloser, type DrainSnapshot, type FreezeCliDeps } from './freeze.js';
 import { createPostgresFlagStore, type FlagStore } from './flags.js';
-import type { StatusRuntime } from './opsStatus.js';
+import { STATUS_POOL_OPTIONS, type StatusRuntime } from './opsStatus.js';
 
 /**
  * Default dependencies for the host CLI (`sudo -u edutrack-ops-api edutrack-ops ...`). It reads the
  * same credential references as the API (env + secret directory); no secret appears in argv.
  */
-async function openOpsDatabase() {
+async function openOpsDatabase(poolOptions: Parameters<typeof getOpsPool>[1] = { max: 2 }) {
   const config = readOpsRuntimeConfig(process.env);
   const resolver = new FileSecretResolver(config.secretDirectory);
   const databaseUrl = await resolver.resolve(config.databaseUrlReference);
   if (!databaseUrl) throw new Error('Ops database credential is unavailable');
-  const pool = getOpsPool(databaseUrl, { max: 2 });
+  const pool = getOpsPool(databaseUrl, poolOptions);
   return { config, resolver, pool, database: createPoolDatabase(pool) };
 }
 
@@ -126,7 +126,7 @@ export async function buildDefaultFlagStore(): Promise<{ store: FlagStore; close
 
 /** OM-2B: private read access for `edutrack-ops status` (Ops PG + loopback ops-web monitor). */
 export async function buildDefaultStatusRuntime(): Promise<StatusRuntime> {
-  const { config, resolver, pool, database } = await openOpsDatabase();
+  const { config, resolver, pool, database } = await openOpsDatabase({ ...STATUS_POOL_OPTIONS });
   const monitorHmac = (await resolver.resolve(config.legacyMonitoringHmacReference)) ?? null;
   return {
     database,

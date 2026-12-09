@@ -232,7 +232,40 @@ export type StatusRuntime = MonitorAccess & {
   database: StatusDatabase;
   close(): Promise<void>;
 };
-export type StatusDeps = { build(): Promise<StatusRuntime>; deadlineMs?: number };
+export type StatusDeps = {
+  build(): Promise<StatusRuntime>;
+  deadlineMs?: number;
+  /** Upper bound for runtime.close(); a hung pool.end() must not keep the CLI alive. */
+  closeTimeoutMs?: number;
+};
+
+const DEFAULT_CLOSE_TIMEOUT_MS = 1_000;
+
+/** Pool limits for the status runtime: every connect/query wait is bounded below the 5s deadline. */
+export const STATUS_POOL_OPTIONS = {
+  max: 2,
+  connectionTimeoutMillis: 3_000,
+  query_timeout: 4_000,
+  statement_timeout: 4_000
+} as const;
+
+async function closeWithin(runtime: StatusRuntime | undefined, ms: number): Promise<void> {
+  if (!runtime) return;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => runtime.close()),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+        timer.unref?.();
+      })
+    ]);
+  } catch {
+    // Closing must never replace the already-decided exit code or print connection detail.
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export async function runStatusCommand(
   args: readonly string[],
@@ -286,11 +319,7 @@ export async function runStatusCommand(
     return status.degraded.length === 0 ? 0 : 2;
   } finally {
     clearTimeout(timer);
-    try {
-      await runtime?.close();
-    } catch {
-      // Closing must never replace the already-decided exit code or print connection detail.
-    }
+    await closeWithin(runtime, deps.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS);
   }
 }
 

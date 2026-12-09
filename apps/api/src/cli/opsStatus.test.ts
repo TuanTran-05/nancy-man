@@ -1,6 +1,15 @@
+import { createServer, type Server } from 'node:net';
+
 import { describe, expect, it, vi } from 'vitest';
 
-import { readOpsStatus, registerDefaultStatusCommand, runStatusCommand } from './opsStatus.js';
+import { getOpsPool } from '../../../../packages/db/src/client.js';
+import { createPoolDatabase } from '../runtime/poolDatabase.js';
+import {
+  readOpsStatus,
+  registerDefaultStatusCommand,
+  runStatusCommand,
+  STATUS_POOL_OPTIONS
+} from './opsStatus.js';
 import { runOpsCli } from './ops.js';
 
 const SECRET = 'fixture-secret-9f3b-do-not-print';
@@ -114,6 +123,10 @@ describe('readOpsStatus', () => {
       ]
     });
     expect(status.recentIssues).toHaveLength(10);
+    const flatSql = String(database.query.mock.calls[0]![0]).replace(/\s+/gu, ' ');
+    expect(flatSql).toContain("WHERE status NOT IN ('resolved', 'ignored')");
+    expect(flatSql).toContain('ORDER BY last_seen_at DESC');
+    expect(flatSql).toMatch(/LIMIT 10$/u);
     expect(status.recentIssues[0]).toEqual({
       id: issueRow(0).id,
       code: 'unknown',
@@ -218,6 +231,56 @@ describe('edutrack-ops status', () => {
     expect(await runStatusCommand([], c.io, d.deps)).toBe(2);
     expect(c.text()).toContain('deadline_exceeded');
     expect(c.text()).toContain('collector');
+  });
+
+  it('does not hang on a close() that never settles (deadline still ends the command)', async () => {
+    const c = io();
+    const d = deps({ fetchImpl: fakeFetch(() => json(overviewBody)), deadlineMs: 30 });
+    d.close.mockImplementation(() => new Promise<void>(() => undefined));
+    const started = Date.now();
+    const code = await runStatusCommand([], c.io, { ...d.deps, closeTimeoutMs: 50 });
+    expect(code).toBe(0);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(d.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends within the deadline against a real pool talking to a silent TCP server', async () => {
+    const sockets: import('node:net').Socket[] = [];
+    const server: Server = createServer((socket) => {
+      sockets.push(socket); // accept, never answer
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    try {
+      const c = io();
+      const code = await runStatusCommand([], c.io, {
+        build: async () => {
+          const pool = getOpsPool(`postgres://u:p@127.0.0.1:${port}/db`, STATUS_POOL_OPTIONS);
+          return {
+            database: createPoolDatabase(pool),
+            monitorHmac: null,
+            monitorOrigin: 'http://127.0.0.1:3101',
+            close: () => pool.end()
+          };
+        },
+        deadlineMs: 300,
+        closeTimeoutMs: 300
+      });
+      expect(code).toBe(2);
+      expect(c.text()).toContain('deadline_exceeded');
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 8_000);
+
+  it('bounds every pool wait for the status runtime', () => {
+    expect(STATUS_POOL_OPTIONS).toMatchObject({
+      max: 2,
+      connectionTimeoutMillis: 3_000,
+      query_timeout: 4_000,
+      statement_timeout: 4_000
+    });
   });
 
   it('prints help without environment values and rejects unknown arguments', async () => {
