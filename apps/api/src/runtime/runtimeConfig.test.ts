@@ -34,6 +34,9 @@ describe('readOpsRuntimeConfig', () => {
     expect(readOpsRuntimeConfig(validEnvironment)).toEqual({
       apiHost: '127.0.0.1',
       apiPort: 3100,
+      ingestPort: 3102,
+      brokerPort: 3103,
+      broker: { enabled: false },
       publicUrl: 'https://man.thienuy.edu.vn',
       secretDirectory: '/run/credentials/edutrack-ops-api.service',
       databaseUrlReference: 'ops-database-url',
@@ -199,6 +202,85 @@ describe('readOpsRuntimeConfig', () => {
       draftEnabled: true,
       runtimeApplyEnabled: false,
       buildApplyEnabled: true
+    });
+  });
+
+  describe('ingest-only and broker listeners (OM-12b)', () => {
+    it('honours OPS_INGEST_PORT and OPS_BROKER_PORT; broker stays disabled by default', () => {
+      const config = readOpsRuntimeConfig({
+        ...validEnvironment,
+        OPS_INGEST_PORT: '4102',
+        OPS_BROKER_PORT: '4103'
+      });
+      expect(config.ingestPort).toBe(4102);
+      expect(config.brokerPort).toBe(4103);
+      expect(config.broker).toEqual({ enabled: false });
+    });
+
+    it('runtimeConfig rejects equal ports', () => {
+      for (const override of [
+        { OPS_INGEST_PORT: '3100' },
+        { OPS_BROKER_PORT: '3100' },
+        { OPS_INGEST_PORT: '3105', OPS_BROKER_PORT: '3105' }
+      ]) {
+        expect(() => readOpsRuntimeConfig({ ...validEnvironment, ...override })).toThrow(/must differ|different/iu);
+      }
+    });
+
+    it('rejects invalid or privileged ingest/broker ports', () => {
+      for (const name of ['OPS_INGEST_PORT', 'OPS_BROKER_PORT']) {
+        for (const value of ['abc', '80', '1023', '65536', '3102.5', '-1', '']) {
+          const environment: Record<string, string> = { ...validEnvironment, [name]: value };
+          if (value === '') {
+            // blank means "use the default"
+            expect(() => readOpsRuntimeConfig(environment)).not.toThrow();
+            continue;
+          }
+          expect(() => readOpsRuntimeConfig(environment), `${name}=${value}`).toThrow(new RegExp(name, 'u'));
+        }
+      }
+    });
+
+    it('runtimeConfig rejects non-loopback: the listeners always bind OPS_API_HOST (loopback)', () => {
+      expect(() => readOpsRuntimeConfig({ ...validEnvironment, OPS_API_HOST: '0.0.0.0', OPS_INGEST_PORT: '3102' })).toThrow(/loopback/iu);
+      expect(readOpsRuntimeConfig(validEnvironment).apiHost).toBe('127.0.0.1');
+    });
+
+    it('OPS_BROKER_ENABLED=true requires both credential references', () => {
+      const enabled = { ...validEnvironment, OPS_BROKER_ENABLED: 'true' };
+      expect(() => readOpsRuntimeConfig(enabled)).toThrow(/OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE/u);
+      expect(() =>
+        readOpsRuntimeConfig({ ...enabled, OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE: 'platform-verifier-database-url' })
+      ).toThrow(/OPS_PLATFORM_CONSOLE_SECRET_REFERENCE/u);
+      expect(
+        readOpsRuntimeConfig({
+          ...enabled,
+          OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE: 'platform-verifier-database-url',
+          OPS_PLATFORM_CONSOLE_SECRET_REFERENCE: 'platform-console-v1'
+        }).broker
+      ).toEqual({
+        enabled: true,
+        verifierDatabaseUrlReference: 'platform-verifier-database-url',
+        consoleSecretReference: 'platform-console-v1'
+      });
+    });
+
+    it('rejects raw DSN/secret values and non-boolean flags instead of credential references', () => {
+      const enabled = {
+        ...validEnvironment,
+        OPS_BROKER_ENABLED: 'true',
+        OPS_PLATFORM_CONSOLE_SECRET_REFERENCE: 'platform-console-v1'
+      };
+      expect(() =>
+        readOpsRuntimeConfig({ ...enabled, OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE: 'postgres://v:p@h/db' })
+      ).toThrow(/credential reference/iu);
+      expect(() => readOpsRuntimeConfig({ ...validEnvironment, OPS_BROKER_ENABLED: 'yes' })).toThrow(/OPS_BROKER_ENABLED/u);
+    });
+
+    it('platform references are ignored while the broker is disabled', () => {
+      expect(
+        readOpsRuntimeConfig({ ...validEnvironment, OPS_BROKER_ENABLED: 'false', OPS_PLATFORM_CONSOLE_SECRET_REFERENCE: 'x' }).broker
+      ).toEqual({ enabled: false });
     });
   });
 });

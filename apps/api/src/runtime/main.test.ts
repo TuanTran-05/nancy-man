@@ -6,6 +6,9 @@ import { installOpsRuntimeTelemetry } from '../telemetry/runtimeTelemetry.js';
 const config = {
   apiHost: '127.0.0.1' as const,
   apiPort: 3100,
+  ingestPort: 3102,
+  brokerPort: 3103,
+  broker: { enabled: false as const },
   publicUrl: 'https://man.thienuy.edu.vn' as const,
   secretDirectory: '/run/credentials/edutrack-ops-api.service',
   databaseUrlReference: 'ops-database-url',
@@ -133,6 +136,52 @@ describe('resolveRuntimeCredentials', () => {
         protocolHmacKey: 'value-for-ops-config-agent-hmac'
       }
     });
+  });
+});
+
+describe('resolveRuntimeCredentials broker credentials (OM-12b)', () => {
+  const brokerConfig = {
+    ...config,
+    broker: {
+      enabled: true as const,
+      verifierDatabaseUrlReference: 'platform-verifier-database-url',
+      consoleSecretReference: 'platform-console-v1'
+    }
+  };
+  const resolveSecret = async (reference: string) =>
+    reference === 'ops-mfa-encryption-key' ? Buffer.alloc(32, 7).toString('base64url') : `value-for-${reference}`;
+
+  it('does not request platform secrets while the broker is disabled', async () => {
+    const requested: string[] = [];
+    const credentials = await resolveRuntimeCredentials({
+      config,
+      resolveSecret: async (reference) => {
+        requested.push(reference);
+        return resolveSecret(reference);
+      }
+    });
+    expect(credentials.broker).toBeUndefined();
+    expect(requested.some((reference) => reference.startsWith('platform-'))).toBe(false);
+  });
+
+  it('loads the verifier DSN and console secret only when the broker is enabled', async () => {
+    await expect(resolveRuntimeCredentials({ config: brokerConfig, resolveSecret })).resolves.toMatchObject({
+      broker: {
+        verifierDatabaseUrl: 'value-for-platform-verifier-database-url',
+        consoleSecret: 'value-for-platform-console-v1'
+      }
+    });
+  });
+
+  it('fails closed when either broker credential is missing', async () => {
+    for (const missing of ['platform-verifier-database-url', 'platform-console-v1']) {
+      await expect(
+        resolveRuntimeCredentials({
+          config: brokerConfig,
+          resolveSecret: async (reference) => (reference === missing ? null : resolveSecret(reference))
+        })
+      ).rejects.toThrow('Ops API runtime credentials are unavailable');
+    }
   });
 });
 

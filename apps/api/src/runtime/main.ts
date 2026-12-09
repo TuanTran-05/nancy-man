@@ -1,4 +1,3 @@
-import { type Server } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,7 +8,9 @@ import { getOpsPool } from '../../../../packages/db/src/client.js';
 import { ConfigAgentClient } from '../infrastructure/configAgentClient.js';
 import { createOpsApiRuntime } from './createOpsApiRuntime.js';
 import { FileSecretResolver } from './fileSecretResolver.js';
+import { createBrokerRuntime } from '../broker/brokerRuntime.js';
 import { createPoolDatabase } from './poolDatabase.js';
+import { startOpsListeners } from './listeners.js';
 import { readOpsRuntimeConfig, type OpsRuntimeConfig } from './runtimeConfig.js';
 import {
   captureOpsException,
@@ -32,6 +33,7 @@ type RuntimeCredentials = {
   telemetryHmacSecret?: string;
   mfaEncryptionKey: Buffer;
   sqlWorker?: { socketPath: string; hmacSecret: string; auditEncryptionKey: Buffer };
+  broker?: { verifierDatabaseUrl: string; consoleSecret: string };
   configAgent?: {
     socketPath: string;
     protocolHmacKey: string;
@@ -109,6 +111,19 @@ export async function resolveRuntimeCredentials(input: {
         };
       })()
     : undefined;
+  const configuredBroker = input.config.broker;
+  const broker = configuredBroker.enabled
+    ? await (async () => {
+        const [verifierDatabaseUrl, consoleSecret] = await Promise.all([
+          input.resolveSecret(configuredBroker.verifierDatabaseUrlReference),
+          input.resolveSecret(configuredBroker.consoleSecretReference)
+        ]);
+        if (!verifierDatabaseUrl || !consoleSecret) {
+          throw new Error('Ops API runtime credentials are unavailable');
+        }
+        return { verifierDatabaseUrl, consoleSecret };
+      })()
+    : undefined;
   if (!input.config.sqlWorker.enabled) {
     return {
       databaseUrl,
@@ -120,6 +135,7 @@ export async function resolveRuntimeCredentials(input: {
       legacyMonitoringHmacSecret,
       mfaEncryptionKey,
       ...(telemetryHmacSecret ? { telemetryHmacSecret } : {}),
+      ...(broker ? { broker } : {}),
       ...(configAgent ? { configAgent } : {})
     };
   }
@@ -146,25 +162,9 @@ export async function resolveRuntimeCredentials(input: {
       hmacSecret: sqlWorkerHmac,
       auditEncryptionKey
     },
+    ...(broker ? { broker } : {}),
     ...(configAgent ? { configAgent } : {})
   };
-}
-
-function listen(app: ReturnType<typeof createOpsApiRuntime>['app'], host: string, port: number) {
-  return new Promise<Server>((resolveServer, reject) => {
-    const server = app.listen(port, host);
-    server.once('error', reject);
-    server.once('listening', () => {
-      server.off('error', reject);
-      resolveServer(server);
-    });
-  });
-}
-
-function closeServer(server: Server): Promise<void> {
-  return new Promise((resolveClose, reject) =>
-    server.close((error) => (error ? reject(error) : resolveClose()))
-  );
 }
 
 export async function closeOpsApiResources(input: {
@@ -329,6 +329,7 @@ export async function startOpsApi(
     throw error;
   }
   let pool: ReturnType<typeof getOpsPool> | undefined;
+  let broker: ReturnType<typeof createBrokerRuntime> | undefined;
   try {
     pool = getOpsPool(credentials.databaseUrl);
     const runtimePool = pool;
@@ -355,13 +356,32 @@ export async function startOpsApi(
       telemetry,
       resolveSecret: (ref) => resolver.resolve(ref)
     });
-    const server = await listen(runtime.app, config.apiHost, config.apiPort);
+    broker = credentials.broker
+      ? createBrokerRuntime({
+          consoleSecret: credentials.broker.consoleSecret,
+          verifierDatabaseUrl: credentials.broker.verifierDatabaseUrl,
+          nonceDatabase: runtimePool
+        })
+      : undefined;
+    const listeners = await startOpsListeners({
+      host: config.apiHost,
+      legacy: { app: runtime.app, port: config.apiPort },
+      ingest: { app: runtime.ingestApp, port: config.ingestPort },
+      ...(broker ? { broker: { app: broker.app, port: config.brokerPort } } : {})
+    });
+    const runningBroker = broker;
     let closing: Promise<void> | undefined;
     return {
       app: runtime.app,
       close: () => {
         closing ??= closeOpsApiResources({
-          closeServer: () => closeServer(server),
+          closeServer: async () => {
+            try {
+              await listeners.close();
+            } finally {
+              await runningBroker?.close();
+            }
+          },
           closePool: () => runtimePool.end(),
           stopTelemetry: stopRuntimeTelemetry
         });
@@ -375,9 +395,11 @@ export async function startOpsApi(
       level: 'fatal'
     });
     const startupPool = pool;
+    const startupBroker = broker;
     await closeOpsApiResources({
       hasPrimaryFailure: true,
       primaryFailure: error,
+      ...(startupBroker ? { closeServer: () => startupBroker.close() } : {}),
       ...(startupPool ? { closePool: () => startupPool.end() } : {}),
       stopTelemetry: stopRuntimeTelemetry
     });

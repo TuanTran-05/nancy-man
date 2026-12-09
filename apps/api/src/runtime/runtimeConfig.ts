@@ -41,9 +41,18 @@ export type ConfigAgentRuntimeConfig =
       maximumResponseBytes: number;
     };
 
+export type BrokerRuntimeConfig =
+  | { enabled: false }
+  | { enabled: true; verifierDatabaseUrlReference: string; consoleSecretReference: string };
+
 export type OpsRuntimeConfig = {
   apiHost: '127.0.0.1';
   apiPort: number;
+  /** Ingest-only listener (ops-merge c10 §D, default 3102). Always on, loopback. */
+  ingestPort: number;
+  /** Platform broker listener (default 3103). Opened only when `broker.enabled`. */
+  brokerPort: number;
+  broker: BrokerRuntimeConfig;
   publicUrl: 'https://man.thienuy.edu.vn';
   secretDirectory: string;
   databaseUrlReference: string;
@@ -174,6 +183,32 @@ function configAgent(environment: Environment): ConfigAgentRuntimeConfig {
   };
 }
 
+function listenerPort(environment: Environment, name: string, fallback: number): number {
+  const value = environment[name]?.trim();
+  if (value === undefined || value === '') return fallback;
+  if (!/^[0-9]{1,5}$/u.test(value)) throw new Error(`${name} must be a valid port`);
+  const port = Number(value);
+  if (!Number.isSafeInteger(port) || port < 1024 || port > 65_535) {
+    throw new Error(`${name} must be between 1024 and 65535`);
+  }
+  return port;
+}
+
+function brokerConfig(environment: Environment): BrokerRuntimeConfig {
+  if (!optionalBoolean(environment, 'OPS_BROKER_ENABLED', false)) return { enabled: false };
+  return {
+    enabled: true,
+    verifierDatabaseUrlReference: requiredCredentialReference(
+      environment,
+      'OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE'
+    ),
+    consoleSecretReference: requiredCredentialReference(
+      environment,
+      'OPS_PLATFORM_CONSOLE_SECRET_REFERENCE'
+    )
+  };
+}
+
 function socketPath(environment: Environment): string {
   const value = required(environment, 'OPS_SQL_SOCKET_PATH');
   if (!isAbsolute(value) || normalize(value) !== value || !value.endsWith('.sock')) {
@@ -240,6 +275,12 @@ export function readOpsRuntimeConfig(environment: Environment): OpsRuntimeConfig
     throw new Error('OPS_API_PORT must be between 1024 and 65535');
   }
 
+  const ingestPort = listenerPort(environment, 'OPS_INGEST_PORT', 3102);
+  const brokerPort = listenerPort(environment, 'OPS_BROKER_PORT', 3103);
+  if (new Set([apiPort, ingestPort, brokerPort]).size !== 3) {
+    throw new Error('OPS_API_PORT, OPS_INGEST_PORT and OPS_BROKER_PORT must differ from each other');
+  }
+
   const publicUrl = required(environment, 'OPS_PUBLIC_URL');
   if (publicUrl !== 'https://man.thienuy.edu.vn') {
     throw new Error('OPS_PUBLIC_URL must be https://man.thienuy.edu.vn');
@@ -248,6 +289,9 @@ export function readOpsRuntimeConfig(environment: Environment): OpsRuntimeConfig
   return {
     apiHost,
     apiPort,
+    ingestPort,
+    brokerPort,
+    broker: brokerConfig(environment),
     publicUrl,
     secretDirectory: requiredAbsolutePath(environment, 'OPS_SECRET_DIRECTORY'),
     databaseUrlReference: requiredCredentialReference(environment, 'OPS_DATABASE_URL_REFERENCE'),

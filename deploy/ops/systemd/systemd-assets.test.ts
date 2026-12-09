@@ -212,6 +212,25 @@ describe('canonical Ops systemd assets', () => {
     );
   });
 
+  it('declares the ingest-only and broker listeners with the broker dark by default (OM-12b)', async () => {
+    const environment = await readFile(new URL('../env/api.env.example', import.meta.url), 'utf8');
+    const values = new Map(
+      environment
+        .split('\n')
+        .filter((line) => line && !line.startsWith('#'))
+        .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)] as const)
+    );
+    expect(values.get('OPS_INGEST_PORT')).toBe('3102');
+    expect(values.get('OPS_BROKER_PORT')).toBe('3103');
+    expect(values.get('OPS_BROKER_ENABLED')).toBe('false');
+    // Nothing platform-related is referenced until the broker is deliberately enabled.
+    expect([...values.keys()].filter((name) => name.startsWith('OPS_PLATFORM_'))).toEqual([]);
+    // The unit keeps its unprivileged user; listeners are configured only through the environment file.
+    const unit = await readFile(new URL('./edutrack-ops-api.service', import.meta.url), 'utf8');
+    expect(unit).toContain('User=edutrack-ops-api');
+    expect(unit).toContain('EnvironmentFile=/etc/edutrack-ops/api.env');
+  });
+
   it('does not require gated SQL credentials while both SQL rollout gates are dark', async () => {
     const [apiEnvironment, sqlWorkerEnvironment, manifestContents] = await Promise.all([
       readFile(new URL('../env/api.env.example', import.meta.url), 'utf8'),

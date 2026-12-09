@@ -1,4 +1,5 @@
 import { createOpsApi } from '../index.js';
+import { createIngestOnlyApi } from '../ingestApp.js';
 import { OpsAuthService } from '../modules/auth/authService.js';
 import { PostgresOpsAuthRepository } from '../modules/auth/postgresAuthRepository.js';
 import { PostgresSqlElevationRepository } from '../modules/auth/postgresSqlElevationRepository.js';
@@ -67,7 +68,7 @@ export function createOpsApiRuntime(input: {
   configAgent?: { client: ConfigAgentClient; catalog: Catalog };
   telemetry?: RuntimeTelemetry;
   resolveSecret: (reference: string) => Promise<string | null>;
-}): { app: ReturnType<typeof createOpsApi> } {
+}): { app: ReturnType<typeof createOpsApi>; ingestApp: ReturnType<typeof createIngestOnlyApi> } {
   const ingestStore = new PostgresIngestStore(input.database);
   const sessionRepository = new OpsSessionRepository(input.database, input.authSessionPepper);
   const stepUpRepository = new PostgresStepUpRepository(input.database);
@@ -381,9 +382,12 @@ export function createOpsApiRuntime(input: {
       })
     : undefined;
 
+  const ingest = { browser, server, browserCorsOrigins: input.config.browserCorsOrigins };
   return {
+    // Dedicated ingest-only listener (3102): same services as the legacy app, no other route.
+    ingestApp: createIngestOnlyApi({ ingest, releases }),
     app: createOpsApi({
-      ingest: { browser, server, browserCorsOrigins: input.config.browserCorsOrigins },
+      ingest,
       ...(input.telemetry ? { telemetry: input.telemetry } : {}),
       releases,
       auth: {
