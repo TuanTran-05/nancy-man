@@ -312,6 +312,80 @@ describe.skipIf(!adminUrl)('OM-27b resumable error backfill (real PostgreSQL)', 
     expect(legacy.map((row) => row.source)).toEqual(['api']);
   });
 
+  it('verifies row checksums for events whose occurred_at differs from received_at', async () => {
+    await q(`SELECT ensure_ops_daily_partitions(DATE '2026-11-27', DATE '2026-11-27')`);
+    const eventId = randomUUID();
+    const key = 'evt-checksum-0001';
+    await q(
+      `INSERT INTO error_events (id, occurred_at, received_at, event_id, issue_id, ingest_client_id, source,
+                                severity, safe_message)
+       VALUES ($1, '2026-11-27T09:00:00Z', '2026-11-27T10:00:00Z', $2, $3, $4, 'api', 'high', 'original')`,
+      [eventId, key, issueId, clientId]
+    );
+    // A diverging copy already sits in V2 (same id, first_indexed_at = received_at): the copy is skipped by
+    // ON CONFLICT, so only the checksum can notice. It must throw and leave the checkpoint untouched.
+    await q(
+      `INSERT INTO error_events_v2 (id, occurred_at, received_at, first_indexed_at, event_id, issue_id,
+                                    ingest_client_id, source, severity, safe_message)
+       VALUES ($1, '2026-11-27T09:00:00Z', '2026-11-27T10:00:00Z', '2026-11-27T10:00:00Z', $2, $3, $4,
+               'api', 'high', 'TAMPERED')`,
+      [eventId, key, issueId, clientId]
+    );
+    const window = { from: '2026-11-27T00:00:00.000Z', to: '2026-11-28T00:00:00.000Z' };
+    await expect(run(window)).rejects.toThrow('OPS_BACKFILL_CHECKSUM_MISMATCH');
+    const cp = await q<{ cursor_ts: Date | null; copied: string }>(
+      `SELECT cursor_ts, copied::text FROM ops_error_backfill_checkpoint
+        WHERE stream = 'events' AND direction = 'legacy-to-daily' AND window_from = $1`,
+      [window.from]
+    );
+    expect(cp.every((row) => row.cursor_ts === null && row.copied === '0')).toBe(true);
+  });
+
+  it('a clean event with occurred_at != received_at copies with first_indexed_at = received_at', async () => {
+    await q(`SELECT ensure_ops_daily_partitions(DATE '2026-11-28', DATE '2026-11-28')`);
+    const eventId = randomUUID();
+    await q(
+      `INSERT INTO error_events (id, occurred_at, received_at, event_id, issue_id, ingest_client_id, source,
+                                severity, safe_message)
+       VALUES ($1, '2026-11-28T09:00:00Z', '2026-11-28T10:00:00Z', 'evt-checksum-0002', $2, $3, 'api', 'high', 'ok')`,
+      [eventId, issueId, clientId]
+    );
+    const result = await run({ from: '2026-11-28T00:00:00.000Z', to: '2026-11-29T00:00:00.000Z' });
+    expect(result).toMatchObject({ copied: 1, done: true });
+    const rows = await q<{ first_indexed_at: Date }>(
+      'SELECT first_indexed_at FROM error_events_v2 WHERE id = $1',
+      [eventId]
+    );
+    expect(rows[0]!.first_indexed_at.toISOString()).toBe('2026-11-28T10:00:00.000Z');
+    // And back again (daily -> legacy) keeps occurred_at / received_at intact and checksums clean.
+    const back = await run({
+      from: '2026-11-28T00:00:00.000Z',
+      to: '2026-11-29T00:00:00.000Z',
+      direction: 'daily-to-legacy'
+    });
+    expect(back.done).toBe(true);
+  });
+
+  it('backs off immediately when another worker holds the direction lock', async () => {
+    const holder = await pool.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        'edutrack-ops-error-backfill:legacy-to-daily'
+      ]);
+      const started = Date.now();
+      const result = await run({
+        from: '2026-11-20T00:00:00.000Z',
+        to: '2026-11-30T00:00:00.000Z'
+      });
+      expect(result).toMatchObject({ copied: 0, done: false });
+      expect(Date.now() - started).toBeLessThan(1_500);
+    } finally {
+      await holder.query('ROLLBACK');
+      holder.release();
+    }
+  });
+
   it('rejects an unusable window or budget before touching data', async () => {
     await expect(run({ from: TO, to: FROM })).rejects.toThrow('OPS_BACKFILL_INVALID_INPUT');
     await expect(run({ maxRows: 0 })).rejects.toThrow('OPS_BACKFILL_INVALID_INPUT');

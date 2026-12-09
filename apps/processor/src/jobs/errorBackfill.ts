@@ -258,12 +258,20 @@ async function copyChunk(input: {
       );
     }
 
-    // Row checksum: every key that exists on both sides must carry identical shared columns.
+    // Row checksum: every key that exists on both sides must carry identical shared columns. The
+    // target row is found by its own primary key, which for events is not the window timestamp:
+    // V2 is keyed (id, first_indexed_at = source received_at), legacy (id, occurred_at).
+    const targetKey =
+      stream === 'envelopes'
+        ? `t.${target.ts} = s.${source.ts}`
+        : direction === 'legacy-to-daily'
+          ? 't.first_indexed_at = s.received_at'
+          : 't.occurred_at = s.occurred_at';
     const mismatch = await tx.query(
       `SELECT 1
          FROM ${source.table} s
          JOIN unnest($1::uuid[], $2::timestamptz[]) AS k(id, ts) ON s.id = k.id AND s.${source.ts} = k.ts
-         JOIN ${target.table} t ON t.id = s.id AND t.${target.ts} = s.${source.ts}
+         JOIN ${target.table} t ON t.id = s.id AND ${targetKey}
         WHERE md5(row(${cols.map((c) => `s.${c}`).join(', ')})::text)
            <> md5(row(${cols.map((c) => `t.${c}`).join(', ')})::text)
         LIMIT 1`,
