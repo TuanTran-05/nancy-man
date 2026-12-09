@@ -111,7 +111,10 @@ describe('canonical Ops systemd assets', () => {
   });
 
   it('defines an unprivileged host log writer: journal/adm groups only, private state, loopback ingest, no capabilities', async () => {
-    const writer = await readFile(new URL('edutrack-ops-logagent-writer.service', systemdDirectory), 'utf8');
+    const writer = await readFile(
+      new URL('edutrack-ops-logagent-writer.service', systemdDirectory),
+      'utf8'
+    );
 
     expect(setting(writer, 'User')).toEqual(['edutrack-ops-logagent']);
     expect(setting(writer, 'Group')).toEqual(['edutrack-ops-logagent']);
@@ -121,7 +124,9 @@ describe('canonical Ops systemd assets', () => {
     ]);
     expect(setting(writer, 'StateDirectory')).toEqual(['edutrack-ops-logagent']);
     expect(setting(writer, 'StateDirectoryMode')).toEqual(['0700']);
-    expect(setting(writer, 'ConditionPathExists')).toEqual(['/etc/edutrack-ops/logagent/sources.json']);
+    expect(setting(writer, 'ConditionPathExists')).toEqual([
+      '/etc/edutrack-ops/logagent/sources.json'
+    ]);
     expect(setting(writer, 'LoadCredential')).toEqual([
       'ops-log-writer-hmac:/etc/edutrack-ops/credentials/ops-log-writer-hmac'
     ]);
@@ -258,7 +263,9 @@ describe('canonical Ops systemd assets', () => {
       environment
         .split('\n')
         .filter((line) => line && !line.startsWith('#'))
-        .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)] as const)
+        .map(
+          (line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)] as const
+        )
     );
     expect(values.get('OPS_INGEST_PORT')).toBe('3102');
     expect(values.get('OPS_BROKER_PORT')).toBe('3103');

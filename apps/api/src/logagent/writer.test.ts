@@ -23,6 +23,9 @@ import type {
   LogSegment
 } from '../../../../packages/contracts/src/opsLogs.js';
 import { readLogQuota } from '../modules/logs/logQuota.js';
+import { createLogBatchAcceptor, LOG_WRITER_KEY_ID } from '../modules/logs/logBatchRoutes.js';
+import { LogBatchRejection } from '../modules/logs/postgresLogBatchRepository.js';
+import { loadLogSourceAllowlist } from '../runtime/logBatchWiring.js';
 import { verifyServerIngestRequest, InMemoryNonceStore } from '../modules/ingest/hmac.js';
 import {
   createFileCursorStore,
@@ -1163,6 +1166,127 @@ describe('readWriterConfig', () => {
     expect(() =>
       readWriterConfig({ OPS_LOG_SOURCE_MANIFEST: '/m', STATE_DIRECTORY: '/s' })
     ).toThrow(/LOG_WRITER_CONFIG/u);
+  });
+});
+
+describe('contract with the receiver (OM-21b)', () => {
+  it('the shipped sources.json loads in the receiver allowlist and every segment the writer produces is accepted unchanged', async () => {
+    const manifestPath = new URL('../../../../deploy/ops/logagent/sources.json', import.meta.url)
+      .pathname;
+    const sources = loadLogSourceAllowlist(manifestPath);
+    expect([...sources.keys()]).toEqual(
+      expect.arrayContaining(['nginx-access', 'nginx-error', 'host-journal', 'auth-counts'])
+    );
+
+    const stored: LogSegment[] = [];
+    const accept = createLogBatchAcceptor({
+      secret: async () => 'contract-secret',
+      nonceStore: new InMemoryNonceStore(),
+      sources,
+      quota: readLogQuota({}),
+      repository: {
+        isLogIngestEnabled: async () => true,
+        acceptLogSegment: async (input: { segment: LogSegment }) => {
+          stored.push(input.segment);
+          return ackFor(input.segment);
+        }
+      } as never,
+      readFreeBytes: async () => 50_000_000_000,
+      now: () => NOW
+    });
+    const transport = createHttpTransport({
+      baseUrl: 'http://127.0.0.1:3102',
+      secret: async () => 'contract-secret',
+      now: () => NOW,
+      fetch: async (_url, init) => {
+        try {
+          const ack = await accept(
+            Buffer.from(init!.body as string),
+            Object.fromEntries(new Headers(init!.headers))
+          );
+          return new Response(JSON.stringify(ack), { status: 202 });
+        } catch (error) {
+          const rejection = error as LogBatchRejection;
+          return new Response(JSON.stringify({ code: rejection.code }), {
+            status: rejection.status ?? 500
+          });
+        }
+      }
+    });
+    expect(LOG_WRITER_KEY_ID).toBe('ops-log-writer-v1');
+
+    const dir = tmp();
+    const file = join(dir, 'error.log');
+    writeFileSync(
+      file,
+      [
+        '2026-12-01T09:59:58.000Z ERROR REQ_abc123 boom password=FAKE-x',
+        '    at stack()',
+        '{"at":"2026-12-01T09:59:59.000Z","status":502,"request_id":"REQ_q1"}',
+        `${'z'.repeat(70_000)}`
+      ].join('\n') + '\n'
+    );
+    const fileSegment = (await readLogSegment({
+      source: fileSource(dir, { id: 'nginx-error' }),
+      cursor: null,
+      signal,
+      deps
+    }))!;
+    truncateSync(file, 0);
+    writeFileSync(file, 'after\n');
+    const gapSegment = (await readLogSegment({
+      source: fileSource(dir, { id: 'nginx-error' }),
+      cursor: fileSegment.to,
+      signal,
+      deps
+    }))!;
+    expect(gapSegment.gap).toBeDefined();
+
+    const entries: JournalEntry[] = [1, 2, 3].map((n) => ({
+      cursor: `s=x;i=${n}`,
+      bootId: 'd'.repeat(32),
+      realtimeUs: String(Date.parse('2026-12-01T09:59:00.000Z') * 1000),
+      unit: n === 3 ? 'ssh.service' : 'nginx.service',
+      priority: 3,
+      message: n === 3 ? 'Failed password for root from 203.0.113.9' : `entry ${n}`
+    }));
+    const journalReader: JournalReader = {
+      read: async ({ cursor }) => ({
+        cursorFound: false,
+        entries: cursor === null ? entries : entries.slice(1)
+      })
+    };
+    const journalSegment = (await readLogSegment({
+      source: journalSource({ id: 'host-journal' }),
+      cursor: null,
+      signal,
+      deps: { ...deps, journal: journalReader }
+    }))!;
+    const vacuumSegment = (await readLogSegment({
+      source: journalSource({ id: 'host-journal' }),
+      cursor: { kind: 'journal', bootId: 'd'.repeat(32), value: 'gone' },
+      signal,
+      deps: { ...deps, journal: journalReader }
+    }))!;
+    expect(vacuumSegment.gap).toMatchObject({ reason: 'journal-vacuum', count: null });
+    const authSegment = (await readLogSegment({
+      source: journalSource({ id: 'auth-counts', mode: 'auth_counts' } as Partial<SourceSpec>),
+      cursor: null,
+      signal,
+      deps: { ...deps, journal: journalReader }
+    }))!;
+
+    for (const segment of [fileSegment, gapSegment, journalSegment, vacuumSegment, authSegment]) {
+      const ack = await transport(segment);
+      expect(ack.segmentId).toBe(segment.segmentId);
+    }
+    expect(stored).toHaveLength(5);
+    // what the receiver was given is exactly what the writer spooled (already redacted)
+    expect(JSON.stringify(stored[0])).not.toContain('FAKE-x');
+    expect(stored[0]!.records[0]!.message).toBe(
+      '2026-12-01T09:59:58.000Z ERROR REQ_abc123 boom password=[REDACTED]\n    at stack()'
+    );
+    expect(Buffer.byteLength(JSON.stringify(fileSegment))).toBeLessThanOrEqual(1_048_576);
   });
 });
 
