@@ -1,16 +1,36 @@
 // Express app for the Platform broker listener (default 127.0.0.1:3103, ops-merge c10 §D).
 // Only /broker/v1/*; there is no /api/v1, no /healthz and no session cookie auth on this listener.
-// Every request must carry a valid Platform assertion; routes are registered by OM-12d (BROKER_ROUTES).
-import express, { type ErrorRequestHandler, type Request, type Response } from 'express';
+// Every request must carry a valid Platform assertion; routes come from BROKER_ROUTES (OM-12d) and each one is
+// authorized with its own mutation flag and body limit.
+import { randomUUID } from 'node:crypto';
 
+import express, {
+  type ErrorRequestHandler,
+  type Request,
+  type RequestHandler,
+  type Response
+} from 'express';
+
+import { captureOpsException } from '../telemetry/runtimeTelemetry.js';
 import type { BrokerDependencies } from './brokerDependencies.js';
+import { createFlagsRoutes } from './routes/flagsRoutes.js';
+import { createIssuesRoutes } from './routes/issuesRoutes.js';
+import { createOverviewRoutes } from './routes/overviewRoutes.js';
+import { createZaloRoutes } from './routes/zaloRoutes.js';
+import { sendError, type BrokerHandlerMap } from './routes/context.js';
+import {
+  BROKER_DEFAULT_MAX_BODY_BYTES,
+  matchBrokerRoute,
+  type BrokerRouteMatch
+} from './routeTable.js';
 
 export type { BrokerDependencies } from './brokerDependencies.js';
+export { BROKER_DEFAULT_MAX_BODY_BYTES } from './routeTable.js';
 
-export const BROKER_DEFAULT_MAX_BODY_BYTES = 65_536;
+type Locals = { requestId: string; match: BrokerRouteMatch };
 
-function fail(response: Response, status: number, code: string): void {
-  response.status(status).json({ code });
+function locals(response: Response): Locals {
+  return response.locals as Locals;
 }
 
 export function createBrokerApi(input: BrokerDependencies): express.Express {
@@ -18,35 +38,88 @@ export function createBrokerApi(input: BrokerDependencies): express.Express {
   app.disable('x-powered-by');
   app.set('trust proxy', false);
 
-  app.use('/broker/v1', (_request, response, next) => {
+  const handlers: BrokerHandlerMap = {
+    ...createFlagsRoutes(input),
+    ...createOverviewRoutes(input),
+    ...createIssuesRoutes(input),
+    ...createZaloRoutes(input)
+  };
+  const rawParsers = new Map<number, RequestHandler>();
+  const rawParser = (limit: number): RequestHandler => {
+    let parser = rawParsers.get(limit);
+    if (!parser) {
+      // The signature covers the exact body bytes, so the body stays a raw Buffer for every content type.
+      parser = express.raw({ type: () => true, limit });
+      rawParsers.set(limit, parser);
+    }
+    return parser;
+  };
+
+  app.use('/broker/v1', (request, response, next) => {
     response.setHeader('Cache-Control', 'no-store');
+    const state = locals(response);
+    state.requestId = randomUUID();
+    state.match = matchBrokerRoute(request.method, request.path.replace(/^\//u, ''));
     next();
   });
-  // The signature covers the exact body bytes, so the body stays a raw Buffer for every content type.
-  app.use(
-    '/broker/v1',
-    express.raw({ type: () => true, limit: BROKER_DEFAULT_MAX_BODY_BYTES })
-  );
+  app.use('/broker/v1', (request, response, next) => {
+    const { match } = locals(response);
+    rawParser(match.kind === 'match' ? match.entry.maxBodyBytes : BROKER_DEFAULT_MAX_BODY_BYTES)(
+      request,
+      response,
+      next
+    );
+  });
   app.use('/broker/v1', async (request: Request, response: Response, next) => {
+    const { match, requestId } = locals(response);
+    const method = request.method.toUpperCase();
+    let result: Awaited<ReturnType<BrokerDependencies['authorize']>>;
     try {
-      const method = request.method.toUpperCase();
-      const result = await input.authorize(request, {
-        mutation: method !== 'GET' && method !== 'HEAD',
-        maxBodyBytes: BROKER_DEFAULT_MAX_BODY_BYTES
+      result = await input.authorize(request, {
+        mutation: match.kind === 'match' ? match.entry.mutation : method !== 'GET' && method !== 'HEAD',
+        maxBodyBytes:
+          match.kind === 'match' ? match.entry.maxBodyBytes : BROKER_DEFAULT_MAX_BODY_BYTES
       });
-      if (!result.ok) {
-        fail(response, result.status, result.code);
-        return;
-      }
-      next();
     } catch {
       // An authorizer defect must never look like success or like an authentication verdict.
-      fail(response, 503, 'SESSION_CHECK_UNAVAILABLE');
+      sendError(response, requestId, 503, 'SESSION_CHECK_UNAVAILABLE', 'SESSION_CHECK_UNAVAILABLE');
+      return;
     }
-  });
-  // OM-12d registers the real routes (BROKER_ROUTES) before this fallback.
-  app.use('/broker/v1', (_request, response) => {
-    fail(response, 404, 'NOT_FOUND');
+    if (!result.ok) {
+      sendError(response, requestId, result.status, result.code, result.code);
+      return;
+    }
+    if (match.kind === 'method-not-allowed') {
+      response.setHeader('Allow', match.allow.join(', '));
+      sendError(response, requestId, 405, 'METHOD_NOT_ALLOWED');
+      return;
+    }
+    const handler =
+      match.kind === 'match' ? handlers[`${match.entry.method} ${match.entry.suffix}`] : undefined;
+    if (match.kind !== 'match' || !handler) {
+      sendError(response, requestId, 404, 'NOT_FOUND');
+      return;
+    }
+    try {
+      await handler(
+        {
+          principal: result.principal,
+          gate: result.gate,
+          requestId,
+          entry: match.entry,
+          params: match.params
+        },
+        request,
+        response
+      );
+    } catch (error) {
+      if (response.headersSent) {
+        next(error);
+        return;
+      }
+      captureOpsException(error, { code: 'UNHANDLED_OPS_EXCEPTION', source: 'api', status: 500 });
+      sendError(response, requestId, 500, 'INTERNAL_ERROR');
+    }
   });
 
   const errorHandler: ErrorRequestHandler = (error, _request, response, next) => {
@@ -54,12 +127,13 @@ export function createBrokerApi(input: BrokerDependencies): express.Express {
       next(error);
       return;
     }
+    const requestId = locals(response).requestId ?? randomUUID();
     const type = error && typeof error === 'object' && 'type' in error ? (error as { type?: unknown }).type : undefined;
     if (type === 'entity.too.large') {
-      fail(response, 413, 'REQUEST_TOO_LARGE');
+      sendError(response, requestId, 413, 'REQUEST_TOO_LARGE');
       return;
     }
-    fail(response, 400, 'INVALID_REQUEST');
+    sendError(response, requestId, 400, 'INVALID_REQUEST');
   };
   app.use(errorHandler);
   return app;

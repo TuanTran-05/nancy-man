@@ -14,12 +14,21 @@ const principal = {
 function build(authorize: BrokerAuthorizer) {
   const dependencies: BrokerDependencies = {
     authorize,
-    flags: {},
-    issues: {},
-    workflow: {},
-    monitoring: {},
-    zalo: {},
-    freeze: {}
+    flags: { read: async () => ({}) },
+    issues: { list: async () => ({ issues: [], nextCursor: null }), detail: async () => null },
+    workflow: { transition: async () => true, assign: async () => true, comment: async () => true },
+    monitoring: {
+      getOverview: async () => ({}),
+      getInfrastructureHistory: async () => ({}),
+      acknowledgeIncident: async () => ({})
+    },
+    realtime: { read: async () => ({}) },
+    zalo: {
+      getZaloLink: async () => ({}),
+      createZaloLinkCode: async () => ({}),
+      disableZaloLink: async () => undefined
+    },
+    identities: { upsert: async () => undefined }
   };
   return createBrokerApi(dependencies);
 }
@@ -46,7 +55,7 @@ describe('createBrokerApi', () => {
     ] as const) {
       const response = await request(app)[method](path);
       expect(response.status, `${method} ${path}`).toBe(401);
-      expect(response.body).toEqual({ code: 'ASSERTION_INVALID' });
+      expect(response.body).toMatchObject({ code: 'ASSERTION_INVALID', requestId: expect.any(String) });
       expect(response.headers['cache-control']).toBe('no-store');
     }
   });
@@ -56,7 +65,7 @@ describe('createBrokerApi', () => {
       const app = build(async () => ({ ok: false, status, code }));
       const response = await request(app).get('/broker/v1/issues');
       expect(response.status).toBe(status);
-      expect(response.body).toEqual({ code });
+      expect(response.body).toMatchObject({ code, requestId: expect.any(String) });
     }
   });
 
@@ -92,11 +101,11 @@ describe('createBrokerApi', () => {
     expect(authorize).not.toHaveBeenCalled();
   });
 
-  it('an authenticated request to an unregistered broker route => 404 (routes arrive with OM-12d)', async () => {
+  it('an authenticated request to an unregistered broker route => 404 ', async () => {
     const app = build(async () => ({ ok: true, principal, gate: OPEN_GATE }));
     const response = await request(app).get('/broker/v1/does-not-exist');
     expect(response.status).toBe(404);
-    expect(response.body).toEqual({ code: 'NOT_FOUND' });
+    expect(response.body).toMatchObject({ code: 'NOT_FOUND' });
   });
 
   it('an authorizer that throws => 503 SESSION_CHECK_UNAVAILABLE, never 200', async () => {
@@ -105,6 +114,6 @@ describe('createBrokerApi', () => {
     });
     const response = await request(app).get('/broker/v1/issues');
     expect(response.status).toBe(503);
-    expect(response.body).toEqual({ code: 'SESSION_CHECK_UNAVAILABLE' });
+    expect(response.body).toMatchObject({ code: 'SESSION_CHECK_UNAVAILABLE' });
   });
 });

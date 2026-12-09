@@ -1,0 +1,80 @@
+[
+  {
+    "method": "GET",
+    "pattern": "^flags$",
+    "suffix": "flags",
+    "mutation": false
+  },
+  {
+    "method": "GET",
+    "pattern": "^overview$",
+    "suffix": "overview",
+    "mutation": false
+  },
+  {
+    "method": "GET",
+    "pattern": "^infrastructure/history$",
+    "suffix": "infrastructure/history",
+    "mutation": false
+  },
+  {
+    "method": "GET",
+    "pattern": "^realtime-browser$",
+    "suffix": "realtime-browser",
+    "mutation": false
+  },
+  {
+    "method": "GET",
+    "pattern": "^issues$",
+    "suffix": "issues",
+    "mutation": false
+  },
+  {
+    "method": "GET",
+    "pattern": "^issues/([A-Za-z0-9_-]{1,128})$",
+    "suffix": "issues/:issueId",
+    "mutation": false
+  },
+  {
+    "method": "PATCH",
+    "pattern": "^issues/([A-Za-z0-9_-]{1,128})/status$",
+    "suffix": "issues/:issueId/status",
+    "mutation": true
+  },
+  {
+    "method": "POST",
+    "pattern": "^issues/([A-Za-z0-9_-]{1,128})/comments$",
+    "suffix": "issues/:issueId/comments",
+    "mutation": true
+  },
+  {
+    "method": "POST",
+    "pattern": "^issues/([A-Za-z0-9_-]{1,128})/assign$",
+    "suffix": "issues/:issueId/assign",
+    "mutation": true
+  },
+  {
+    "method": "POST",
+    "pattern": "^incidents/([A-Za-z0-9_-]{1,128})/ack$",
+    "suffix": "incidents/:incidentId/ack",
+    "mutation": true
+  },
+  {
+    "method": "GET",
+    "pattern": "^zalo/link$",
+    "suffix": "zalo/link",
+    "mutation": false
+  },
+  {
+    "method": "POST",
+    "pattern": "^zalo/link-code$",
+    "suffix": "zalo/link-code",
+    "mutation": true
+  },
+  {
+    "method": "DELETE",
+    "pattern": "^zalo/link$",
+    "suffix": "zalo/link",
+    "mutation": true
+  }
+]

@@ -381,7 +381,13 @@ export async function startOpsApi(
       ? createBrokerRuntime({
           consoleSecret: credentials.broker.consoleSecret,
           verifierDatabaseUrl: credentials.broker.verifierDatabaseUrl,
-          nonceDatabase: runtimePool
+          nonceDatabase: runtimePool,
+          database,
+          legacyMonitoring: {
+            secret: credentials.legacyMonitoringHmacSecret,
+            ...(overrides.legacyMonitoringBaseUrl ? { baseUrl: overrides.legacyMonitoringBaseUrl } : {})
+          },
+          ...(freeze ? { admission: freeze.admission } : {})
         })
       : undefined;
     const listeners = await startOpsListeners({

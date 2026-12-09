@@ -1,28 +1,68 @@
-// Dependency shapes of the Ops broker (ops-merge P1 OM-12b).
-// The services below are owned by other tasks that are NOT merged into this branch yet. Each is an opaque
-// placeholder with the name given by the plan; the owning task replaces it with its real interface
-// (OM-16 issues, OM-13 workflow, OM-18 monitoring/zalo clients, OM-19b freeze gate, OM-17/18 flags).
+// Dependency shapes of the Ops broker. Real implementations: PostgresIssueInbox / PostgresIssueWorkflow (OM-16/OM-13),
+// MonitoringClientV2 (OM-18, also the Zalo link client), the realtime metrics service, the OM-13 flag table and the
+// OM-19b write admission.
+import type { OpsPrincipalRef } from '../../../../packages/contracts/src/opsPrincipal.js';
+import type { WriteAdmission } from '../runtime/freezeGate.js';
+import type { RealtimeBrowserMetricsFilters } from '../modules/monitoring/realtimeBrowserMetrics.js';
+import type { IssueInboxFilter } from '../modules/issues/postgresIssueInbox.js';
 import type { BrokerAuthorizer } from './platformAuthorizer.js';
 
-/** TODO(OM-17/18): feature flag reader. */
-export type FlagReader = Record<string, unknown>;
-/** TODO(OM-16): issue read services. */
-export type BrokerIssuesService = Record<string, unknown>;
-/** TODO(OM-13): ack/resolve/comment/assign workflow. */
-export type BrokerWorkflowService = Record<string, unknown>;
-/** TODO(OM-18): MonitoringClientV2. */
-export type MonitoringClientV2 = Record<string, unknown>;
-/** TODO(OM-17/18): ZaloLinkClientV2. */
-export type ZaloLinkClientV2 = Record<string, unknown>;
-/** TODO(OM-19b): FreezeGate. */
-export type FreezeGate = Record<string, unknown>;
+/** Reads ops_feature_flags; every key of the §F catalogue is present (missing rows read as false). */
+export type FlagReader = { read(): Promise<Record<string, boolean>> };
+
+export type BrokerIssuesService = {
+  list(input: {
+    limit: number;
+    cursor?: string;
+    filter?: IssueInboxFilter;
+  }): Promise<{ issues: unknown[]; nextCursor: string | null }>;
+  detail(issueId: string): Promise<unknown | null>;
+};
+
+export type IssueStatus = 'acknowledged' | 'investigating' | 'resolved' | 'ignored';
+export type BrokerWorkflowService = {
+  transition(input: { issueId: string; status: IssueStatus; actor: OpsPrincipalRef }): Promise<boolean>;
+  assign(input: {
+    issueId: string;
+    actor: OpsPrincipalRef;
+    assignee: OpsPrincipalRef | null;
+  }): Promise<boolean>;
+  comment(input: { issueId: string; comment: string; actor: OpsPrincipalRef }): Promise<boolean>;
+};
+
+export type BrokerMonitoringService = {
+  getOverview(principal: OpsPrincipalRef): Promise<unknown>;
+  getInfrastructureHistory(principal: OpsPrincipalRef, range: '1h' | '24h' | '7d'): Promise<unknown>;
+  acknowledgeIncident(
+    principal: OpsPrincipalRef,
+    input: { incidentId: string; note: string }
+  ): Promise<unknown>;
+};
+
+export type BrokerRealtimeService = {
+  read(filters: RealtimeBrowserMetricsFilters): Promise<unknown>;
+};
+
+export type BrokerZaloService = {
+  getZaloLink(principal: OpsPrincipalRef): Promise<unknown>;
+  createZaloLinkCode(principal: OpsPrincipalRef): Promise<unknown>;
+  disableZaloLink(principal: OpsPrincipalRef): Promise<void>;
+};
+
+/** FK target of every dual-principal actor column: registers/refreshes the vps staff identity. */
+export type BrokerIdentityStore = {
+  upsert(authUid: string, displayName: string | null): Promise<void>;
+};
 
 export type BrokerDependencies = {
   authorize: BrokerAuthorizer;
   flags: FlagReader;
   issues: BrokerIssuesService;
   workflow: BrokerWorkflowService;
-  monitoring: MonitoringClientV2;
-  zalo: ZaloLinkClientV2;
-  freeze: FreezeGate;
+  monitoring: BrokerMonitoringService;
+  realtime: BrokerRealtimeService;
+  zalo: BrokerZaloService;
+  identities: BrokerIdentityStore;
+  /** OM-19b; absent only in tests of unrelated behaviour (production wiring always passes it when the gate is on). */
+  admission?: WriteAdmission;
 };

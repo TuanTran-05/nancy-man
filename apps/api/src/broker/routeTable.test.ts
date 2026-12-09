@@ -1,0 +1,69 @@
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+
+import { describe, expect, it } from 'vitest';
+
+import {
+  BROKER_DEFAULT_MAX_BODY_BYTES,
+  BROKER_ROUTES,
+  matchBrokerRoute
+} from './routeTable.js';
+
+const FIXTURE_PATH = join(process.cwd(), 'packages/contracts/src/opsConsoleRoutes.json');
+type FixtureEntry = {
+  method: string;
+  pattern: string;
+  suffix: string;
+  mutation: boolean;
+  stream?: boolean;
+  maxBodyBytes?: number;
+};
+const fixture = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8')) as FixtureEntry[];
+
+describe('BROKER_ROUTES', () => {
+  it('mirrors the shared fixture (the BFF ALLOWLIST pairs) one to one', () => {
+    expect(
+      BROKER_ROUTES.map((entry) => ({
+        method: entry.method,
+        pattern: entry.pattern.source,
+        suffix: entry.suffix,
+        mutation: entry.mutation,
+        maxBodyBytes: entry.maxBodyBytes,
+        ...(entry.stream === undefined ? {} : { stream: entry.stream })
+      }))
+    ).toEqual(
+      fixture.map((entry) => ({
+        method: entry.method,
+        pattern: new RegExp(entry.pattern).source,
+        suffix: entry.suffix,
+        mutation: entry.mutation,
+        maxBodyBytes: entry.maxBodyBytes ?? BROKER_DEFAULT_MAX_BODY_BYTES,
+        ...(entry.stream === undefined ? {} : { stream: entry.stream })
+      }))
+    );
+  });
+
+  it('the fixture is the byte-identical copy Platform pins (sha256)', () => {
+    expect(createHash('sha256').update(readFileSync(FIXTURE_PATH)).digest('hex')).toBe(
+      'ced8aab0ff72e709c3b4791791c56cade083f2962efe1673ee4d32b142f892d8'
+    );
+  });
+
+  it('every mutation is a non-GET and every GET is not a mutation', () => {
+    for (const entry of BROKER_ROUTES) {
+      expect(entry.mutation, entry.suffix).toBe(entry.method !== 'GET');
+    }
+  });
+
+  it('matches by method and path, reports a method mismatch, refuses the rest', () => {
+    expect(matchBrokerRoute('GET', 'issues/abc_1-2')).toMatchObject({
+      kind: 'match',
+      entry: { suffix: 'issues/:issueId' }
+    });
+    expect(matchBrokerRoute('DELETE', 'zalo/link')).toMatchObject({ kind: 'match' });
+    expect(matchBrokerRoute('POST', 'zalo/link')).toEqual({ kind: 'method-not-allowed', allow: ['GET', 'DELETE'] });
+    expect(matchBrokerRoute('GET', 'issues/a/b')).toEqual({ kind: 'not-found' });
+    expect(matchBrokerRoute('GET', '../issues')).toEqual({ kind: 'not-found' });
+  });
+});

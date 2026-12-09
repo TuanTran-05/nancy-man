@@ -11,12 +11,14 @@ describe('createBrokerRuntime', () => {
     const runtime = createBrokerRuntime({
       consoleSecret: 'secret',
       nonceDatabase,
+      database: { query: vi.fn(async () => ({ rows: [] })) as never },
+      legacyMonitoring: { secret: 'legacy-secret' },
       createVerifierPool: () => verifierPool
     });
     try {
       const response = await request(runtime.app).get('/broker/v1/issues');
       expect(response.status).toBe(401);
-      expect(response.body).toEqual({ code: 'ASSERTION_INVALID' });
+      expect(response.body).toMatchObject({ code: 'ASSERTION_INVALID' });
       expect(verifierPool.query).not.toHaveBeenCalled();
     } finally {
       await runtime.close();
@@ -28,6 +30,8 @@ describe('createBrokerRuntime', () => {
     const runtime = createBrokerRuntime({
       consoleSecret: 'secret',
       nonceDatabase,
+      database: { query: vi.fn(async () => ({ rows: [] })) as never },
+      legacyMonitoring: { secret: 'legacy-secret' },
       createVerifierPool: () => verifierPool
     });
     await runtime.close();

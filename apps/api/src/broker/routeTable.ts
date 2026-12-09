@@ -1,0 +1,67 @@
+// Broker route table (ops-merge OM-12d). Each entry is the pair (method, suffix, maxBodyBytes) the Platform BFF
+// ALLOWLIST holds for the same route; packages/contracts/src/opsConsoleRoutes.json is the shared fixture and
+// routeTable.test.ts keeps this table identical to it. P2–P4 append entries here and to the fixture together.
+export const BROKER_DEFAULT_MAX_BODY_BYTES = 65_536;
+
+export type BrokerRouteEntry = {
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+  pattern: RegExp;
+  suffix: string;
+  mutation: boolean;
+  maxBodyBytes: number;
+  stream?: boolean;
+};
+
+const ID = '([A-Za-z0-9_-]{1,128})';
+
+function entry(
+  method: BrokerRouteEntry['method'],
+  pattern: string,
+  suffix: string
+): BrokerRouteEntry {
+  return Object.freeze({
+    method,
+    pattern: new RegExp(pattern),
+    suffix,
+    mutation: method !== 'GET',
+    maxBodyBytes: BROKER_DEFAULT_MAX_BODY_BYTES
+  });
+}
+
+export const BROKER_ROUTES: ReadonlyArray<BrokerRouteEntry> = Object.freeze([
+  entry('GET', '^flags$', 'flags'),
+  entry('GET', '^overview$', 'overview'),
+  entry('GET', '^infrastructure/history$', 'infrastructure/history'),
+  entry('GET', '^realtime-browser$', 'realtime-browser'),
+  entry('GET', '^issues$', 'issues'),
+  entry('GET', `^issues/${ID}$`, 'issues/:issueId'),
+  entry('PATCH', `^issues/${ID}/status$`, 'issues/:issueId/status'),
+  entry('POST', `^issues/${ID}/comments$`, 'issues/:issueId/comments'),
+  entry('POST', `^issues/${ID}/assign$`, 'issues/:issueId/assign'),
+  entry('POST', `^incidents/${ID}/ack$`, 'incidents/:incidentId/ack'),
+  entry('GET', '^zalo/link$', 'zalo/link'),
+  entry('POST', '^zalo/link-code$', 'zalo/link-code'),
+  entry('DELETE', '^zalo/link$', 'zalo/link')
+]);
+
+export type BrokerRouteMatch =
+  | { kind: 'match'; entry: BrokerRouteEntry; params: string[] }
+  | { kind: 'method-not-allowed'; allow: string[] }
+  | { kind: 'not-found' };
+
+/** `path` is the raw path after `/broker/v1/` with no query string. */
+export function matchBrokerRoute(
+  method: string,
+  path: string,
+  routes: ReadonlyArray<BrokerRouteEntry> = BROKER_ROUTES
+): BrokerRouteMatch {
+  const upper = method.toUpperCase();
+  const onPath = routes.flatMap((candidate) => {
+    const found = candidate.pattern.exec(path);
+    return found ? [{ candidate, params: found.slice(1) }] : [];
+  });
+  if (onPath.length === 0) return { kind: 'not-found' };
+  const hit = onPath.find((item) => item.candidate.method === upper);
+  if (hit) return { kind: 'match', entry: hit.candidate, params: hit.params };
+  return { kind: 'method-not-allowed', allow: [...new Set(onPath.map((item) => item.candidate.method))] };
+}
