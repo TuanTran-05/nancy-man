@@ -54,7 +54,7 @@ describe('createIngestOnlyApi', () => {
     expect((await request(without).post('/internal/v1/logs/batch').send('{}')).status).toBe(404);
   });
 
-  it('is a separate Express app that trusts no proxy and hides x-powered-by', async () => {
+  it('defaults to trusting no proxy and hides x-powered-by', async () => {
     const app = createIngestOnlyApi({ ingest });
     expect(app.get('trust proxy')).toBe(false);
     expect((await request(app).get('/healthz')).headers['x-powered-by']).toBeUndefined();
@@ -67,5 +67,101 @@ describe('createIngestOnlyApi', () => {
     for (const path of ['/broker/v1/issues', '/internal/v1/logs/batch', '/ops-auth/v1/totp/status']) {
       expect((await request(legacy).get(path)).status, path).toBe(404);
     }
+  });
+
+  it('F1: with trustedProxy loopback, X-Forwarded-For from a loopback peer is the clientIp handed to ingest', async () => {
+    const seen: unknown[] = [];
+    const spy = {
+      ...ingest,
+      server: {
+        ...ingest.server,
+        ingest: async (req: unknown) => {
+          seen.push(req);
+          return rejected;
+        }
+      }
+    };
+    const app = createIngestOnlyApi({ ingest: spy as never, trustedProxy: 'loopback' });
+    await request(app)
+      .post('/api/v1/ingest/server')
+      .set('x-forwarded-for', '203.0.113.9')
+      .send('{}');
+    const serialized = JSON.stringify(seen);
+    expect(serialized).toContain('203.0.113.9');
+    expect(app.get('trust proxy')).toBe('loopback');
+  });
+
+  it('F1: the runtime wires trustedProxy loopback into the ingest app', async () => {
+    const { readFileSync } = await import('node:fs');
+    const source = readFileSync(new URL('./runtime/createOpsApiRuntime.ts', import.meta.url), 'utf8');
+    expect(source).toMatch(/createIngestOnlyApi\(\{[\s\S]*?trustedProxy: 'loopback'\s*\}\)/u);
+  });
+
+  it('F2: a throwing ingest service yields JSON 500 INTERNAL_ERROR and is captured in telemetry', async () => {
+    const captured: unknown[] = [];
+    const throwing = {
+      ...ingest,
+      server: {
+        ...ingest.server,
+        ingest: async () => {
+          throw new Error('boom');
+        }
+      }
+    };
+    const app = createIngestOnlyApi({
+      ingest: throwing as never,
+      telemetry: {
+        captureException: (error, context) => captured.push([error, context]),
+        healthy: () => true
+      }
+    });
+    const response = await request(app).post('/api/v1/ingest/server').send('{}');
+    expect(response.status).toBe(500);
+    expect(response.body).toEqual({ accepted: false, code: 'INTERNAL_ERROR' });
+    expect(captured).toHaveLength(1);
+  });
+
+  it('F2: a throwing ingest service without telemetry still returns JSON 500', async () => {
+    const throwing = {
+      ...ingest,
+      server: {
+        ...ingest.server,
+        ingest: async () => {
+          throw new Error('boom');
+        }
+      }
+    };
+    const response = await request(createIngestOnlyApi({ ingest: throwing as never }))
+      .post('/api/v1/ingest/server')
+      .send('{}');
+    expect(response.status).toBe(500);
+    expect(response.body).toEqual({ accepted: false, code: 'INTERNAL_ERROR' });
+  });
+
+  it('F2: /healthz is 503 degraded when telemetry is unhealthy, like the legacy app', async () => {
+    const app = createIngestOnlyApi({
+      ingest,
+      telemetry: { captureException: () => undefined, healthy: () => false }
+    });
+    const response = await request(app).get('/healthz');
+    expect(response.status).toBe(503);
+    expect(response.body).toEqual({ status: 'degraded', reason: 'telemetry_unavailable' });
+  });
+
+  it('F3: legacy createOpsApi registered top-level route list is unchanged', () => {
+    const legacy = createOpsApi({ ingest, releases }) as unknown as {
+      router?: { stack: Array<{ route?: { path: string }; name: string; matchers?: unknown }> };
+      _router?: { stack: Array<{ route?: { path: string }; name: string }> };
+    };
+    const stack = (legacy.router ?? legacy._router)!.stack;
+    const layers = stack.map((layer) => (layer.route ? `route:${layer.route.path}` : `use:${layer.name}`));
+    expect(layers).toMatchInlineSnapshot(`
+      [
+        "route:/healthz",
+        "use:router",
+        "use:router",
+        "use:errorHandler",
+      ]
+    `);
   });
 });
