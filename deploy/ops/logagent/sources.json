@@ -1,0 +1,50 @@
+{
+  "sources": [
+    {
+      "id": "nginx-access",
+      "mode": "redacted",
+      "redaction": "standard",
+      "kind": "file",
+      "path": "/var/log/nginx/access.log",
+      "rotationDir": "/var/log/nginx",
+      "rotationPrefix": "access.log.",
+      "ownerUid": 33
+    },
+    {
+      "id": "nginx-error",
+      "mode": "redacted",
+      "redaction": "standard",
+      "kind": "file",
+      "path": "/var/log/nginx/error.log",
+      "rotationDir": "/var/log/nginx",
+      "rotationPrefix": "error.log.",
+      "ownerUid": 33
+    },
+    {
+      "id": "host-journal",
+      "mode": "redacted",
+      "redaction": "standard",
+      "kind": "journal",
+      "units": [
+        "nginx.service",
+        "postgresql.service",
+        "postgresql@16-main.service",
+        "cron.service",
+        "edutrack-ops-api.service",
+        "edutrack-ops-web.service",
+        "edutrack-ops-collector.service",
+        "edutrack-ops-processor.service",
+        "edutrack-ops-notifier.service"
+      ],
+      "includeKernel": true
+    },
+    {
+      "id": "auth-counts",
+      "mode": "auth_counts",
+      "redaction": "standard",
+      "kind": "journal",
+      "units": ["ssh.service", "sshd.service"],
+      "includeKernel": false
+    }
+  ]
+}

@@ -139,6 +139,8 @@ readonly DEPLOY_ASSETS=(
   deploy/ops/systemd/edutrack-ops-collector-failed@.service
   deploy/ops/systemd/edutrack-ops-processor.service
   deploy/ops/systemd/edutrack-ops-notifier.service
+  deploy/ops/systemd/edutrack-ops-logagent-writer.service
+  deploy/ops/logagent/sources.json
   deploy/ops/systemd/edutrack-ops-sql-worker.service
   deploy/ops/systemd/edutrack-ops-migrate.service
   deploy/ops/systemd/ops-config-agent.service

@@ -1,0 +1,43 @@
+[Unit]
+Description=EduTrack Operations host log writer (redacted batches to the ingest listener)
+After=network-online.target
+Wants=network-online.target
+# Never starts without the root-owned source manifest installed by the release assets.
+ConditionPathExists=/etc/edutrack-ops/logagent/sources.json
+
+[Service]
+Type=simple
+User=edutrack-ops-logagent
+Group=edutrack-ops-logagent
+# adm: nginx/app log files (ACL by group); systemd-journal: journal reader. Not root, no capabilities.
+SupplementaryGroups=adm systemd-journal
+WorkingDirectory=/srv/edutrack-ops/current
+Environment=OPS_LOG_SOURCE_MANIFEST=/etc/edutrack-ops/logagent/sources.json
+Environment=OPS_LOG_INGEST_URL=http://127.0.0.1:3102
+EnvironmentFile=-/etc/edutrack-ops/logagent.env
+LoadCredential=ops-log-writer-hmac:/etc/edutrack-ops/credentials/ops-log-writer-hmac
+StateDirectory=edutrack-ops-logagent
+StateDirectoryMode=0700
+ExecStart=/usr/bin/node /srv/edutrack-ops/current/apps/api/dist/apps/api/src/logagent/writer.js
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+LockPersonality=true
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=false
+TasksMax=64
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
