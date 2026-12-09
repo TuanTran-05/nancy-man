@@ -70,7 +70,7 @@ export type ReaderDeps = {
   readWindowBytes?: number;
 };
 
-type ResolvedDeps = Required<Omit<ReaderDeps, 'journal'>> & { journal?: JournalReader };
+type ResolvedDeps = Required<Omit<ReaderDeps, 'journal'>> & { journal?: JournalReader | undefined };
 
 function resolveDeps(deps: ReaderDeps | undefined): ResolvedDeps {
   return {
@@ -336,7 +336,7 @@ async function readWindow(
       size - position.offset < BigInt(window) ? size - position.offset : BigInt(window)
     );
     const buffer = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, position.offset);
+    const { bytesRead } = await handle.read(buffer, 0, length, Number(position.offset));
     const data = buffer.subarray(0, bytesRead);
     const reachedEof = position.offset + BigInt(bytesRead) >= size;
     const lines: RawLine[] = [];

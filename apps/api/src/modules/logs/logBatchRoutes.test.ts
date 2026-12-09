@@ -340,7 +340,10 @@ describe('redactLogMessage', () => {
     ['Authorization: Digest username="u", response="abc123SECRET"', 'abc123SECRET'],
     ['authorization=Token abc123SECRET', 'abc123SECRET'],
     ['X-Api-Key: abc123SECRET', 'abc123SECRET'],
-    ['db_password=abc123SECRET&x=1', 'abc123SECRET']
+    ['db_password=abc123SECRET&x=1', 'abc123SECRET'],
+    // double-stringified JSON (OM-21B review r1 observation, closed in OM-22 with the shared redactor)
+    ['{\\"password\\":\\"abc123SECRET\\",\\"ok\\":1}', 'abc123SECRET'],
+    ['{\\"access_token\\":\\"abc123SECRET\\"}', 'abc123SECRET']
   ])('removes the secret from %j', (message, secret) => {
     const out = redactLogMessage(message, 'standard');
     expect(out).not.toContain(secret);
