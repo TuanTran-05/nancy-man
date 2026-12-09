@@ -7,6 +7,7 @@ export default defineConfig({
       'apps/web/e2e/**/*.spec.ts',
       'apps/sql-worker/src/security/databaseExplorerPostgres.integration.test.ts',
       'apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts',
+      'apps/api/src/modules/logs/logBatchPostgres.integration.test.ts',
       '.worktrees/**'
     ],
     setupFiles: ['apps/web/src/web/test-setup.ts']
