@@ -3,6 +3,7 @@ import { captureOpsException } from '../telemetry/runtimeTelemetry.js';
 import type { TelemetryEnvelopeV1 } from '../../../../packages/contracts/src/telemetry.js';
 
 import { fingerprintEvent } from './fingerprint.js';
+import type { LogIssueLinkStore } from './postgresLogIssueLinks.js';
 import { normalizeEvent, type NormalizedEvent } from '../normalize/normalizeEvent.js';
 
 type IssueStatus = 'new' | 'acknowledged' | 'investigating' | 'resolved' | 'ignored' | 'regressed';
@@ -37,6 +38,8 @@ export type IssueProcessorOperations = {
     occurredAt: Date;
   }) => Promise<void>;
   markProcessed: (envelopeId: string) => Promise<void>;
+  /** OM-25B: log<->issue relation store bound to the same connection/transaction; absent on fakes. */
+  logLinks?: LogIssueLinkStore;
 };
 
 export type IssueProcessorRepository = IssueProcessorOperations & {

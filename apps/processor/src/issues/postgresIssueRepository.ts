@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { NormalizedEvent } from '../normalize/normalizeEvent.js';
+import { PostgresLogIssueLinks } from './postgresLogIssueLinks.js';
 import type { IssueProcessorOperations, IssueProcessorRepository } from './processEnvelope.js';
 
 type QueryDatabase = {
@@ -33,7 +34,11 @@ function mapIssue(row: IssueRow): {
 }
 
 class PostgresIssueOperations implements IssueProcessorOperations {
-  constructor(private readonly database: QueryDatabase) {}
+  readonly logLinks: PostgresLogIssueLinks;
+
+  constructor(private readonly database: QueryDatabase) {
+    this.logLinks = new PostgresLogIssueLinks(database);
+  }
 
   async findIssue(fingerprint: string) {
     const { rows } = await this.database.query<IssueRow>(
