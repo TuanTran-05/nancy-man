@@ -548,7 +548,10 @@ export async function createReaderServer(options: {
   if (existsSync(options.socketPath) && lstatSync(options.socketPath).isSocket()) {
     unlinkSync(options.socketPath);
   }
+  const sockets = new Set<net.Socket>();
   const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
     const controllers = new Map<string, AbortController>();
     let buffer = '';
     const send = (value: unknown) => {
@@ -609,7 +612,7 @@ export async function createReaderServer(options: {
     close: () =>
       new Promise<void>((resolve) => {
         server.close(() => resolve());
-        server.closeAllConnections?.();
+        for (const socket of sockets) socket.destroy();
       })
   };
 }
