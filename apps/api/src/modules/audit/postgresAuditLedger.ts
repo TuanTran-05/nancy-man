@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 
-import { createAuditEntryHash } from '../../../../../packages/security/src/audit/hashChain.js';
+import type { OpsPrincipalRef } from '../../../../../packages/contracts/src/opsPrincipal.js';
+import {
+  createAuditEntryHash,
+  createAuditEntryHashV2
+} from '../../../../../packages/security/src/audit/hashChain.js';
 
 type QueryDatabase = {
   query: <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
@@ -25,8 +29,13 @@ export class PostgresOpsAuditLedger {
     this.issueId = input.issueId ?? randomUUID;
   }
 
+  /**
+   * `actorUserId` (man) writes a v1 entry exactly as before. `actor` (vps or new callers; `null`
+   * = system) writes a v2 entry whose hash also covers formatVersion and the actor kind/id.
+   */
   async append(input: {
-    actorUserId: string | null;
+    actorUserId?: string | null;
+    actor?: OpsPrincipalRef | null;
     action: string;
     subjectType: string;
     subjectId?: string;
@@ -43,6 +52,9 @@ export class PostgresOpsAuditLedger {
     if (input.ipHash !== undefined && !/^[a-f0-9]{64}$/.test(input.ipHash)) {
       throw new Error('Audit IP hash is invalid');
     }
+    if ('actor' in input && 'actorUserId' in input) {
+      throw new Error('Audit actor must be given as actor or actorUserId, not both');
+    }
     const id = this.issueId();
     const occurredAt = this.now().toISOString();
     return this.input.database.transaction(async (database) => {
@@ -55,10 +67,11 @@ export class PostgresOpsAuditLedger {
          FOR UPDATE`
       );
       const previousHash = rows[0]?.entryHash ?? null;
+      const actorUserId = 'actor' in input ? null : (input.actorUserId ?? null);
       const payload = {
         id,
         occurredAt,
-        actorUserId: input.actorUserId,
+        actorUserId,
         action: input.action,
         subjectType: input.subjectType,
         subjectId: input.subjectId ?? null,
@@ -66,25 +79,58 @@ export class PostgresOpsAuditLedger {
         ipHash: input.ipHash ?? null,
         metadata: input.metadata
       };
-      const entryHash = createAuditEntryHash({ previousHash, payload });
+      const common = [
+        id,
+        occurredAt,
+        actorUserId,
+        input.action,
+        input.subjectType,
+        input.subjectId ?? null,
+        input.requestId ?? null,
+        input.ipHash ?? null,
+        JSON.stringify(input.metadata)
+      ];
+      if (!('actor' in input)) {
+        const entryHash = createAuditEntryHash({ previousHash, payload });
+        await database.query(
+          `INSERT INTO ops_audit_entries (
+             id, occurred_at, actor_user_id, action, subject_type, subject_id,
+             request_id, ip_hash, metadata, previous_hash, entry_hash
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
+          [...common, previousHash, entryHash]
+        );
+        return { id, entryHash };
+      }
+      const principal = input.actor ?? null;
+      const actor =
+        principal === null
+          ? { kind: 'ops_user' as const, id: null, userId: null, platformUid: null }
+          : principal.kind === 'platform_staff'
+            ? {
+                kind: 'platform_staff' as const,
+                id: principal.authUid,
+                userId: null,
+                platformUid: principal.authUid
+              }
+            : {
+                kind: 'ops_user' as const,
+                id: principal.userId,
+                userId: principal.userId,
+                platformUid: null
+              };
+      const entryHash = createAuditEntryHashV2({
+        previousHash,
+        payload,
+        actor: { kind: actor.kind, id: actor.id }
+      });
+      common[2] = actor.userId;
       await database.query(
         `INSERT INTO ops_audit_entries (
            id, occurred_at, actor_user_id, action, subject_type, subject_id,
-           request_id, ip_hash, metadata, previous_hash, entry_hash
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
-        [
-          id,
-          occurredAt,
-          input.actorUserId,
-          input.action,
-          input.subjectType,
-          input.subjectId ?? null,
-          input.requestId ?? null,
-          input.ipHash ?? null,
-          JSON.stringify(input.metadata),
-          previousHash,
-          entryHash
-        ]
+           request_id, ip_hash, metadata, format_version, actor_kind, actor_platform_uid,
+           previous_hash, entry_hash
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, $14)`,
+        [...common, 2, actor.kind, actor.platformUid, previousHash, entryHash]
       );
       return { id, entryHash };
     });

@@ -34,3 +34,21 @@ export function createAuditEntryHash(input: {
     .update(`${input.previousHash ?? 'ROOT'}\n${canonicalizeAuditPayload(input.payload)}`, 'utf8')
     .digest('hex');
 }
+
+export type AuditActorRef = { kind: 'ops_user' | 'platform_staff'; id: string | null };
+
+/** Audit v2 (format_version 2): the hash also covers formatVersion and the actor kind/id. */
+export function createAuditEntryHashV2(input: {
+  previousHash: string | null;
+  payload: Record<string, unknown>;
+  actor: AuditActorRef;
+}): string {
+  return createAuditEntryHash({
+    previousHash: input.previousHash,
+    payload: {
+      ...input.payload,
+      formatVersion: 2,
+      actor: { kind: input.actor.kind, id: input.actor.id }
+    }
+  });
+}

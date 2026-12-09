@@ -137,12 +137,27 @@ const expectedTrustRoot = [
     '0025_realtime_metric_dedup_partition_lock',
     '0025_realtime_metric_dedup_partition_lock.sql',
     '1080b132c411bb3316eef622909fd8ef3ed19cb6790d417ac2eeac39c2ebdf5d'
+  ],
+  [
+    '0026_platform_identity_foundation',
+    '0026_platform_identity_foundation.sql',
+    'dae01bb4fb984f56552179ff70c76a26110a4b5d7966b21d3d2e2403cc34b41d'
+  ],
+  [
+    '0027_dual_principal_actors',
+    '0027_dual_principal_actors.sql',
+    '8e75e1683228785a0eb65c144f32829b06be510f000377acac52ddfa73bd8a4b'
+  ],
+  [
+    '0028_audit_ledger_v2',
+    '0028_audit_ledger_v2.sql',
+    '927ccc92edab51937883da08dee841479ad4bbeb2ba4ceb8868f8ddc99d09544'
   ]
 ] as const;
 
 describe('Ops migration manifest', () => {
   it('keeps 0022 pinned and registers the additive database PII grant binding migration', () => {
-    expect(opsMigrationTrustRoot.at(-3)?.id).toBe('0023_database_pii_grant_binding');
+    expect(opsMigrationTrustRoot.at(-6)?.id).toBe('0023_database_pii_grant_binding');
     expect(opsMigrationTrustRoot.find(({ id }) => id === '0022_database_pii_reveal')).toEqual({
       id: '0022_database_pii_reveal',
       fileName: '0022_database_pii_reveal.sql',
@@ -160,7 +175,7 @@ describe('Ops migration manifest', () => {
   });
 
   it('registers R08-T1 with a daily partition key in the dedup primary key', () => {
-    expect(opsMigrationTrustRoot.at(-2)?.id).toBe('0024_realtime_browser_metrics');
+    expect(opsMigrationTrustRoot.at(-5)?.id).toBe('0024_realtime_browser_metrics');
     const metricsMigration = opsMigrationManifest.find(
       ({ id }) => id === '0024_realtime_browser_metrics'
     );
@@ -176,7 +191,7 @@ describe('Ops migration manifest', () => {
       ({ id }) => id === '0025_realtime_metric_dedup_partition_lock'
     );
 
-    expect(opsMigrationTrustRoot.at(-1)?.id).toBe('0025_realtime_metric_dedup_partition_lock');
+    expect(opsMigrationTrustRoot.at(-4)?.id).toBe('0025_realtime_metric_dedup_partition_lock');
     expect(partitionLockMigration?.sql).toMatch(
       /pg_advisory_xact_lock\(\s*hashtextextended\(/u
     );
