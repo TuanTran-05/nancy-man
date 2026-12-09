@@ -375,6 +375,60 @@ describe('readLogSegment: file sources', () => {
     expect(serialized).toContain('[REDACTED]');
   });
 
+  it('F1: receipt/result tokens, SQL bind values and PII never reach the spool, using the policy each shipped source really has', async () => {
+    const manifest = loadSourceManifest(
+      new URL('../../../../deploy/ops/logagent/sources.json', import.meta.url).pathname,
+      { stat: () => ({ uid: 0, mode: 0o100644, isFile: true }) }
+    );
+    expect(manifest.every((source) => source.redaction === 'strict')).toBe(true);
+    const leaks = [
+      'RCPTTOKEN111',
+      'RCPTTOKEN222',
+      'RESTOKEN333',
+      'RCPTTOKEN444',
+      'SECRETBIND',
+      '0912345678',
+      'SECRETLIT',
+      'victim@example.com',
+      'Nguyen Van A',
+      '0987 654 321',
+      'tok4Bare99xyz'
+    ];
+    const lines = [
+      '203.0.113.9 - - "GET /receipt/RCPTTOKEN111 HTTP/1.1" 200 512',
+      '203.0.113.9 - - "GET /api/v1/receipt-public/RCPTTOKEN222/docx HTTP/1.1" 200 9',
+      '203.0.113.9 - - "GET /result/RESTOKEN333?x=1 HTTP/1.1" 404 0',
+      '2026/12/01 10:00:00 [error] open() failed (2: No such file) "/var/www/receipt/RCPTTOKEN444", request: "GET /receipt/RCPTTOKEN444 HTTP/1.1"',
+      "DETAIL:  parameters: $1 = 'SECRETBIND', $2 = '0912345678'",
+      "STATEMENT:  INSERT INTO t(a) VALUES ('SECRETLIT')",
+      'DETAIL:  Key (email)=(victim@example.com) already exists.',
+      'GET /lookup?name=Nguyen Van A&phone=0987 654 321 HTTP/1.1',
+      'retry with token tok4Bare99xyz now'
+    ];
+    for (const source of manifest) {
+      const dir = tmp();
+      writeFileSync(join(dir, 'error.log'), `${lines.join('\n')}\n`);
+      const segment = await readLogSegment({
+        source: fileSource(dir, { redaction: source.redaction }),
+        cursor: null,
+        signal,
+        deps
+      });
+      const serialized = JSON.stringify(segment);
+      for (const leak of leaks) expect(serialized, `${source.id}: ${leak}`).not.toContain(leak);
+    }
+    // ordinary diagnostics stay readable
+    const dir = tmp();
+    writeFileSync(join(dir, 'error.log'), 'upstream timed out (110) while reading response\n');
+    const plain = await readLogSegment({
+      source: fileSource(dir, { redaction: 'strict' }),
+      cursor: null,
+      signal,
+      deps
+    });
+    expect(plain!.records[0]!.message).toBe('upstream timed out (110) while reading response');
+  });
+
   it('keeps a multi-line private-key block in one record, and waits for its END line instead of shipping half of it', async () => {
     const dir = tmp();
     const file = join(dir, 'error.log');
@@ -405,7 +459,15 @@ describe('readLogSegment: file sources', () => {
     for (const hostile of [
       'token'.repeat(13_000),
       `${'-----BEGIN PRIVATE KEY-----'.repeat(2400)}`,
-      'k="'.repeat(21_000)
+      'k="'.repeat(21_000),
+      'token '.repeat(10_000),
+      '/receipt/'.repeat(7_000),
+      'name='.repeat(12_000),
+      '0'.repeat(65_000),
+      '0 '.repeat(30_000),
+      'Key ('.repeat(12_000),
+      'STATEMENT:'.repeat(6_000),
+      'parameters: $1 ='.repeat(4_000)
     ]) {
       redactLogMessage(hostile, 'strict');
     }

@@ -3,7 +3,7 @@
     {
       "id": "nginx-access",
       "mode": "redacted",
-      "redaction": "standard",
+      "redaction": "strict",
       "kind": "file",
       "path": "/var/log/nginx/access.log",
       "rotationDir": "/var/log/nginx",
@@ -13,7 +13,7 @@
     {
       "id": "nginx-error",
       "mode": "redacted",
-      "redaction": "standard",
+      "redaction": "strict",
       "kind": "file",
       "path": "/var/log/nginx/error.log",
       "rotationDir": "/var/log/nginx",
@@ -23,7 +23,7 @@
     {
       "id": "host-journal",
       "mode": "redacted",
-      "redaction": "standard",
+      "redaction": "strict",
       "kind": "journal",
       "units": [
         "nginx.service",
@@ -41,7 +41,7 @@
     {
       "id": "auth-counts",
       "mode": "auth_counts",
-      "redaction": "standard",
+      "redaction": "strict",
       "kind": "journal",
       "units": ["ssh.service", "sshd.service"],
       "includeKernel": false

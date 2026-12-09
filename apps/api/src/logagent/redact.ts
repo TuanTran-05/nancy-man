@@ -10,6 +10,8 @@ const SECRET_WORDS =
 // Key names match as a prefix/suffix family (access_token, client_secret, db_password, x-api-key...).
 // Matched in two steps (whole key run, then this test) so no regex has nested quantifiers: a long
 // token-like message must not be able to stall the receiver (ReDoS).
+const PII_KEYS =
+  'phone|mobile|msisdn|tel|email|e-mail|name|full[_-]?name|first[_-]?name|last[_-]?name|student[_-]?name|parent[_-]?name|address|dob|birth(?:day|date)?';
 const SECRET_KEY_TEST = new RegExp(SECRET_WORDS, 'iu');
 /** NUL and other C0 controls (except tab, LF, CR) plus DEL: PostgreSQL rejects 0x00 in text. */
 // eslint-disable-next-line no-control-regex
@@ -53,6 +55,18 @@ export function redactLogMessage(message: string, policy: LogRedactionPolicy): s
     /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/giu,
     `$1${REDACTED}@`
   );
+  // Receipt/result capability tokens in request lines AND file paths (nginx access/error logs).
+  out = out.replace(/\/(receipt-public|receipt|result)\/[^\s/"'?&#]+/gu, `/$1/${REDACTED}`);
+  // PostgreSQL log detail that carries bind values, literals or row contents.
+  out = out.replace(/\bparameters:\s*\$\d+\s*=[^\r\n]*/gu, `parameters: ${REDACTED}`);
+  out = out.replace(/\b(STATEMENT:)[^\r\n]*/gu, `$1 ${REDACTED}`);
+  out = out.replace(/\bKey \([^)\r\n]*\)=\([^\r\n]*\)/gu, `Key (${REDACTED})=(${REDACTED})`);
+  out = out.replace(/\bFailing row contains \([^\r\n]*\)/gu, `Failing row contains (${REDACTED})`);
+  // "token <value>" without = or : (the value must look like a credential: it contains a digit).
+  out = out.replace(
+    /\b(token|secret|passwd|password|api[_-]?key)(\s+)(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{6,}/giu,
+    `$1$2${REDACTED}`
+  );
   // key=value, key: value and JSON/quoted forms ("key":"value", 'key': 'value'), escaped quotes included.
   out = redactKeyValues(out);
   // JSON that was stringified twice ({\"password\":\"x\"}): redact on an unescaped view and keep it
@@ -64,6 +78,16 @@ export function redactLogMessage(message: string, policy: LogRedactionPolicy): s
   }
   if (policy === 'strict') {
     out = out.replace(/(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu, REDACTED);
+    // PII fields in query strings / key=value text: the value runs to & ; quote, " HTTP/" or end of line.
+    out = out.replace(
+      new RegExp(
+        `(?<![A-Za-z0-9_-])(${PII_KEYS})(["']?\\s*[=:]\\s*)(?:(?!\\sHTTP/)[^&;"'\\r\\n])+`,
+        'giu'
+      ),
+      `$1$2${REDACTED}`
+    );
+    // Phone numbers (VN: 0xxxxxxxxx / +84 xxxxxxxxx, separators allowed).
+    out = out.replace(/(?<![\d+])(?:\+?84|0)(?:[ .-]?\d){8,10}(?!\d)/gu, REDACTED);
   }
   return out;
 }
