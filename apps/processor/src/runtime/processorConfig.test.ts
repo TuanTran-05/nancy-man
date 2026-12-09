@@ -35,3 +35,13 @@ describe('readProcessorMaxAttempts', () => {
     }
   });
 });
+
+describe('readLogPromotionEnabled (OPS_LOG_PROMOTE_ISSUES)', () => {
+  it('defaults to false and accepts only true|false', async () => {
+    const { readLogPromotionEnabled } = await import('./processorConfig.js');
+    expect(readLogPromotionEnabled({})).toBe(false);
+    expect(readLogPromotionEnabled({ OPS_LOG_PROMOTE_ISSUES: 'false' })).toBe(false);
+    expect(readLogPromotionEnabled({ OPS_LOG_PROMOTE_ISSUES: 'true' })).toBe(true);
+    expect(() => readLogPromotionEnabled({ OPS_LOG_PROMOTE_ISSUES: '1' })).toThrow(/OPS_LOG_PROMOTE_ISSUES/);
+  });
+});

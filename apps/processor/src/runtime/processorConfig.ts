@@ -28,3 +28,11 @@ export function readProcessorMaxAttempts(environment: Environment): number {
   }
   return maxAttempts;
 }
+
+/** OPS_LOG_PROMOTE_ISSUES: default false = log->issue promotion off (legacy behaviour; index/receipts unaffected). */
+export function readLogPromotionEnabled(environment: Environment): boolean {
+  const configured = environment.OPS_LOG_PROMOTE_ISSUES;
+  if (configured === undefined || configured === 'false') return false;
+  if (configured === 'true') return true;
+  throw new Error('OPS_LOG_PROMOTE_ISSUES must be true or false');
+}
