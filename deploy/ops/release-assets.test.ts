@@ -94,6 +94,7 @@ function sourceRepository(): { directory: string; sha: string; tree: string } {
     'deploy/ops/env/web.env.example',
     'deploy/ops/config-agent/manifest.yaml',
     'deploy/ops/nginx/man.thienuy.edu.vn-api.conf',
+    'deploy/ops/release-topology.json',
     'deploy/ops/scripts/deploy-release.sh',
     'deploy/ops/scripts/configure-telemetry-environment.sh',
     'deploy/ops/scripts/install-systemd-assets.sh',

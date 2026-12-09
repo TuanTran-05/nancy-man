@@ -36,6 +36,13 @@ Config Agent. It does not authorize a live deployment by itself.
    `0700`/`0600` artifact checks pass. Cleanup emits IDs and counts only and keeps
    `ROLLBACK_FAILED` evidence.
 
+Freeze fence (OM-05): before a release that declares `freezeFloor` in
+`deploy/ops/release-topology.json`, a root operator creates
+`/etc/nginx/edutrack-freeze.d` (root:root 0755) and adds
+`include /etc/nginx/edutrack-freeze.d/*.conf;` to the `vps.thienuy.edu.vn` block
+of `/etc/nginx/sites-enabled/edutrack`. The vps vhost is managed by the Platform,
+not by Ops. See `ops-production-workflow.md` for the activate exit codes 3/4/5.
+
 The web service, Nginx, and unrelated workers are not restarted by the
 read-only agent gate. Feature flags are opt-in; no API or agent service should
 be enabled merely because an asset is present on disk.

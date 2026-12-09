@@ -1,0 +1,27 @@
+{
+  "units": [
+    "edutrack-ops-api.service",
+    "edutrack-ops-web.service",
+    "edutrack-ops-collector.service",
+    "edutrack-ops-collector-failed@.service",
+    "edutrack-ops-processor.service",
+    "edutrack-ops-notifier.service",
+    "edutrack-ops-sql-worker.service",
+    "edutrack-ops-migrate.service"
+  ],
+  "nginx": {
+    "vhosts": [
+      {
+        "name": "man",
+        "file": "man.thienuy.edu.vn-api.conf",
+        "serverNames": ["man.thienuy.edu.vn"],
+        "retiredFlag": "/etc/edutrack-ops/man-retired"
+      }
+    ],
+    "externalVhosts": [{ "serverNames": ["vps.thienuy.edu.vn"] }]
+  },
+  "listeners": [
+    { "unit": "edutrack-ops-api.service", "port": 3100 },
+    { "unit": "edutrack-ops-web.service", "port": 3101 }
+  ]
+}

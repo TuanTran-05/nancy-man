@@ -122,6 +122,7 @@ copy_tree "$BUILD_DIR/packages/db/migrations" packages/db/migrations
 readonly DEPLOY_ASSETS=(
   config/variables/catalog.yaml
   deploy/ops/release-manifest.mjs
+  deploy/ops/release-topology.json
   deploy/ops/env/api.env.example
   deploy/ops/env/collector.env.example
   deploy/ops/env/config-agent.env.example
