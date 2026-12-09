@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import type { LogRecord } from '../../../../packages/contracts/src/opsLogs.js';
 
+import { normalizeEvent } from '../normalize/normalizeEvent.js';
+import { fingerprintEvent } from './fingerprint.js';
 import { promoteLogIssue } from './promoteLogIssue.js';
 
 const logId = 'a'.repeat(64);
@@ -22,11 +24,13 @@ function record(overrides: Partial<LogRecord> = {}): LogRecord {
   };
 }
 
-const match = { eventId: 'EVT_01K3ZABCDEF0123456789ABCDE', requestId, fingerprint: 'sha256:abc' };
+const release = '0123456789abcdef0123456789abcdef01234567';
+const match = { eventId: 'EVT_01K3ZABCDEF0123456789ABCDE', requestId, fingerprint: 'sha256:abc', release };
+const logFingerprint = 'sha256:abc';
 
 describe('promoteLogIssue', () => {
-  it('structuredAndStderrLinkOneOccurrence: same request ID and fingerprint links, no new envelope', () => {
-    const result = promoteLogIssue({ record: record(), matchedStructured: match, admittedSelfCount: 0 });
+  it('structuredAndStderrLinkOneOccurrence: same request ID, fingerprint and release links, no new envelope', () => {
+    const result = promoteLogIssue({ record: record(), matchedStructured: match, logFingerprint, admittedSelfCount: 0 });
     expect(result).toEqual({ kind: 'link', eventId: match.eventId, logId });
   });
 
@@ -87,5 +91,47 @@ describe('promoteLogIssue', () => {
     const self = record({ self: true });
     expect(promoteLogIssue({ record: self, matchedStructured: null, admittedSelfCount: 0 }).kind).toBe('envelope');
     expect(promoteLogIssue({ record: self, matchedStructured: null, admittedSelfCount: 1 }).kind).toBe('none');
+  });
+  it('same request ID but different fingerprint does not link (new envelope)', () => {
+    const result = promoteLogIssue({ record: record(), matchedStructured: match, logFingerprint: 'sha256:other', admittedSelfCount: 0 });
+    expect(result.kind).toBe('envelope');
+  });
+
+  it('same request ID and fingerprint but different release does not link', () => {
+    const result = promoteLogIssue({
+      record: record({ release: 'f'.repeat(40) }),
+      matchedStructured: match,
+      logFingerprint,
+      admittedSelfCount: 0
+    });
+    expect(result.kind).toBe('envelope');
+  });
+
+  it('missing log fingerprint or missing log release never links', () => {
+    expect(promoteLogIssue({ record: record(), matchedStructured: match, admittedSelfCount: 0 }).kind).toBe('envelope');
+    expect(
+      promoteLogIssue({ record: record({ release: undefined }), matchedStructured: match, logFingerprint, admittedSelfCount: 0 }).kind
+    ).toBe('envelope');
+  });
+
+  it('truncates the message without splitting a surrogate pair', () => {
+    const message = `${'a'.repeat(1_999)}😀tail`; // the emoji straddles the 2000 limit
+    const result = promoteLogIssue({ record: record({ message }), matchedStructured: null, admittedSelfCount: 0 });
+    if (result.kind !== 'envelope') throw new Error('expected envelope');
+    const safe = result.envelope.error.safeMessage;
+    expect(safe).toBe('a'.repeat(1_999));
+    expect(safe.isWellFormed()).toBe(true);
+  });
+
+  it.each([
+    ['error', 'high'],
+    ['critical', 'critical']
+  ] as const)('the envelope goes through the existing normalization (%s => %s) and yields its fingerprint', (severity, expected) => {
+    const result = promoteLogIssue({ record: record({ severity }), matchedStructured: null, admittedSelfCount: 0 });
+    if (result.kind !== 'envelope') throw new Error('expected envelope');
+    const event = normalizeEvent({ receivedAt: new Date('2026-12-09T08:00:01.000Z'), envelope: result.envelope });
+    expect(event.source).toBe('process');
+    expect(event.severity).toBe(expected);
+    expect(result.fingerprint).toBe(fingerprintEvent(event));
   });
 });

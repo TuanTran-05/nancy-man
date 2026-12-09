@@ -3,14 +3,19 @@ import { createHash } from 'node:crypto';
 import type { LogRecord, Sha256Hex } from '../../../../packages/contracts/src/opsLogs.js';
 import type { TelemetryEnvelopeV1 } from '../../../../packages/contracts/src/telemetry.js';
 
+import { normalizeEvent } from '../normalize/normalizeEvent.js';
+import { fingerprintEvent } from './fingerprint.js';
+
 export const LOG_PROMOTION_POLICY_VERSION = 'v1';
 
-export type MatchedStructuredEvent = { eventId: string; requestId: string; fingerprint: string };
+/** A structured event already ingested; `fingerprint` already encodes its service/route scope. */
+export type MatchedStructuredEvent = { eventId: string; requestId: string; fingerprint: string; release: string };
 
 export type LogPromotion =
   | { kind: 'none' }
   | { kind: 'link'; eventId: string; logId: Sha256Hex }
-  | { kind: 'envelope'; envelope: TelemetryEnvelopeV1; logId: Sha256Hex };
+  // `fingerprint` = issue fingerprint of the envelope after the existing normalization (normalizeEvent).
+  | { kind: 'envelope'; envelope: TelemetryEnvelopeV1; logId: Sha256Hex; fingerprint: string };
 
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const REQUEST_ID = /^REQ_[0-9A-Za-z_-]{8,64}$/u;
@@ -26,19 +31,33 @@ function deterministicEventId(logId: string): `EVT_${string}` {
   return `EVT_${encoded}`;
 }
 
+// Cuts at MAX UTF-16 units but never leaves a lone high surrogate at the end.
+function truncateWellFormed(value: string, max: number): string {
+  if (value.length <= max) return value;
+  const last = value.charCodeAt(max - 1);
+  return value.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+
 export function promoteLogIssue(input: {
   record: LogRecord;
   matchedStructured: MatchedStructuredEvent | null;
+  /** Fingerprint of the log computed by the caller (same scheme as the structured event); absent => never link. */
+  logFingerprint?: string;
   admittedSelfCount: number;
 }): LogPromotion {
   const { record, matchedStructured } = input;
   if (record.severity !== 'error' && record.severity !== 'critical') return { kind: 'none' };
 
-  // Merge only on an exact request ID; a missing ID never falls back to text matching.
+  // Merge only when request ID, fingerprint AND release all match exactly; a missing value on the log side
+  // never falls back to text matching (the log then becomes its own issue occurrence).
   if (
     matchedStructured &&
     record.requestId !== undefined &&
-    matchedStructured.requestId === record.requestId
+    matchedStructured.requestId === record.requestId &&
+    input.logFingerprint !== undefined &&
+    matchedStructured.fingerprint === input.logFingerprint &&
+    record.release !== undefined &&
+    matchedStructured.release === record.release
   ) {
     return { kind: 'link', eventId: matchedStructured.eventId, logId: record.id };
   }
@@ -46,7 +65,7 @@ export function promoteLogIssue(input: {
   // Self logs emit at most one event per fingerprint-hour (caller supplies the admitted count).
   if (record.self && input.admittedSelfCount >= 1) return { kind: 'none' };
 
-  const safeMessage = record.message.replace(/[\p{Cc}]/gu, ' ').slice(0, MAX_MESSAGE);
+  const safeMessage = truncateWellFormed(record.message.replace(/[\p{Cc}]/gu, ' '), MAX_MESSAGE);
   const envelope: TelemetryEnvelopeV1 = {
     schemaVersion: 1,
     eventId: deterministicEventId(record.id),
@@ -65,5 +84,9 @@ export function promoteLogIssue(input: {
       tags: { logSource: record.sourceId, logId: record.id, ...(record.self ? { self: 'true' } : {}) }
     }
   };
-  return { kind: 'envelope', envelope, logId: record.id };
+  // Run the existing normalization/fingerprint so the issue key is the one processEnvelope will compute.
+  const fingerprint = fingerprintEvent(
+    normalizeEvent({ receivedAt: new Date(record.occurredAt), envelope })
+  );
+  return { kind: 'envelope', envelope, logId: record.id, fingerprint };
 }

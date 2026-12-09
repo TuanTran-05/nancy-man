@@ -23,7 +23,13 @@ import {
   installOpsRuntimeTelemetry
 } from '../telemetry/runtimeTelemetry.js';
 
-import { readProcessorMaxAttempts, readProcessorPollInterval } from './processorConfig.js';
+import { processLogRecord } from '../issues/processLogRecord.js';
+
+import {
+  readLogPromotionEnabled,
+  readProcessorMaxAttempts,
+  readProcessorPollInterval
+} from './processorConfig.js';
 import { runProcessorDaemon } from './runProcessorDaemon.js';
 
 function wait(milliseconds: number): Promise<void> {
@@ -32,10 +38,16 @@ function wait(milliseconds: number): Promise<void> {
 
 export async function startOpsProcessor(
   environment: NodeJS.ProcessEnv = process.env
-): Promise<{ close: () => Promise<void>; finished: Promise<void> }> {
+): Promise<{
+  close: () => Promise<void>;
+  finished: Promise<void>;
+  /** OM-25: log->issue promotion entry point for the log pipeline (OM-21/22); a no-op unless OPS_LOG_PROMOTE_ISSUES=true. */
+  processLog: (input: Omit<Parameters<typeof processLogRecord>[0], 'enabled'>) => ReturnType<typeof processLogRecord>;
+}> {
   const config = readOpsRuntimeConfig(environment);
   const pollIntervalMs = readProcessorPollInterval(environment);
   const maxAttempts = readProcessorMaxAttempts(environment);
+  const logPromotionEnabled = readLogPromotionEnabled(environment);
   const resolver = new FileSecretResolver(config.secretDirectory);
   const telemetryHmacSecret = config.telemetry.enabled
     ? await resolver.resolve(config.telemetry.hmacSecretReference)
@@ -100,6 +112,7 @@ export async function startOpsProcessor(
     let closing: Promise<void> | undefined;
     return {
       finished,
+      processLog: (value) => processLogRecord({ ...value, enabled: logPromotionEnabled }, repository),
       close: () => {
         closing ??= (async () => {
           stopping = true;
