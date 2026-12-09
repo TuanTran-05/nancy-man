@@ -34,7 +34,7 @@ type LegacyRepositories = {
     assign(input: object): Promise<boolean>;
   };
   inbox: {
-    list(input: { limit: number }): Promise<Array<{ id: string }>>;
+    list(input: { limit: number }): Promise<{ issues: Array<{ id: string }> }>;
     detail(id: string): Promise<{ activities: unknown[] } | null>;
   };
   incidents: {
@@ -186,7 +186,8 @@ describe.skipIf(!adminUrl)('OM-13 dual principal migrations (real PostgreSQL)', 
     await seedLegacyRows();
     const applied = await migrateOpsDatabase(database);
     expect(applied.appliedMigrations.every((id) => id >= '0026')).toBe(true);
-    expect(applied.appliedMigrations).toHaveLength(3);
+    // OM-13 owns 0026–0028; later tasks (e.g. OM-19b 0029) may add migrations after them.
+    expect(applied.appliedMigrations.filter((id) => id < '0029')).toHaveLength(3);
     await q(`INSERT INTO platform_staff_identities (auth_uid, display_name) VALUES ('uid_1', 'V')`);
   }, 120_000);
 
@@ -477,7 +478,7 @@ describe.skipIf(!adminUrl)('OM-13 dual principal migrations (real PostgreSQL)', 
       [ids.issue2, hash64('d')]
     );
 
-    const list = await inbox.list({ limit: 10 });
+    const { issues: list } = await inbox.list({ limit: 10 });
     expect(list.map((issue) => issue.id).sort()).toEqual([ids.issue, ids.issue2].sort());
     const detail = await inbox.detail(ids.issue);
     expect(detail).not.toBeNull();
