@@ -36,3 +36,11 @@ export function readLogPromotionEnabled(environment: Environment): boolean {
   if (configured === 'true') return true;
   throw new Error('OPS_LOG_PROMOTE_ISSUES must be true or false');
 }
+
+/** OPS_RELEASE_SYMBOLICATION: default false = processor keeps filtered generated stacks (flag release_metadata gates the private-store reader). */
+export function readReleaseSymbolicationEnabled(environment: Environment): boolean {
+  const configured = environment.OPS_RELEASE_SYMBOLICATION;
+  if (configured === undefined || configured === 'false') return false;
+  if (configured === 'true') return true;
+  throw new Error('OPS_RELEASE_SYMBOLICATION must be true or false');
+}

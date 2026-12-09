@@ -13,9 +13,12 @@ import {
   startRuntimeTelemetryMaintenance
 } from '../../../../packages/telemetry-sdk/src/runtimeTelemetry.js';
 import { installNodeTelemetryLifecycle } from '../../../../packages/telemetry-sdk/src/nodeLifecycle.js';
+import { FileObjectStore } from '../../../api/src/modules/releases/fileObjectStore.js';
 import { runProcessorOnce } from '../index.js';
 import { PostgresIssueRepository } from '../issues/postgresIssueRepository.js';
 import { PostgresProcessorQueue } from '../queue/postgresProcessorQueue.js';
+import { PostgresSourceMapStorage } from '../sourceMaps/postgresSourceMapStorage.js';
+import { createProcessorSymbolicator } from '../sourceMaps/releaseSymbolication.js';
 import {
   captureOpsException,
   createProcessorRuntimeTelemetry,
@@ -28,7 +31,8 @@ import { processLogRecord } from '../issues/processLogRecord.js';
 import {
   readLogPromotionEnabled,
   readProcessorMaxAttempts,
-  readProcessorPollInterval
+  readProcessorPollInterval,
+  readReleaseSymbolicationEnabled
 } from './processorConfig.js';
 import { runProcessorDaemon } from './runProcessorDaemon.js';
 
@@ -48,6 +52,7 @@ export async function startOpsProcessor(
   const pollIntervalMs = readProcessorPollInterval(environment);
   const maxAttempts = readProcessorMaxAttempts(environment);
   const logPromotionEnabled = readLogPromotionEnabled(environment);
+  const releaseSymbolicationEnabled = readReleaseSymbolicationEnabled(environment);
   const resolver = new FileSecretResolver(config.secretDirectory);
   const telemetryHmacSecret = config.telemetry.enabled
     ? await resolver.resolve(config.telemetry.hmacSecretReference)
@@ -100,12 +105,25 @@ export async function startOpsProcessor(
     await database.query('SELECT 1');
     const queue = new PostgresProcessorQueue(database);
     const repository = new PostgresIssueRepository(database);
+    const sourceMapStorage = releaseSymbolicationEnabled
+      ? new PostgresSourceMapStorage(database, new FileObjectStore(config.objectStoreDirectory))
+      : undefined;
+    const sourceMaps = sourceMapStorage
+      ? createProcessorSymbolicator({ readMap: (query) => sourceMapStorage.find(query) })
+      : undefined;
     const workerId = `ops-processor:${hostname()}:${process.pid}`;
     let stopping = false;
     const finished = runProcessorDaemon({
       pollIntervalMs,
       releaseExpiredClaims: (now) => queue.releaseExpiredClaims(now),
-      runOnce: () => runProcessorOnce({ workerId, queue, repository, telemetry, maxAttempts }),
+      runOnce: () => runProcessorOnce({
+          workerId,
+          queue,
+          repository,
+          telemetry,
+          maxAttempts,
+          ...(sourceMaps ? { sourceMaps } : {})
+        }),
       wait,
       shouldStop: () => stopping
     });

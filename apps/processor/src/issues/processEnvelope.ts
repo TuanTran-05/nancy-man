@@ -88,7 +88,8 @@ export async function processEnvelope(
         release: event.release,
         stack: event.stackTrace
       });
-      event = { ...event, stackFrames: symbolicated.stackFrames };
+      // An empty result means "unavailable": keep the already-filtered generated frames.
+      if (symbolicated.stackFrames.length > 0) event = { ...event, stackFrames: symbolicated.stackFrames };
     } catch (error) {
       captureOpsException(error, {
         code: 'UNHANDLED_OPS_EXCEPTION',
