@@ -72,6 +72,7 @@ function setup(
     }>;
     secret?: string | null;
     freeBytes?: number;
+    nonceStore?: InMemoryNonceStore;
   } = {}
 ) {
   const acceptLogSegment = vi.fn(
@@ -81,7 +82,7 @@ function setup(
   );
   const accept = createLogBatchAcceptor({
     secret: async () => (overrides.secret === undefined ? SECRET : overrides.secret),
-    nonceStore: new InMemoryNonceStore(),
+    nonceStore: overrides.nonceStore ?? new InMemoryNonceStore(),
     sources,
     quota,
     repository: {
@@ -160,6 +161,48 @@ describe('POST /internal/v1/logs/batch', () => {
     expect(call.receivedAt).toEqual(NOW);
     expect(call.segment.records[0]!.message).not.toContain('hunter2');
     expect(call.segment.records[0]!.message).not.toContain('abc.def.ghi');
+  });
+
+  it('F2: strips NUL/control characters from the message so one record cannot poison the source (stored text has none)', async () => {
+    const { app, acceptLogSegment } = setup();
+    const s = segment([
+      record(1, { message: 'before\u0000after\u0001 pass\u0000word=hunter2\tkeep\nline' })
+    ]);
+    const response = await signed(app, s);
+    expect(response.status).toBe(202);
+    const stored = (acceptLogSegment.mock.calls[0]![0] as { segment: LogSegment }).segment
+      .records[0]!.message;
+    // eslint-disable-next-line no-control-regex
+    expect(stored).not.toMatch(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/u);
+    expect(stored).toContain('beforeafter');
+    expect(stored).toContain('keep\nline');
+    // control chars are removed BEFORE redaction, so a NUL cannot be used to split a keyword
+    expect(stored).not.toContain('hunter2');
+  });
+
+  it('F2: rejects control characters in metadata fields (unit, requestId, release, cursor) with 400 and never reaches the store', async () => {
+    const { app, acceptLogSegment } = setup();
+    const bad = [
+      segment([record(1, { unit: 'nginx\u0000.service' })]),
+      segment([record(2, { requestId: 'req\u0000id' })]),
+      segment([record(3, { release: 'r\u0000' })]),
+      segment([record(4)], { to: { kind: 'journal', bootId: 'boot-1', value: 's=\u00009' } })
+    ];
+    for (const s of bad) expect((await signed(app, s)).status).toBe(400);
+    expect(acceptLogSegment).not.toHaveBeenCalled();
+  });
+
+  it('F3: writer nonces live in their own namespace and do not consume the plain ingest nonce', async () => {
+    const nonceStore = new InMemoryNonceStore();
+    const { app } = setup({ nonceStore });
+    const nonce = 'shared-nonce-000000001';
+    expect((await signed(app, segment(), { nonce })).status).toBe(202);
+    const now = NOW.getTime();
+    const expiresAt = new Date(now + 60_000);
+    // the ingest path would consume the bare nonce: it must still be free,
+    expect(await nonceStore.consume(nonce, expiresAt, NOW)).toBe(true);
+    // while the prefixed one is already taken by the log writer.
+    expect(await nonceStore.consume(`log-writer-v1:${nonce}`, expiresAt, NOW)).toBe(false);
   });
 
   it('rejects a wrong key id, wrong secret, replayed nonce and stale timestamp without touching the repository', async () => {
@@ -280,15 +323,49 @@ describe('redactLogMessage', () => {
     ['connect postgres://user:p4ss@db:5432/x', 'p4ss'],
     ['jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl end', 'eyJhbGciOiJIUzI1NiJ9'],
     ['Cookie: session=abc123; other=1', 'abc123'],
-    ['-----BEGIN PRIVATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY-----', 'MIIEvQ']
+    ['-----BEGIN PRIVATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY-----', 'MIIEvQ'],
+    // F1 (review OM-21B): suffix key names, JSON logs, whole cookie header, any Authorization scheme
+    ['access_token=abc123SECRET', 'abc123SECRET'],
+    ['client_secret=abc123SECRET', 'abc123SECRET'],
+    ['refresh_token: abc123SECRET', 'abc123SECRET'],
+    ['{"password":"abc123SECRET"}', 'abc123SECRET'],
+    ['{"token": "abc123SECRET"}', 'abc123SECRET'],
+    ['{"access_token":"abc123SECRET","ok":1}', 'abc123SECRET'],
+    ["{'client_secret': 'abc123SECRET'}", 'abc123SECRET'],
+    ['{"password":"with \\"quote\\" abc123SECRET tail"}', 'abc123SECRET'],
+    ['Cookie: sid=abc123; other=zzzSECRET2', 'zzzSECRET2'],
+    ['Cookie: sid=abc123; other=zzzSECRET2', 'abc123'],
+    ['Set-Cookie: a=1; b=zzzSECRET2; HttpOnly', 'zzzSECRET2'],
+    ['Authorization: Token abc123SECRET', 'abc123SECRET'],
+    ['Authorization: Digest username="u", response="abc123SECRET"', 'abc123SECRET'],
+    ['authorization=Token abc123SECRET', 'abc123SECRET'],
+    ['X-Api-Key: abc123SECRET', 'abc123SECRET'],
+    ['db_password=abc123SECRET&x=1', 'abc123SECRET']
   ])('removes the secret from %j', (message, secret) => {
     const out = redactLogMessage(message, 'standard');
     expect(out).not.toContain(secret);
     expect(out).toContain('[REDACTED]');
   });
 
+  it('stays linear on adversarial 8 KiB messages (no regex backtracking blow-up)', () => {
+    const hostile = [
+      'token'.repeat(1640),
+      'a'.repeat(8192),
+      'a_token-'.repeat(1024),
+      `${'cookie'.repeat(1365)}=`,
+      `${'x'.repeat(8000)}token${'"'.repeat(100)}`,
+      'k="'.repeat(2700)
+    ];
+    const started = Date.now();
+    for (const message of hostile) redactLogMessage(message, 'strict');
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
   it('leaves ordinary messages untouched and masks e-mail addresses only under the strict policy', () => {
     expect(redactLogMessage('GET /healthz 200 12ms', 'standard')).toBe('GET /healthz 200 12ms');
+    expect(redactLogMessage('{"status":200,"path":"/healthz","msg":"ok"}', 'standard')).toBe(
+      '{"status":200,"path":"/healthz","msg":"ok"}'
+    );
     expect(redactLogMessage('user a.b@example.com failed', 'standard')).toContain(
       'a.b@example.com'
     );

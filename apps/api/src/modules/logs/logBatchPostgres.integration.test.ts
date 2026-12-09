@@ -351,6 +351,56 @@ describe.skipIf(!adminUrl)('OM-21b log batch receiver (real PostgreSQL)', () => 
     expect(await rows('log_events')).toBe(2);
   });
 
+  it('F2: a message with NUL/control characters is stored sanitised (no 22021 poison pill) and the cursor advances', async () => {
+    const accept2 = createLogBatchAcceptor({
+      secret: async () => SECRET,
+      nonceStore: new PostgresNonceStore(createPoolDatabase(pool as never)),
+      sources: new Map([['nginx-access', { redaction: 'standard' as const }]]),
+      quota: defaultQuota,
+      repository,
+      readFreeBytes: async () => FREE
+    });
+    const app = createIngestOnlyApi({
+      ingest: {
+        browser: { ingest: async () => ({ status: 401, accepted: false as const, code: 'X' }) },
+        server: {
+          ingest: async () => ({ status: 401, accepted: false as const, code: 'X' }),
+          ingestBatch: async () => ({ status: 401, accepted: false as const, code: 'X' })
+        },
+        browserCorsOrigins: []
+      },
+      logsBatch: createLogBatchRouter({ accept: accept2 })
+    });
+    const s = segment([record({ message: 'bad\u0000byte \u0001 token=hunter2 end' })], 1);
+    const raw = JSON.stringify(s);
+    expect(raw).toContain('\\u0000'); // the wire body really carries the escaped NUL
+    const timestamp = new Date().toISOString();
+    const nonce = 'nul-nonce-0000000001';
+    const response = await request(app)
+      .post('/internal/v1/logs/batch')
+      .set('content-type', 'application/json')
+      .set('X-Ops-Key-Id', 'ops-log-writer-v1')
+      .set('X-Ops-Timestamp', timestamp)
+      .set('X-Ops-Nonce', nonce)
+      .set(
+        'X-Ops-Signature',
+        signServerIngestRequest({
+          method: 'POST',
+          path: '/internal/v1/logs/batch',
+          timestamp,
+          nonce,
+          rawBody: raw,
+          secret: SECRET
+        })
+      )
+      .send(raw);
+    expect(response.status).toBe(202);
+    expect(response.body).toMatchObject({ disposition: 'stored', storedCount: 1 });
+    const [stored] = await q<{ message: string }>('SELECT message FROM log_events');
+    expect(stored!.message).toBe('badbyte  token=[REDACTED] end');
+    expect(await rows('logagent_cursors')).toBe(1);
+  });
+
   it('a missing daily partition becomes 503 LOG_PARTITION_MISSING and nothing is committed', async () => {
     const rejection = await repository
       .acceptLogSegment({
