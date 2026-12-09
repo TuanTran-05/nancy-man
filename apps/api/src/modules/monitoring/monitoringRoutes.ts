@@ -3,6 +3,7 @@ import { captureOpsException } from '../../telemetry/runtimeTelemetry.js';
 import express, { type Request, type Response, type Router } from 'express';
 import { z } from 'zod';
 import { assertPermission, type OpsRole } from '../../../../../packages/security/src/sessions.js';
+import { admitWrite, isFreezeError, type WriteAdmission } from '../../runtime/freezeGate.js';
 import type { LegacyMonitoringClient } from './legacyMonitoringClient.js';
 import {
   realtimeBrowserMetricsQuerySchema,
@@ -46,6 +47,8 @@ function adapterPrincipal(value: Principal): { userId: string; role: OpsRole } {
 }
 
 export function createMonitoringRouter(input: {
+  /** OM-19b: DB write-freeze admission for ack / Zalo link writes. */
+  admission?: WriteAdmission;
   client: MonitoringClient;
   realtimeMetrics: {
     read: (filters: RealtimeBrowserMetricsFilters) => Promise<RealtimeBrowserMetricsResponse>;
@@ -92,10 +95,24 @@ export function createMonitoringRouter(input: {
     return value;
   }
 
-  async function proxy(response: Response, operation: () => Promise<unknown>): Promise<void> {
+  async function proxy(
+    response: Response,
+    operation: () => Promise<unknown>,
+    write?: { owner: string }
+  ): Promise<void> {
     try {
-      response.status(200).json(await operation());
+      response
+        .status(200)
+        .json(
+          write
+            ? await admitWrite(input.admission, { kind: 'workflow', owner: write.owner, work: operation })
+            : await operation()
+        );
     } catch (error) {
+      if (isFreezeError(error)) {
+        response.status(503).json({ code: error.code });
+        return;
+      }
       captureOpsException(error, {
         code: 'UNHANDLED_OPS_EXCEPTION',
         source: 'api',
@@ -147,12 +164,15 @@ export function createMonitoringRouter(input: {
       response.status(400).json({ code: 'INVALID_ACK_REQUEST' });
       return;
     }
-    await proxy(response, () =>
-      input.client.acknowledgeIncident({
-        ...adapterPrincipal(value),
-        incidentId: request.params.id ?? '',
-        note: parsed.data.note
-      })
+    await proxy(
+      response,
+      () =>
+        input.client.acknowledgeIncident({
+          ...adapterPrincipal(value),
+          incidentId: request.params.id ?? '',
+          note: parsed.data.note
+        }),
+      { owner: `legacy:incident-ack:${request.params.id ?? ''}` }
     );
   });
   router.get('/zalo/link', async (request, response) => {
@@ -163,8 +183,18 @@ export function createMonitoringRouter(input: {
     const value = await principal(request, response, true);
     if (!value) return;
     try {
-      response.status(201).json(await input.client.createZaloLinkCode(adapterPrincipal(value)));
+      response.status(201).json(
+        await admitWrite(input.admission, {
+          kind: 'workflow',
+          owner: 'legacy:zalo-link-code',
+          work: () => input.client.createZaloLinkCode(adapterPrincipal(value))
+        })
+      );
     } catch (error) {
+      if (isFreezeError(error)) {
+        response.status(503).json({ code: error.code });
+        return;
+      }
       captureOpsException(error, {
         code: 'UNHANDLED_OPS_EXCEPTION',
         source: 'api',
@@ -181,9 +211,17 @@ export function createMonitoringRouter(input: {
     const value = await principal(request, response, true);
     if (!value) return;
     try {
-      await input.client.disableZaloLink(adapterPrincipal(value));
+      await admitWrite(input.admission, {
+        kind: 'workflow',
+        owner: 'legacy:zalo-unlink',
+        work: () => input.client.disableZaloLink(adapterPrincipal(value))
+      });
       response.status(204).end();
     } catch (error) {
+      if (isFreezeError(error)) {
+        response.status(503).json({ code: error.code });
+        return;
+      }
       captureOpsException(error, {
         code: 'UNHANDLED_OPS_EXCEPTION',
         source: 'api',

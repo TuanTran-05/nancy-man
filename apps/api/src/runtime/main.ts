@@ -11,6 +11,13 @@ import { FileSecretResolver } from './fileSecretResolver.js';
 import { createBrokerRuntime } from '../broker/brokerRuntime.js';
 import { createPoolDatabase } from './poolDatabase.js';
 import { startOpsListeners } from './listeners.js';
+import {
+  createFreezeRuntime,
+  createVerifierPool,
+  freezeRunDirectory,
+  readFreezeVerifierReference,
+  type FreezeRuntime
+} from './freezeRuntime.js';
 import { readOpsRuntimeConfig, type OpsRuntimeConfig } from './runtimeConfig.js';
 import {
   captureOpsException,
@@ -330,11 +337,24 @@ export async function startOpsApi(
   }
   let pool: ReturnType<typeof getOpsPool> | undefined;
   let broker: ReturnType<typeof createBrokerRuntime> | undefined;
+  let freeze: FreezeRuntime | undefined;
   try {
     pool = getOpsPool(credentials.databaseUrl);
     const runtimePool = pool;
     const database = createPoolDatabase(runtimePool);
     await database.query('SELECT 1');
+    // OM-19b: DB write-freeze admission for the legacy writers (requires the verifier credential).
+    const freezeReference = readFreezeVerifierReference(environment);
+    if (freezeReference) {
+      const verifierUrl = await resolver.resolve(freezeReference);
+      if (!verifierUrl) throw new Error('Ops API freeze verifier credential is unavailable');
+      freeze = createFreezeRuntime({
+        database,
+        verifierPool: createVerifierPool(verifierUrl),
+        stateFilePath: join(freezeRunDirectory(environment), 'freeze-state')
+      });
+      await freeze.start();
+    }
     const runtime = createOpsApiRuntime({
       config,
       database,
@@ -354,6 +374,7 @@ export async function startOpsApi(
       ...(credentials.sqlWorker ? { sqlWorker: credentials.sqlWorker } : {}),
       ...(configAgent && catalog ? { configAgent: { client: configAgent, catalog } } : {}),
       telemetry,
+      ...(freeze ? { writeAdmission: freeze.admission } : {}),
       resolveSecret: (ref) => resolver.resolve(ref)
     });
     broker = credentials.broker
@@ -382,7 +403,10 @@ export async function startOpsApi(
               await runningBroker?.close();
             }
           },
-          closePool: () => runtimePool.end(),
+          closePool: async () => {
+            await freeze?.stop();
+            await runtimePool.end();
+          },
           stopTelemetry: stopRuntimeTelemetry
         });
         return closing;
@@ -400,7 +424,14 @@ export async function startOpsApi(
       hasPrimaryFailure: true,
       primaryFailure: error,
       ...(startupBroker ? { closeServer: () => startupBroker.close() } : {}),
-      ...(startupPool ? { closePool: () => startupPool.end() } : {}),
+      ...(startupPool
+        ? {
+            closePool: async () => {
+              await freeze?.stop();
+              await startupPool.end();
+            }
+          }
+        : {}),
       stopTelemetry: stopRuntimeTelemetry
     });
     throw error;

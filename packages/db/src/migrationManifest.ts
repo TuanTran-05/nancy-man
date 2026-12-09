@@ -155,6 +155,11 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     id: '0028_audit_ledger_v2',
     fileName: '0028_audit_ledger_v2.sql',
     checksum: '927ccc92edab51937883da08dee841479ad4bbeb2ba4ceb8868f8ddc99d09544'
+  },
+  {
+    id: '0029_privileged_reservations',
+    fileName: '0029_privileged_reservations.sql',
+    checksum: '7193990343ee231e4cfe6b0a2d1dbae47c4ad8fd5b90ee1cbd13ffa22beec8b1'
   }
 ];
 

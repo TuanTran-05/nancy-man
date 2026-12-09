@@ -13,6 +13,9 @@ import {
 } from '../security/zaloLink.js';
 import { sendZaloText, type ZaloSendConfig } from '../alerts/zaloBotClient.js';
 import { requireOpsSession, type AuthService, type SessionRequest } from './authRoutes.js';
+import type { createLinkWriteBarrier } from './freezeBarrier.js';
+
+const FREEZE_NOTICE = 'Hệ thống đang khóa ghi — tạo mã liên kết mới sau khi mở lại';
 
 export interface OpsZaloRouteConfig {
   botToken: string;
@@ -32,6 +35,8 @@ export interface OpsZaloRouteDependencies {
   config: OpsZaloRouteConfig;
   now?: () => Date;
   confirmationSender?: (config: ZaloSendConfig, text: string) => Promise<{ messageId: string }>;
+  /** OM-19b: link-completion write barrier; absent => freeze not configured (legacy behaviour). */
+  freeze?: ReturnType<typeof createLinkWriteBarrier>;
 }
 
 const idSchema = z.preprocess(
@@ -174,22 +179,45 @@ export function attachZaloRoutes(
     }
 
     const at = now().toISOString();
-    const result = deps.store.consumeZaloLink({
-      codeHash: hashZaloLinkCode(code, deps.config.linkCodePepper),
-      chatIdHash: hashZaloChatId(message.chat.id, deps.config.chatHashSecret),
-      chatIdCiphertext: encryptSecret(message.chat.id, deps.config.recipientKey),
-      eventId: message.message_id,
-      now: at,
-      ...(deps.config.linkCutoverAt ? { cutoverAt: deps.config.linkCutoverAt } : {})
-    });
-    if (result.outcome === 'linked') {
-      deps.store.recordAuditEvent({
-        actorId: result.accountId,
-        action: result.transferredFrom ? 'zalo_link_transferred' : 'zalo_linked',
-        target: result.accountId,
-        details: result.transferredFrom ? { transferredFrom: result.transferredFrom } : {},
-        occurredAt: at
+    const completeLink = () => {
+      const consumed = deps.store.consumeZaloLink({
+        codeHash: hashZaloLinkCode(code, deps.config.linkCodePepper),
+        chatIdHash: hashZaloChatId(message.chat.id, deps.config.chatHashSecret),
+        chatIdCiphertext: encryptSecret(message.chat.id, deps.config.recipientKey),
+        eventId: message.message_id,
+        now: at,
+        ...(deps.config.linkCutoverAt ? { cutoverAt: deps.config.linkCutoverAt } : {})
       });
+      if (consumed.outcome === 'linked') {
+        deps.store.recordAuditEvent({
+          actorId: consumed.accountId,
+          action: consumed.transferredFrom ? 'zalo_link_transferred' : 'zalo_linked',
+          target: consumed.accountId,
+          details: consumed.transferredFrom ? { transferredFrom: consumed.transferredFrom } : {},
+          occurredAt: at
+        });
+      }
+      return consumed;
+    };
+    const result = deps.freeze ? await deps.freeze.run(completeLink) : completeLink();
+    if (result === 'frozen') {
+      // Global write freeze: answer 200 (no provider retry storm), bind nothing, tell the user.
+      void confirmationSender(
+        { botToken: deps.config.botToken, recipientId: message.chat.id, timeoutMs: deps.config.timeoutMs },
+        FREEZE_NOTICE
+      ).catch((error) => {
+        captureOpsException(error, {
+          code: 'UNHANDLED_PROMISE_REJECTION',
+          source: 'api',
+          status: 500
+        });
+        return undefined;
+      });
+      noStore(response);
+      response.status(200).json({ ignored: true, reason: 'write_freeze' });
+      return;
+    }
+    if (result.outcome === 'linked') {
       void confirmationSender(
         {
           botToken: deps.config.botToken,

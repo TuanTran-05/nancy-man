@@ -4,8 +4,11 @@ import express, { type Router } from 'express';
 import { z } from 'zod';
 
 import { assertPermission, type OpsRole } from '../../../../../packages/security/src/sessions.js';
+import { admitWrite, isFreezeError, type WriteAdmission } from '../../runtime/freezeGate.js';
 
 export function createIssueRouter(input: {
+  /** OM-19b: DB write-freeze admission for every mutation (required by the production runtime). */
+  admission?: WriteAdmission;
   authorize: (input: {
     cookieHeader?: string;
     csrfToken?: string;
@@ -147,16 +150,23 @@ export function createIssueRouter(input: {
           });
           return response.status(403).json({ code: 'PERMISSION_DENIED' });
         }
+        const workflow = input.workflow;
         if (
-          !(await input.workflow.transition({
-            issueId: request.params.issueId,
-            actorUserId: principal.userId,
-            status: parsed.data.status
+          !(await admitWrite(input.admission, {
+            kind: 'workflow',
+            owner: `legacy:issue-status:${request.params.issueId}`,
+            work: () =>
+              workflow.transition({
+                issueId: request.params.issueId,
+                actorUserId: principal.userId,
+                status: parsed.data.status
+              })
           }))
         )
           return response.status(404).json({ code: 'ISSUE_NOT_FOUND' });
         return response.status(204).end();
       } catch (error) {
+        if (isFreezeError(error)) return response.status(503).json({ code: error.code });
         captureOpsException(error, {
           code: 'UNHANDLED_OPS_EXCEPTION',
           source: 'api',
@@ -205,15 +215,22 @@ export function createIssueRouter(input: {
           });
           return response.status(403).json({ code: 'PERMISSION_DENIED' });
         }
-        const created = await input.workflow.comment({
-          issueId: request.params.issueId,
-          actorUserId: principal.userId,
-          comment: parsed.data.comment
+        const commentWrite = input.workflow.comment;
+        const created = await admitWrite(input.admission, {
+          kind: 'workflow',
+          owner: `legacy:issue-comment:${request.params.issueId}`,
+          work: () =>
+            commentWrite({
+              issueId: request.params.issueId,
+              actorUserId: principal.userId,
+              comment: parsed.data.comment
+            })
         });
         return created
           ? response.status(204).end()
           : response.status(404).json({ code: 'ISSUE_NOT_FOUND' });
       } catch (error) {
+        if (isFreezeError(error)) return response.status(503).json({ code: error.code });
         captureOpsException(error, {
           code: 'UNHANDLED_OPS_EXCEPTION',
           source: 'api',
@@ -262,15 +279,22 @@ export function createIssueRouter(input: {
           });
           return response.status(403).json({ code: 'PERMISSION_DENIED' });
         }
-        const changed = await input.workflow.assign({
-          issueId: request.params.issueId,
-          actorUserId: principal.userId,
-          assignedUserId: parsed.data.assignedUserId
+        const assignWrite = input.workflow.assign;
+        const changed = await admitWrite(input.admission, {
+          kind: 'workflow',
+          owner: `legacy:issue-assign:${request.params.issueId}`,
+          work: () =>
+            assignWrite({
+              issueId: request.params.issueId,
+              actorUserId: principal.userId,
+              assignedUserId: parsed.data.assignedUserId
+            })
         });
         return changed
           ? response.status(204).end()
           : response.status(404).json({ code: 'ISSUE_NOT_FOUND_OR_ASSIGNEE_INVALID' });
       } catch (error) {
+        if (isFreezeError(error)) return response.status(503).json({ code: error.code });
         captureOpsException(error, {
           code: 'UNHANDLED_OPS_EXCEPTION',
           source: 'api',

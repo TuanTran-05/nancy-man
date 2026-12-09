@@ -65,7 +65,8 @@ describe('Ops database migration runner', () => {
       '0025_realtime_metric_dedup_partition_lock',
       '0026_platform_identity_foundation',
       '0027_dual_principal_actors',
-      '0028_audit_ledger_v2'
+      '0028_audit_ledger_v2',
+      '0029_privileged_reservations'
     ]);
     const migrationSql = executed.join('\n');
     for (const table of requiredTables) {
@@ -110,7 +111,8 @@ describe('Ops database migration runner', () => {
       '0025_realtime_metric_dedup_partition_lock',
       '0026_platform_identity_foundation',
       '0027_dual_principal_actors',
-      '0028_audit_ledger_v2'
+      '0028_audit_ledger_v2',
+      '0029_privileged_reservations'
     ]);
     expect(executed.join('\n')).toContain('ops_secret_elevations');
     expect(executed.join('\n')).toContain('database_pii_grants_binding');
@@ -152,7 +154,8 @@ describe('Ops database migration runner', () => {
       '0025_realtime_metric_dedup_partition_lock',
       '0026_platform_identity_foundation',
       '0027_dual_principal_actors',
-      '0028_audit_ledger_v2'
+      '0028_audit_ledger_v2',
+      '0029_privileged_reservations'
     ]);
     expect(executed.join('\n')).toContain('realtime_metric_ingest_dedup');
     expect(executed.join('\n')).toContain('realtime_browser_metric_buckets');
@@ -188,7 +191,8 @@ describe('Ops database migration runner', () => {
       '0025_realtime_metric_dedup_partition_lock',
       '0026_platform_identity_foundation',
       '0027_dual_principal_actors',
-      '0028_audit_ledger_v2'
+      '0028_audit_ledger_v2',
+      '0029_privileged_reservations'
     ]);
     expect(executed.join('\n')).toContain('pg_advisory_xact_lock');
   });

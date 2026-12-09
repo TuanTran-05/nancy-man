@@ -4,10 +4,13 @@ import express, { type Router } from 'express';
 import { z } from 'zod';
 
 import { assertPermission, type OpsRole } from '../../../../../packages/security/src/sessions.js';
+import { admitWrite, isFreezeError, type WriteAdmission } from '../../runtime/freezeGate.js';
 
 type IncidentSeverity = 'critical' | 'high' | 'medium' | 'low';
 
 export function createIncidentRouter(input: {
+  /** OM-19b: DB write-freeze admission for every mutation. */
+  admission?: WriteAdmission;
   authorize: (input: {
     cookieHeader?: string;
     csrfToken?: string;
@@ -57,6 +60,7 @@ export function createIncidentRouter(input: {
       const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? rawLimit : 50;
       return response.status(200).json({ incidents: await input.incidents.list({ limit }) });
     } catch (error) {
+      if (isFreezeError(error)) return response.status(503).json({ code: error.code });
       captureOpsException(error, {
         code: 'UNHANDLED_OPS_EXCEPTION',
         source: 'api',
@@ -104,12 +108,17 @@ export function createIncidentRouter(input: {
         });
         return response.status(403).json({ code: 'PERMISSION_DENIED' });
       }
-      const incident = await input.incidents.create({
-        actorUserId: principal.userId,
-        title: parsed.data.title,
-        severity: parsed.data.severity,
-        issueIds: parsed.data.issueIds,
-        ...(parsed.data.summary ? { summary: parsed.data.summary } : {})
+      const incident = await admitWrite(input.admission, {
+        kind: 'workflow',
+        owner: 'legacy:incident-create',
+        work: () =>
+          input.incidents.create({
+            actorUserId: principal.userId,
+            title: parsed.data.title,
+            severity: parsed.data.severity,
+            issueIds: parsed.data.issueIds,
+            ...(parsed.data.summary ? { summary: parsed.data.summary } : {})
+          })
       });
       return incident
         ? response.status(201).json({
@@ -119,6 +128,7 @@ export function createIncidentRouter(input: {
           })
         : response.status(400).json({ code: 'INCIDENT_ISSUE_LINK_INVALID' });
     } catch (error) {
+      if (isFreezeError(error)) return response.status(503).json({ code: error.code });
       captureOpsException(error, {
         code: 'UNHANDLED_OPS_EXCEPTION',
         source: 'api',
@@ -168,15 +178,22 @@ export function createIncidentRouter(input: {
         }
         if (!input.incidents.linkIssue)
           return response.status(404).json({ code: 'INCIDENT_LINK_UNAVAILABLE' });
-        const linked = await input.incidents.linkIssue({
-          incidentId: incidentId.data,
-          issueId: parsed.data.issueId,
-          actorUserId: principal.userId
+        const linkIssue = input.incidents.linkIssue;
+        const linked = await admitWrite(input.admission, {
+          kind: 'workflow',
+          owner: `legacy:incident-link:${incidentId.data}`,
+          work: () =>
+            linkIssue({
+              incidentId: incidentId.data,
+              issueId: parsed.data.issueId,
+              actorUserId: principal.userId
+            })
         });
         return linked
           ? response.status(204).end()
           : response.status(404).json({ code: 'INCIDENT_OR_ISSUE_NOT_FOUND' });
       } catch (error) {
+        if (isFreezeError(error)) return response.status(503).json({ code: error.code });
         captureOpsException(error, {
           code: 'UNHANDLED_OPS_EXCEPTION',
           source: 'api',

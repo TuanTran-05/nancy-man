@@ -158,6 +158,17 @@ export function attachInternalCanonicalRoutes(
     response.json(publicOverview(input.store.readDashboardOverview()));
   });
 
+  // OM-19b: read by `edutrack-ops freeze wait-drain` (state is read fresh at call time).
+  router.get('/internal/v1/monitoring/freeze-drain', async (request, response) => {
+    const principal = await authenticate(request as InternalRequest, response);
+    if (!principal) return;
+    response.json(
+      input.zalo?.freeze
+        ? await input.zalo.freeze.drainSnapshot()
+        : { state: 'unknown', since: null, inflight: 0 }
+    );
+  });
+
   router.get('/internal/v1/monitoring/infrastructure/history', async (request, response) => {
     const principal = await authenticate(request as InternalRequest, response);
     if (!principal) return;

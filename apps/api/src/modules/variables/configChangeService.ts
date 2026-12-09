@@ -19,6 +19,7 @@ import {
   type ConfigChangeState
 } from '../../../../../packages/config-contracts/src/changeProtocol.js';
 import type { OpsRole } from '../../../../../packages/security/src/sessions.js';
+import { markDispatchNotSent } from '../../runtime/freezeGate.js';
 
 export type ConfigChangePrincipal = Readonly<{
   userId: string;
@@ -196,6 +197,11 @@ function databaseUuid(seed: string): string {
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
   const hex = bytes.subarray(0, 16).toString('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** `ops_config_runs.run_id` of an apply: the value `apply()` passes to the repository transition. */
+export function configApplyRunId(changeId: string, runId: string): string {
+  return databaseUuid(`config-run:${changeId}:${runId}`);
 }
 
 const terminalStates = new Set<ConfigChangeState>([
@@ -541,6 +547,8 @@ export class ConfigChangeService {
     }
     let databaseApplying = false;
     let databaseApplyingRecord = record;
+    // OM-19b: true once the command may have reached the agent (connect succeeded or unknown).
+    let dispatched = false;
     try {
       const transitioned = await this.input.repository.transition({
         changeId: record.id,
@@ -549,7 +557,7 @@ export class ConfigChangeService {
           `config-transition:${input.body.changeId}:${input.body.runId}:${input.body.idempotencyKey}`
         ),
         eventId: databaseUuid(`config-event:${input.body.changeId}:${input.body.idempotencyKey}`),
-        runId: databaseUuid(`config-run:${input.body.changeId}:${input.body.runId}`),
+        runId: configApplyRunId(input.body.changeId, input.body.runId),
         actorUserId: input.principal.userId,
         actorSessionId: input.principal.sessionId,
         expectedVersion: record.version,
@@ -561,6 +569,7 @@ export class ConfigChangeService {
         state: 'APPLYING',
         version: record.version + 1
       };
+      dispatched = true;
       const result = await this.input.agent.applyChange(actorFor(input.principal), input.body);
       void this.monitorApply(input.principal, input.body).catch((error) => {
         captureOpsException(error, {
@@ -580,16 +589,24 @@ export class ConfigChangeService {
       if (databaseApplying) {
         await this.persistDispatchFailure(databaseApplyingRecord);
       }
+      // Proven not sent: failed before the agent call, or the socket never connected.
+      const notSent =
+        !dispatched ||
+        (error instanceof Error &&
+          /^AGENT_CONNECT_(?:FAILED|TIMEOUT)$/u.test(
+            (error as { code?: unknown }).code?.toString() ?? error.message
+          ));
+      const mark = <E extends Error>(value: E): E => (notSent ? markDispatchNotSent(value) : value);
       if (error instanceof Error && error.message.includes('CONFIG_APPLICATION_BLOCKED')) {
-        throw new ConfigChangeServiceError('CONFIG_APPLICATION_BLOCKED');
+        throw mark(new ConfigChangeServiceError('CONFIG_APPLICATION_BLOCKED'));
       }
       if (
         error instanceof Error &&
         /(?:INVALID_STATE|VERSION_CONFLICT|TERMINAL)/u.test(error.message)
       ) {
-        throw new ConfigChangeServiceError('CONFIG_CHANGE_INVALID_STATE');
+        throw mark(new ConfigChangeServiceError('CONFIG_CHANGE_INVALID_STATE'));
       }
-      throw new ConfigChangeServiceError('CONFIG_CHANGE_AGENT_ERROR');
+      throw mark(new ConfigChangeServiceError('CONFIG_CHANGE_AGENT_ERROR'));
     }
   }
 
