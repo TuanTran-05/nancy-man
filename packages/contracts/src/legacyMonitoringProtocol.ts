@@ -7,7 +7,8 @@ export const INTERNAL_MONITORING_PATHS = new Set([
   '/internal/v1/monitoring/incidents/ack',
   '/internal/v1/monitoring/zalo/link',
   '/internal/v1/monitoring/zalo/link-code',
-  '/internal/v1/monitoring/zalo/unlink'
+  '/internal/v1/monitoring/zalo/unlink',
+  '/internal/v1/monitoring/freeze-drain'
 ]);
 
 export type LegacyMonitoringRole = 'ops_viewer' | 'ops_maintainer' | 'ops_owner';

@@ -10,6 +10,13 @@ import { ConfigAgentClient } from '../infrastructure/configAgentClient.js';
 import { createOpsApiRuntime } from './createOpsApiRuntime.js';
 import { FileSecretResolver } from './fileSecretResolver.js';
 import { createPoolDatabase } from './poolDatabase.js';
+import {
+  createFreezeRuntime,
+  createVerifierPool,
+  freezeRunDirectory,
+  readFreezeVerifierReference,
+  type FreezeRuntime
+} from './freezeRuntime.js';
 import { readOpsRuntimeConfig, type OpsRuntimeConfig } from './runtimeConfig.js';
 import {
   captureOpsException,
@@ -329,11 +336,24 @@ export async function startOpsApi(
     throw error;
   }
   let pool: ReturnType<typeof getOpsPool> | undefined;
+  let freeze: FreezeRuntime | undefined;
   try {
     pool = getOpsPool(credentials.databaseUrl);
     const runtimePool = pool;
     const database = createPoolDatabase(runtimePool);
     await database.query('SELECT 1');
+    // OM-19b: DB write-freeze admission for the legacy writers (requires the verifier credential).
+    const freezeReference = readFreezeVerifierReference(environment);
+    if (freezeReference) {
+      const verifierUrl = await resolver.resolve(freezeReference);
+      if (!verifierUrl) throw new Error('Ops API freeze verifier credential is unavailable');
+      freeze = createFreezeRuntime({
+        database,
+        verifierPool: createVerifierPool(verifierUrl),
+        stateFilePath: join(freezeRunDirectory(environment), 'freeze-state')
+      });
+      await freeze.start();
+    }
     const runtime = createOpsApiRuntime({
       config,
       database,
@@ -353,6 +373,7 @@ export async function startOpsApi(
       ...(credentials.sqlWorker ? { sqlWorker: credentials.sqlWorker } : {}),
       ...(configAgent && catalog ? { configAgent: { client: configAgent, catalog } } : {}),
       telemetry,
+      ...(freeze ? { writeAdmission: freeze.admission } : {}),
       resolveSecret: (ref) => resolver.resolve(ref)
     });
     const server = await listen(runtime.app, config.apiHost, config.apiPort);
@@ -362,7 +383,10 @@ export async function startOpsApi(
       close: () => {
         closing ??= closeOpsApiResources({
           closeServer: () => closeServer(server),
-          closePool: () => runtimePool.end(),
+          closePool: async () => {
+            await freeze?.stop();
+            await runtimePool.end();
+          },
           stopTelemetry: stopRuntimeTelemetry
         });
         return closing;
@@ -378,7 +402,14 @@ export async function startOpsApi(
     await closeOpsApiResources({
       hasPrimaryFailure: true,
       primaryFailure: error,
-      ...(startupPool ? { closePool: () => startupPool.end() } : {}),
+      ...(startupPool
+        ? {
+            closePool: async () => {
+              await freeze?.stop();
+              await startupPool.end();
+            }
+          }
+        : {}),
       stopTelemetry: stopRuntimeTelemetry
     });
     throw error;

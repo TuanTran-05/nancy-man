@@ -7,6 +7,7 @@ import { signLegacyMonitoringRequest } from '../../../../../packages/contracts/s
 import { createOpsStore } from '../storage/store.js';
 import { createAuthService } from '../security/auth.js';
 import { createOpsApp } from './app.js';
+import { createLinkWriteBarrier } from './freezeBarrier.js';
 
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), 'ops-internal-http-'));
@@ -119,6 +120,40 @@ describe('internal canonical monitoring adapter', () => {
         .expect(401);
       const signed = signedRequest({ method: 'GET', path: '/internal/v1/monitoring/overview' });
       await request(app).get('/internal/v1/monitoring/not-allowed').set(signed.headers).expect(404);
+    } finally {
+      value.store.getDatabaseForBackup().close();
+      rmSync(value.directory, { recursive: true, force: true });
+    }
+  });
+
+  it('freeze-drain returns the barrier snapshot (fresh state, inflight) to a signed request, unknown without a barrier', async () => {
+    const value = fixture();
+    const barrier = createLinkWriteBarrier({
+      readState: async () => ({ state: 'on', since: '2026-12-09T10:00:00.000Z' })
+    });
+    const zalo = { store: value.store, auth: value.auth, config: {} as never, freeze: barrier };
+    const withBarrier = createOpsApp({
+      store: value.store,
+      auth: value.auth,
+      zalo,
+      internalMonitoring: { secret: 'adapter-secret', now: () => value.now }
+    });
+    const without = createOpsApp({
+      store: value.store,
+      auth: value.auth,
+      internalMonitoring: { secret: 'adapter-secret', now: () => value.now }
+    });
+    try {
+      const path = '/internal/v1/monitoring/freeze-drain';
+      await request(withBarrier)
+        .get(path)
+        .set(signedRequest({ method: 'GET', path }).headers)
+        .expect(200, { state: 'on', since: '2026-12-09T10:00:00.000Z', inflight: 0 });
+      await request(without)
+        .get(path)
+        .set(signedRequest({ method: 'GET', path }).headers)
+        .expect(200, { state: 'unknown', since: null, inflight: 0 });
+      await request(withBarrier).get(path).expect(401);
     } finally {
       value.store.getDatabaseForBackup().close();
       rmSync(value.directory, { recursive: true, force: true });

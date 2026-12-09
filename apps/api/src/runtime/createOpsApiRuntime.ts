@@ -1,4 +1,5 @@
 import { createOpsApi } from '../index.js';
+import type { WriteAdmission } from './freezeGate.js';
 import { OpsAuthService } from '../modules/auth/authService.js';
 import { PostgresOpsAuthRepository } from '../modules/auth/postgresAuthRepository.js';
 import { PostgresSqlElevationRepository } from '../modules/auth/postgresSqlElevationRepository.js';
@@ -66,6 +67,8 @@ export function createOpsApiRuntime(input: {
   sqlWorker?: { socketPath: string; hmacSecret: string; auditEncryptionKey: Buffer };
   configAgent?: { client: ConfigAgentClient; catalog: Catalog };
   telemetry?: RuntimeTelemetry;
+  /** OM-19b: DB write-freeze admission shared by every legacy writer route. */
+  writeAdmission?: WriteAdmission;
   resolveSecret: (reference: string) => Promise<string | null>;
 }): { app: ReturnType<typeof createOpsApi> } {
   const ingestStore = new PostgresIngestStore(input.database);
@@ -456,6 +459,7 @@ export function createOpsApiRuntime(input: {
         }
       },
       monitoring: {
+        ...(input.writeAdmission ? { admission: input.writeAdmission } : {}),
         client: monitoringClient,
         realtimeMetrics,
         ...(input.monitoringAllowedOrigin ? { allowedOrigin: input.monitoringAllowedOrigin } : {}),
@@ -499,6 +503,7 @@ export function createOpsApiRuntime(input: {
       ...(input.configAgent && configChangeService
         ? {
             configChanges: {
+              ...(input.writeAdmission ? { admission: input.writeAdmission } : {}),
               service: configChangeService,
               session: {
                 authorize: (request: {
@@ -539,6 +544,7 @@ export function createOpsApiRuntime(input: {
           }
         : {}),
       issues: {
+        ...(input.writeAdmission ? { admission: input.writeAdmission } : {}),
         authorize: (request) =>
           authorizeOpsSession({
             ...request,
@@ -549,6 +555,7 @@ export function createOpsApiRuntime(input: {
         workflow: new PostgresIssueWorkflow(input.database)
       },
       incidents: {
+        ...(input.writeAdmission ? { admission: input.writeAdmission } : {}),
         authorize: (request) =>
           authorizeOpsSession({
             ...request,

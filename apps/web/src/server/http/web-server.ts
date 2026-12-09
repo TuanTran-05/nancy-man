@@ -4,6 +4,7 @@ import { loadWebConfig } from '../config.js';
 import { createOpsStore } from '../storage/store.js';
 import { createAuthService } from '../security/auth.js';
 import { createOpsApp } from './app.js';
+import { createFreezeStateFileReader, createLinkWriteBarrier } from './freezeBarrier.js';
 import {
   createRuntimeTelemetry,
   startRuntimeTelemetryMaintenance
@@ -89,7 +90,15 @@ export function startWebServer() {
           recipientKey: config.zaloRecipientKey,
           timeoutMs: config.zaloTimeoutMs,
           linkTtlSeconds: config.zaloLinkTtlSeconds
-        }
+        },
+        // OM-19b: only when the API publishes the freeze state file (OPS_FREEZE_STATE_FILE).
+        ...(process.env.OPS_FREEZE_STATE_FILE
+          ? {
+              freeze: createLinkWriteBarrier({
+                readState: createFreezeStateFileReader({ path: process.env.OPS_FREEZE_STATE_FILE })
+              })
+            }
+          : {})
       },
       internalMonitoring: { secret: legacyMonitoringHmac },
       telemetry

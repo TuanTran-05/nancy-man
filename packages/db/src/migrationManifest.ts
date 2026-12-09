@@ -140,6 +140,11 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     id: '0025_realtime_metric_dedup_partition_lock',
     fileName: '0025_realtime_metric_dedup_partition_lock.sql',
     checksum: '1080b132c411bb3316eef622909fd8ef3ed19cb6790d417ac2eeac39c2ebdf5d'
+  },
+  {
+    id: '0029_privileged_reservations',
+    fileName: '0029_privileged_reservations.sql',
+    checksum: '7193990343ee231e4cfe6b0a2d1dbae47c4ad8fd5b90ee1cbd13ffa22beec8b1'
   }
 ];
 

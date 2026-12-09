@@ -16,10 +16,12 @@ import {
 } from '../../../../../packages/config-contracts/src/changeProtocol.js';
 import {
   ConfigChangeServiceError,
+  configApplyRunId,
   type ConfigChangePrincipal,
   type ConfigChangeService
 } from './configChangeService.js';
 import { serializeConfigChangeSse } from './configChangeEvents.js';
+import { admitWrite, isFreezeError, type WriteAdmission } from '../../runtime/freezeGate.js';
 
 const terminalChangeStates = new Set([
   'COMPLETED',
@@ -100,6 +102,8 @@ function sendError(response: Response, error: unknown): void {
 }
 
 export function createConfigChangeRouter(input: {
+  /** OM-19b: DB write-freeze admission for apply (held until the run is terminal). */
+  admission?: WriteAdmission;
   service: ConfigChangeService;
   session: {
     authorize: (input: {
@@ -375,10 +379,22 @@ export function createConfigChangeRouter(input: {
     }
     authorizations.delete(key);
     try {
-      response
-        .status(202)
-        .json(await input.service.apply({ principal: current.actor, body: parsed.data }));
+      const started = await admitWrite(input.admission, {
+        kind: 'config_apply',
+        owner: `legacy:config-apply:${request.params.changeId}`,
+        holdUntil: 'reconciled',
+        work: async (_reservationId, admission) => {
+          // The run id is written BEFORE the command is sent so a reconciler/operator can find the run.
+          await admission.setSubjectRef(configApplyRunId(parsed.data.changeId, parsed.data.runId));
+          return input.service.apply({ principal: current.actor, body: parsed.data });
+        }
+      });
+      response.status(202).json(started);
     } catch (error) {
+      if (isFreezeError(error)) {
+        response.status(503).json({ code: error.code });
+        return;
+      }
       captureOpsException(error, {
         code: 'UNHANDLED_OPS_EXCEPTION',
         source: 'api',
