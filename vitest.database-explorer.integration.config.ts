@@ -6,7 +6,8 @@ export default defineConfig({
       'apps/sql-worker/src/security/databaseExplorerPostgres.integration.test.ts',
       'apps/api/src/modules/database/databaseAudit.integration.test.ts',
       'apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts',
-      'packages/db/src/opsSchemaAdmissionPostgres.integration.test.ts'
+      'packages/db/src/opsSchemaAdmissionPostgres.integration.test.ts',
+      'apps/processor/src/jobs/errorBackfillPostgres.integration.test.ts'
     ],
     fileParallelism: false,
     testTimeout: 60_000,

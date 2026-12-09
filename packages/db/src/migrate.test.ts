@@ -69,7 +69,8 @@ describe('Ops database migration runner', () => {
       '0029_privileged_reservations',
       '0030_ops_schema_admission',
       '0031_ops_error_daily_expand',
-      '0032_ops_error_daily_dependencies'
+      '0032_ops_error_daily_dependencies',
+      '0033_ops_error_backfill_checkpoint'
     ]);
     const migrationSql = executed.join('\n');
     for (const table of requiredTables) {
@@ -118,7 +119,8 @@ describe('Ops database migration runner', () => {
       '0029_privileged_reservations',
       '0030_ops_schema_admission',
       '0031_ops_error_daily_expand',
-      '0032_ops_error_daily_dependencies'
+      '0032_ops_error_daily_dependencies',
+      '0033_ops_error_backfill_checkpoint'
     ]);
     expect(executed.join('\n')).toContain('ops_secret_elevations');
     expect(executed.join('\n')).toContain('database_pii_grants_binding');
@@ -164,7 +166,8 @@ describe('Ops database migration runner', () => {
       '0029_privileged_reservations',
       '0030_ops_schema_admission',
       '0031_ops_error_daily_expand',
-      '0032_ops_error_daily_dependencies'
+      '0032_ops_error_daily_dependencies',
+      '0033_ops_error_backfill_checkpoint'
     ]);
     expect(executed.join('\n')).toContain('realtime_metric_ingest_dedup');
     expect(executed.join('\n')).toContain('realtime_browser_metric_buckets');
@@ -204,7 +207,8 @@ describe('Ops database migration runner', () => {
       '0029_privileged_reservations',
       '0030_ops_schema_admission',
       '0031_ops_error_daily_expand',
-      '0032_ops_error_daily_dependencies'
+      '0032_ops_error_daily_dependencies',
+      '0033_ops_error_backfill_checkpoint'
     ]);
     expect(executed.join('\n')).toContain('pg_advisory_xact_lock');
   });
