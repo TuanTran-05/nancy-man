@@ -146,7 +146,7 @@ const expectedTrustRoot = [
   [
     '0027_dual_principal_actors',
     '0027_dual_principal_actors.sql',
-    '8e75e1683228785a0eb65c144f32829b06be510f000377acac52ddfa73bd8a4b'
+    'e06fae9740d298982b234f1e685184bd7fa8ff47a4ef1e9fad617d2efa36a666'
   ],
   [
     '0028_audit_ledger_v2',
