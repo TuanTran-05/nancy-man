@@ -157,12 +157,27 @@ const expectedTrustRoot = [
     '0029_privileged_reservations',
     '0029_privileged_reservations.sql',
     '7193990343ee231e4cfe6b0a2d1dbae47c4ad8fd5b90ee1cbd13ffa22beec8b1'
+  ],
+  [
+    '0030_ops_schema_admission',
+    '0030_ops_schema_admission.sql',
+    'ca792ea66f887395c03be0901e391a0f8ed782f7f538788db140507bb8fbe711'
+  ],
+  [
+    '0031_ops_error_daily_expand',
+    '0031_ops_error_daily_expand.sql',
+    'afd10c58428280ba20932a84e1bf394b189df1f2af83bf7d277d0bc7429dd5cb'
+  ],
+  [
+    '0032_ops_error_daily_dependencies',
+    '0032_ops_error_daily_dependencies.sql',
+    'b4b420b049b721e641f3f98bbb84d97a4df2494d8bf84641ceebd361d6c76946'
   ]
 ] as const;
 
 describe('Ops migration manifest', () => {
   it('keeps 0022 pinned and registers the additive database PII grant binding migration', () => {
-    expect(opsMigrationTrustRoot.at(-7)?.id).toBe('0023_database_pii_grant_binding');
+    expect(opsMigrationTrustRoot.at(-10)?.id).toBe('0023_database_pii_grant_binding');
     expect(opsMigrationTrustRoot.find(({ id }) => id === '0022_database_pii_reveal')).toEqual({
       id: '0022_database_pii_reveal',
       fileName: '0022_database_pii_reveal.sql',
@@ -180,7 +195,7 @@ describe('Ops migration manifest', () => {
   });
 
   it('registers R08-T1 with a daily partition key in the dedup primary key', () => {
-    expect(opsMigrationTrustRoot.at(-6)?.id).toBe('0024_realtime_browser_metrics');
+    expect(opsMigrationTrustRoot.at(-9)?.id).toBe('0024_realtime_browser_metrics');
     const metricsMigration = opsMigrationManifest.find(
       ({ id }) => id === '0024_realtime_browser_metrics'
     );
@@ -196,7 +211,7 @@ describe('Ops migration manifest', () => {
       ({ id }) => id === '0025_realtime_metric_dedup_partition_lock'
     );
 
-    expect(opsMigrationTrustRoot.at(-5)?.id).toBe('0025_realtime_metric_dedup_partition_lock');
+    expect(opsMigrationTrustRoot.at(-8)?.id).toBe('0025_realtime_metric_dedup_partition_lock');
     expect(partitionLockMigration?.sql).toMatch(
       /pg_advisory_xact_lock\(\s*hashtextextended\(/u
     );

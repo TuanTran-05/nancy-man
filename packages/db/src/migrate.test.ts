@@ -66,7 +66,10 @@ describe('Ops database migration runner', () => {
       '0026_platform_identity_foundation',
       '0027_dual_principal_actors',
       '0028_audit_ledger_v2',
-      '0029_privileged_reservations'
+      '0029_privileged_reservations',
+      '0030_ops_schema_admission',
+      '0031_ops_error_daily_expand',
+      '0032_ops_error_daily_dependencies'
     ]);
     const migrationSql = executed.join('\n');
     for (const table of requiredTables) {
@@ -112,7 +115,10 @@ describe('Ops database migration runner', () => {
       '0026_platform_identity_foundation',
       '0027_dual_principal_actors',
       '0028_audit_ledger_v2',
-      '0029_privileged_reservations'
+      '0029_privileged_reservations',
+      '0030_ops_schema_admission',
+      '0031_ops_error_daily_expand',
+      '0032_ops_error_daily_dependencies'
     ]);
     expect(executed.join('\n')).toContain('ops_secret_elevations');
     expect(executed.join('\n')).toContain('database_pii_grants_binding');
@@ -155,7 +161,10 @@ describe('Ops database migration runner', () => {
       '0026_platform_identity_foundation',
       '0027_dual_principal_actors',
       '0028_audit_ledger_v2',
-      '0029_privileged_reservations'
+      '0029_privileged_reservations',
+      '0030_ops_schema_admission',
+      '0031_ops_error_daily_expand',
+      '0032_ops_error_daily_dependencies'
     ]);
     expect(executed.join('\n')).toContain('realtime_metric_ingest_dedup');
     expect(executed.join('\n')).toContain('realtime_browser_metric_buckets');
@@ -192,7 +201,10 @@ describe('Ops database migration runner', () => {
       '0026_platform_identity_foundation',
       '0027_dual_principal_actors',
       '0028_audit_ledger_v2',
-      '0029_privileged_reservations'
+      '0029_privileged_reservations',
+      '0030_ops_schema_admission',
+      '0031_ops_error_daily_expand',
+      '0032_ops_error_daily_dependencies'
     ]);
     expect(executed.join('\n')).toContain('pg_advisory_xact_lock');
   });

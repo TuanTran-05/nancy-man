@@ -186,7 +186,8 @@ describe.skipIf(!adminUrl)('OM-13 dual principal migrations (real PostgreSQL)', 
     await seedLegacyRows();
     const applied = await migrateOpsDatabase(database);
     expect(applied.appliedMigrations.every((id) => id >= '0026')).toBe(true);
-    expect(applied.appliedMigrations).toHaveLength(3);
+    // Later migrations (0029+) are applied by the same runner; this suite only pins 0026-0028.
+    expect(applied.appliedMigrations.filter((id) => id < '0029')).toHaveLength(3);
     await q(`INSERT INTO platform_staff_identities (auth_uid, display_name) VALUES ('uid_1', 'V')`);
   }, 120_000);
 
