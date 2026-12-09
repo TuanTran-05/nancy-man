@@ -311,8 +311,8 @@ export function createDatabaseRouter(input: {
     }
   });
 
-  // 5. POST /pii-reveal
-  router.post('/pii-reveal', async (request, response) => {
+  // 5. POST /:targetId/pii-reveal (UI form) and POST /pii-reveal with targetId in body (legacy form, OM-04)
+  router.post(['/:targetId/pii-reveal', '/pii-reveal'], async (request, response) => {
     try {
       response.setHeader('Cache-Control', 'no-store');
       const cookieHeader = request.get('cookie');
@@ -339,7 +339,26 @@ export function createDatabaseRouter(input: {
         return response.status(403).json({ code: 'PERMISSION_DENIED' });
       }
 
-      const bodyParsed = DatabasePiiRevealRequestSchema.safeParse(request.body);
+      // OM-04: targetId may come from the path (UI) or the body (legacy); both present must agree.
+      const pathTarget: unknown = (request.params as Record<string, string | undefined>).targetId;
+      let candidate: unknown = request.body;
+      if (pathTarget !== undefined) {
+        const pathParsed = TargetIdParamSchema.safeParse(pathTarget);
+        if (!pathParsed.success) {
+          return response.status(400).json({ code: 'INVALID_REQUEST' });
+        }
+        const rawBody: unknown = request.body;
+        if (rawBody === null || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+          return response.status(400).json({ code: 'INVALID_REQUEST' });
+        }
+        const bodyTarget = (rawBody as Record<string, unknown>).targetId;
+        if (bodyTarget !== undefined && bodyTarget !== pathParsed.data) {
+          return response.status(400).json({ code: 'TARGET_MISMATCH' });
+        }
+        candidate = { ...(rawBody as Record<string, unknown>), targetId: pathParsed.data };
+      }
+
+      const bodyParsed = DatabasePiiRevealRequestSchema.safeParse(candidate);
       if (!bodyParsed.success) {
         return response.status(400).json({ code: 'INVALID_REQUEST' });
       }
