@@ -350,6 +350,114 @@ describe('createDatabaseRouter', () => {
     expect(maintainerRes.headers['cache-control']).toBe('no-store');
   });
 
+  describe('OM-04 pii-reveal targetId in path', () => {
+    const clientBody = {
+      password: 'password123456',
+      token: '123456',
+      reason: 'Investigating customer ticket #42'
+    };
+
+    it('accepts pii-reveal with targetId in path and body without targetId', async () => {
+      const seen: Array<{ targetId: string; body: unknown }> = [];
+      const app = createApp({
+        serviceMock: {
+          revealPii: (async (input: Parameters<DatabaseExplorerService['revealPii']>[0]) => {
+            seen.push({ targetId: input.targetId, body: input.body });
+            return { expiresAt: '2026-09-25T12:00:00Z' };
+          }) as unknown as DatabaseExplorerService['revealPii']
+        }
+      });
+      const res = await request(app)
+        .post('/api/v1/database/edutrack_production/pii-reveal')
+        .set('x-ops-csrf', 'valid_token')
+        .send(clientBody);
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ expiresAt: '2026-09-25T12:00:00Z' });
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(seen).toEqual([{ targetId: 'edutrack_production', body: clientBody }]);
+    });
+
+    it('accepts path targetId when body repeats the same targetId', async () => {
+      const res = await request(createApp())
+        .post('/api/v1/database/edutrack_production/pii-reveal')
+        .set('x-ops-csrf', 'valid_token')
+        .send({ ...clientBody, targetId: 'edutrack_production' });
+      expect(res.status).toBe(200);
+    });
+
+    it('rejects mismatched targetId between path and body', async () => {
+      const res = await request(createApp())
+        .post('/api/v1/database/edutrack_production/pii-reveal')
+        .set('x-ops-csrf', 'valid_token')
+        .send({ ...clientBody, targetId: 'ops' });
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('TARGET_MISMATCH');
+    });
+
+    it('keeps legacy body-only route', async () => {
+      const res = await request(createApp())
+        .post('/api/v1/database/pii-reveal')
+        .set('x-ops-csrf', 'valid_token')
+        .send({ ...clientBody, targetId: 'edutrack_production' });
+      expect(res.status).toBe(200);
+    });
+
+    it('rejects body-only route without targetId', async () => {
+      const res = await request(createApp())
+        .post('/api/v1/database/pii-reveal')
+        .set('x-ops-csrf', 'valid_token')
+        .send(clientBody);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('INVALID_REQUEST');
+    });
+
+    it('rejects unknown path target', async () => {
+      const res = await request(createApp())
+        .post('/api/v1/database/unknown_target/pii-reveal')
+        .set('x-ops-csrf', 'valid_token')
+        .send(clientBody);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('INVALID_REQUEST');
+    });
+
+    it('still rejects extra body fields on the path route', async () => {
+      const res = await request(createApp())
+        .post('/api/v1/database/edutrack_production/pii-reveal')
+        .set('x-ops-csrf', 'valid_token')
+        .send({ ...clientBody, extra: 'x' });
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('INVALID_REQUEST');
+    });
+
+    it('path route requires auth (401) and CSRF (401) and permission (403)', async () => {
+      const url = '/api/v1/database/edutrack_production/pii-reveal';
+      const noAuth = await request(createApp({ unauthenticated: true }))
+        .post(url)
+        .set('x-ops-csrf', 'valid_token')
+        .send(clientBody);
+      expect(noAuth.status).toBe(401);
+
+      const noCsrf = await request(createApp()).post(url).send(clientBody);
+      expect(noCsrf.status).toBe(401);
+
+      const viewer = await request(createApp({ role: 'ops_viewer' }))
+        .post(url)
+        .set('x-ops-csrf', 'valid_token')
+        .send(clientBody);
+      expect(viewer.status).toBe(403);
+      expect(viewer.body.code).toBe('PERMISSION_DENIED');
+    });
+
+    it('DELETE /pii-reveal unchanged', async () => {
+      const res = await request(createApp())
+        .delete('/api/v1/database/pii-reveal')
+        .set('x-ops-csrf', 'valid_token');
+      expect(res.status).toBe(200);
+      expect(res.body.ok).toBe(true);
+    });
+  });
+
   it('DELETE /pii-reveal revokes the authenticated binding without a grant ID or target path', async () => {
     const app = createApp({ role: 'ops_maintainer' });
     const res = await request(app)
