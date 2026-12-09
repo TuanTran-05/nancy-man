@@ -62,6 +62,22 @@ ALTER TABLE sql_executions ALTER COLUMN session_id DROP NOT NULL;
 ALTER TABLE sql_executions ADD CONSTRAINT sql_executions_actor_principal_check
   CHECK ((actor_kind = 'ops_user' AND actor_platform_uid IS NULL AND actor_session_ref IS NULL AND actor_user_id IS NOT NULL AND session_id IS NOT NULL) OR (actor_kind = 'platform_staff' AND actor_user_id IS NULL AND session_id IS NULL AND actor_platform_uid IS NOT NULL AND actor_session_ref IS NOT NULL));
 
+-- Drop the pre-OM-13 ack/clear pair checks first (before any new constraint exists, so none can be
+-- dropped by mistake); the widened pair checks are re-added at the end.
+DO $$
+DECLARE constraint_row record;
+BEGIN
+  FOR constraint_row IN
+    SELECT conname FROM pg_constraint
+    WHERE conrelid = 'ops_config_application_blocks'::regclass AND contype = 'c'
+      AND (pg_get_constraintdef(oid) LIKE '%acknowledged_actor_user_id%'
+           OR pg_get_constraintdef(oid) LIKE '%cleared_actor_user_id%')
+      AND conname NOT LIKE '%_principal_check'
+  LOOP
+    EXECUTE format('ALTER TABLE ops_config_application_blocks DROP CONSTRAINT %I', constraint_row.conname);
+  END LOOP;
+END $$;
+
 -- ops_config_application_blocks.blocked_actor
 ALTER TABLE ops_config_application_blocks
   ADD COLUMN IF NOT EXISTS blocked_actor_kind text NOT NULL DEFAULT 'ops_user' CHECK (blocked_actor_kind IN ('ops_user', 'platform_staff')),
@@ -76,7 +92,7 @@ ALTER TABLE ops_config_application_blocks
   ADD COLUMN IF NOT EXISTS acknowledged_actor_kind text NOT NULL DEFAULT 'ops_user' CHECK (acknowledged_actor_kind IN ('ops_user', 'platform_staff')),
   ADD COLUMN IF NOT EXISTS acknowledged_actor_platform_uid text REFERENCES platform_staff_identities(auth_uid) ON DELETE RESTRICT,
   ADD COLUMN IF NOT EXISTS acknowledged_actor_session_ref text;
-ALTER TABLE ops_config_application_blocks ADD CONSTRAINT ops_config_application_blocks_acknowledged_actor_principal_check
+ALTER TABLE ops_config_application_blocks ADD CONSTRAINT ops_config_app_blocks_ack_actor_principal_check
   CHECK ((acknowledged_actor_kind = 'ops_user' AND acknowledged_actor_platform_uid IS NULL AND acknowledged_actor_session_ref IS NULL) OR (acknowledged_actor_kind = 'platform_staff' AND acknowledged_actor_user_id IS NULL AND acknowledged_actor_platform_uid IS NOT NULL AND acknowledged_actor_session_ref IS NOT NULL));
 
 -- ops_config_application_blocks.cleared_actor
@@ -86,21 +102,6 @@ ALTER TABLE ops_config_application_blocks
   ADD COLUMN IF NOT EXISTS cleared_actor_session_ref text;
 ALTER TABLE ops_config_application_blocks ADD CONSTRAINT ops_config_application_blocks_cleared_actor_principal_check
   CHECK ((cleared_actor_kind = 'ops_user' AND cleared_actor_platform_uid IS NULL AND cleared_actor_session_ref IS NULL) OR (cleared_actor_kind = 'platform_staff' AND cleared_actor_user_id IS NULL AND cleared_actor_platform_uid IS NOT NULL AND cleared_actor_session_ref IS NOT NULL));
-
--- Widen the ack/clear pair checks so either principal kind satisfies them.
-DO $$
-DECLARE constraint_row record;
-BEGIN
-  FOR constraint_row IN
-    SELECT conname FROM pg_constraint
-    WHERE conrelid = 'ops_config_application_blocks'::regclass AND contype = 'c'
-      AND (pg_get_constraintdef(oid) LIKE '%acknowledged_actor_user_id%'
-           OR pg_get_constraintdef(oid) LIKE '%cleared_actor_user_id%')
-      AND conname NOT LIKE '%_principal_check'
-  LOOP
-    EXECUTE format('ALTER TABLE ops_config_application_blocks DROP CONSTRAINT %I', constraint_row.conname);
-  END LOOP;
-END $$;
 
 ALTER TABLE ops_config_application_blocks
   ADD CONSTRAINT ops_config_application_blocks_acknowledged_pair_check

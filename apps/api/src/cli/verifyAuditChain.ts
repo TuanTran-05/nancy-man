@@ -1,4 +1,7 @@
-import { createAuditEntryHash } from '../../../../packages/security/src/audit/hashChain.js';
+import {
+  createAuditEntryHash,
+  createAuditEntryHashV2
+} from '../../../../packages/security/src/audit/hashChain.js';
 import type { OpsRuntimeDatabase } from '../runtime/createOpsApiRuntime.js';
 
 export type VerifyAuditChainResult =
@@ -22,6 +25,9 @@ type AuditEntryRow = {
   metadata: Record<string, unknown>;
   previousHash: string | null;
   entryHash: string;
+  formatVersion?: number | string | null;
+  actorKind?: string | null;
+  actorPlatformUid?: string | null;
 };
 
 type CheckpointRow = { id: string; auditSequence: string; entryHash: string };
@@ -33,7 +39,9 @@ const ENTRIES_SQL = `SELECT audit_sequence::text AS "auditSequence", id::text AS
        to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "occurredAt",
        actor_user_id::text AS "actorUserId", action, subject_type AS "subjectType",
        subject_id AS "subjectId", request_id AS "requestId", ip_hash AS "ipHash",
-       metadata, previous_hash AS "previousHash", entry_hash AS "entryHash"
+       metadata, previous_hash AS "previousHash", entry_hash AS "entryHash",
+       format_version AS "formatVersion", actor_kind AS "actorKind",
+       actor_platform_uid AS "actorPlatformUid"
 FROM ops_audit_entries
 WHERE audit_sequence > $1::bigint
 ORDER BY audit_sequence ASC
@@ -60,6 +68,29 @@ function payloadOf(row: AuditEntryRow): Record<string, unknown> {
     ipHash: row.ipHash,
     metadata: row.metadata
   };
+}
+
+// v1 (format_version 1, or absent): hash over the payload only. v2: the hash also covers
+// formatVersion and the actor (platform_staff => actor_platform_uid, ops_user => actor_user_id).
+function expectedHashOf(row: AuditEntryRow): string {
+  const payload = payloadOf(row);
+  const version =
+    row.formatVersion === undefined || row.formatVersion === null ? 1 : Number(row.formatVersion);
+  if (version === 1) return createAuditEntryHash({ previousHash: row.previousHash, payload });
+  if (version === 2) {
+    if (row.actorKind !== 'ops_user' && row.actorKind !== 'platform_staff') {
+      throw new Error('Audit actor kind is invalid');
+    }
+    return createAuditEntryHashV2({
+      previousHash: row.previousHash,
+      payload,
+      actor: {
+        kind: row.actorKind,
+        id: row.actorKind === 'platform_staff' ? (row.actorPlatformUid ?? null) : row.actorUserId
+      }
+    });
+  }
+  throw new Error('Audit format version is unsupported');
 }
 
 /**
@@ -96,7 +127,7 @@ export async function verifyAuditChain(input: {
       }
       let expected: string;
       try {
-        expected = createAuditEntryHash({ previousHash: row.previousHash, payload: payloadOf(row) });
+        expected = expectedHashOf(row);
       } catch {
         return { ok: false, brokenAtId: row.id, reason: 'hash_mismatch' };
       }
