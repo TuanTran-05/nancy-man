@@ -21,3 +21,4 @@ private/
 
 # Local Superdesign workspace
 .superdesign/
+node_modules
