@@ -308,6 +308,90 @@ describe('createSourceReader', () => {
   });
 });
 
+describe('createSourceReader review r1 (OM-24 F1-F4)', () => {
+  it('F1: caps opened files per query across all sources, not per source', async () => {
+    const f = fixture();
+    const ids = ['a', 'b', 'c'];
+    for (const id of ids) {
+      for (let index = 0; index < 25; index += 1) {
+        const path = join(f.logs, `${id}.log.${index}`);
+        writeFileSync(path, line(index, `info ${id} ${index}`));
+        const at = new Date(Date.parse(T0) + index * 1000);
+        utimesSync(path, at, at);
+      }
+    }
+    const opened: string[] = [];
+    const reader = createSourceReader({
+      sources: ids.map((id) => f.file(id)),
+      onFileOpened: async (path) => void opened.push(path)
+    });
+    const page = await reader.query({
+      query: query({ sourceIds: ids }),
+      principal: alice,
+      signal: new AbortController().signal
+    });
+    expect(opened.length).toBeLessThanOrEqual(20);
+    expect(page.partial).toBe(true);
+    expect(page.reason).toBe('limit');
+  });
+
+  it('F2: output cap counts UTF-8 bytes, not UTF-16 code units', async () => {
+    const f = fixture();
+    const text = 'ệ'.repeat(3500);
+    let body = '';
+    for (let index = 0; index < 700; index += 1) body += line(1, `info ${text}`);
+    writeFileSync(join(f.logs, 'app.log'), body);
+    const reader = createSourceReader({ sources: [f.file('app')] });
+    const page = await reader.query({
+      query: query({ limit: 5000 }),
+      principal: alice,
+      signal: new AbortController().signal
+    });
+    expect(page.records.length).toBeGreaterThan(0);
+    expect(Buffer.byteLength(JSON.stringify(page.records), 'utf8')).toBeLessThanOrEqual(
+      2 * 1024 * 1024
+    );
+    expect(page.reason).toBe('limit');
+  });
+
+  it('F3: requestId from JSON must match the strict REQ_ format and never carries PII', async () => {
+    const f = fixture();
+    const at = '2026-12-01T10:01:00.000Z';
+    writeFileSync(
+      join(f.logs, 'app.log'),
+      `${JSON.stringify({ at, level: 'info', request_id: 'user@example.com-0912345678', msg: 'x' })}\n` +
+        `${JSON.stringify({ at, level: 'info', request_id: 'REQ_ok-1', msg: 'y' })}\n`
+    );
+    const reader = createSourceReader({ sources: [f.file('app')] });
+    const page = await reader.query({
+      query: query(),
+      principal: alice,
+      signal: new AbortController().signal
+    });
+    const ids = page.records.map((r) => r.requestId);
+    expect(ids).toContain('REQ_ok-1');
+    expect(ids.filter((id) => id !== undefined && id !== 'REQ_ok-1')).toEqual([]);
+    expect(page.records.some((r) => r.requestId?.includes('@'))).toBe(false);
+  });
+
+  it('F4: second query of the same admin gets 429 while the global budget still has room', async () => {
+    const f = fixture();
+    writeFileSync(join(f.logs, 'app.log'), line(1, 'info a'));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const reader = createSourceReader({ sources: [f.file('app')], onFileOpened: () => gate });
+    const run = (principal: OpsPrincipalRef) =>
+      reader.query({ query: query(), principal, signal: new AbortController().signal });
+
+    const first = run(alice);
+    await expect(run(alice)).rejects.toMatchObject({ code: 'READER_BUSY', status: 429 });
+    const second = run(bob); // global slot is free, bob is not blocked by alice
+    release();
+    await expect(first).resolves.toMatchObject({ partial: false });
+    await expect(second).resolves.toMatchObject({ partial: false });
+  });
+});
+
 describe('reader socket (frame v1)', () => {
   it('serves a query, answers errors with status, creates the socket 0660 and propagates cancel on peer close', async () => {
     const f = fixture();

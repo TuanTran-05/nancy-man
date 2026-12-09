@@ -93,6 +93,7 @@ const TIME_PREFIX =
   /^\[?(\d{4})[-/](\d{2})[-/](\d{2})[T ](\d{2}:\d{2}:\d{2})(\.\d{1,9})?(Z|[+-]\d{2}:?\d{2})?\]?/u;
 const LEVEL_WORD =
   /\b(critical|crit|fatal|emerg|emergency|alert|error|err|warning|warn|notice|info|debug|trace)\b/iu;
+const REQUEST_ID_FORMAT = /^REQ_[A-Za-z0-9_-]{1,100}$/u;
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/u;
 
 function severityOf(word: string | undefined): Severity | null {
@@ -138,7 +139,7 @@ function lineFacts(text: string): LineFacts {
       return {
         at: at !== null && Number.isFinite(at) ? at : null,
         severity,
-        ...(request && request.length <= REQUEST_ID_MAX_CHARS ? { requestId: request } : {})
+        ...(request && REQUEST_ID_FORMAT.test(request) ? { requestId: request } : {})
       };
     } catch {
       /* plain text */
@@ -273,6 +274,7 @@ export function createSourceReader(deps: SourceReaderDeps): SourceReader {
     const records: LogRecord[] = [];
     let scanned = 0;
     let outputBytes = 2;
+    let filesBudget = limits.maxFiles; // shared by every source of this query
     let done = false;
     const term = query.term?.toLowerCase();
 
@@ -287,10 +289,11 @@ export function createSourceReader(deps: SourceReaderDeps): SourceReader {
       const listing = await candidates(source, plan.from);
       if (listing.unavailable) flag('source-unavailable');
       let files = listing.list;
-      if (files.length > limits.maxFiles) {
-        files = files.slice(0, limits.maxFiles);
+      if (files.length > filesBudget) {
+        files = files.slice(0, filesBudget);
         flag('limit');
       }
+      filesBudget -= files.length;
 
       for (const file of files) {
         if (check()) {
@@ -371,7 +374,7 @@ export function createSourceReader(deps: SourceReaderDeps): SourceReader {
               ...(facts.requestId ? { requestId: facts.requestId } : {}),
               self: false
             };
-            const size = JSON.stringify(record).length + 1;
+            const size = Buffer.byteLength(JSON.stringify(record), 'utf8') + 1;
             if (outputBytes + size > limits.maxOutputBytes) {
               flag('limit');
               return false;
