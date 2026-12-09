@@ -105,6 +105,7 @@ function sourceRepository(): { directory: string; sha: string; tree: string } {
     'deploy/ops/systemd/edutrack-ops-processor.service',
     'deploy/ops/systemd/edutrack-ops-notifier.service',
     'deploy/ops/systemd/edutrack-ops-logagent-writer.service',
+    'deploy/ops/systemd/edutrack-ops-logagent-reader.service',
     'deploy/ops/logagent/sources.json',
     'deploy/ops/systemd/edutrack-ops-sql-worker.service',
     'deploy/ops/systemd/edutrack-ops-migrate.service',
@@ -242,6 +243,7 @@ describe('immutable Ops prepare and activate assets', () => {
       'deploy/ops/scripts/deploy-release.sh',
       'deploy/ops/systemd/ops-config-agent.service',
       'deploy/ops/systemd/edutrack-ops-logagent-writer.service',
+      'deploy/ops/systemd/edutrack-ops-logagent-reader.service',
       'deploy/ops/logagent/sources.json'
     ]) {
       expect(lstatSync(join(release, required)).isFile()).toBe(true);

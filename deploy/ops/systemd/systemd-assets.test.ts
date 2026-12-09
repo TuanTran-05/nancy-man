@@ -155,6 +155,46 @@ describe('canonical Ops systemd assets', () => {
     expect(topology.units).not.toContain('edutrack-ops-logagent-writer.service');
   });
 
+  it('defines an unprivileged on-host log reader: own UID, unix socket only, no network, no journal group, not auto-enabled', async () => {
+    const reader = await readFile(
+      new URL('edutrack-ops-logagent-reader.service', systemdDirectory),
+      'utf8'
+    );
+
+    expect(setting(reader, 'User')).toEqual(['edutrack-ops-logreader']);
+    expect(setting(reader, 'Group')).toEqual(['edutrack-ops-log-broker']);
+    expect(setting(reader, 'SupplementaryGroups')).toEqual(['adm']);
+    expect(setting(reader, 'ExecStart')).toEqual([
+      '/usr/bin/node /srv/edutrack-ops/current/apps/api/dist/apps/api/src/logagent/reader.js'
+    ]);
+    expect(setting(reader, 'RuntimeDirectory')).toEqual(['edutrack-ops-log']);
+    expect(setting(reader, 'Environment')).toEqual([
+      'OPS_LOG_SOURCE_MANIFEST=/etc/edutrack-ops/logagent/sources.json',
+      'OPS_LOG_READER_SOCKET=/run/edutrack-ops-log/reader.sock'
+    ]);
+    for (const [key, value] of [
+      ['NoNewPrivileges', 'true'],
+      ['ProtectSystem', 'strict'],
+      ['ProtectHome', 'true'],
+      ['PrivateTmp', 'true'],
+      ['RestrictAddressFamilies', 'AF_UNIX'],
+      ['IPAddressDeny', 'any'],
+      ['CapabilityBoundingSet', ''],
+      ['UMask', '0007']
+    ] as const) {
+      expect(setting(reader, key), key).toEqual([value]);
+    }
+    expect(setting(reader, 'ReadWritePaths')).toEqual([]);
+    expect(reader).not.toMatch(/systemd-journal|api\.env|database-url|sql-worker|logagent-writer/u);
+    // a different UID from the writer: the reader can never touch the writer's spool or credential
+    expect(setting(reader, 'User')).not.toEqual(['edutrack-ops-logagent']);
+    expect(reader).not.toContain('LoadCredential');
+    const topology = JSON.parse(
+      await readFile(new URL('../release-topology.json', import.meta.url), 'utf8')
+    ) as { units: string[] };
+    expect(topology.units).not.toContain('edutrack-ops-logagent-reader.service');
+  });
+
   it('defines a private config agent with an API-only socket boundary', async () => {
     const agent = await readFile(new URL('ops-config-agent.service', systemdDirectory), 'utf8');
     const api = await unit('api');
