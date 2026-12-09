@@ -27,9 +27,10 @@ describe('PostgresIssueInbox', () => {
         };
       }
     });
-    await expect(inbox.list({ limit: 20 })).resolves.toEqual([
-      expect.objectContaining({ severity: 'high', occurrenceCount: 2 })
-    ]);
+    await expect(inbox.list({ limit: 20 })).resolves.toEqual({
+      issues: [expect.objectContaining({ severity: 'high', occurrenceCount: 2 })],
+      nextCursor: null
+    });
     expect(calls[0]?.sql).toContain('FROM error_issues');
     expect(calls[0]?.sql).not.toContain('stack_trace');
     expect(calls[0]?.parameters).toEqual([21]);
@@ -91,5 +92,147 @@ describe('PostgresIssueInbox', () => {
     const activityQuery = calls.find((sql) => sql.includes('FROM error_issue_activity'));
     expect(activityQuery).toContain('LEFT JOIN ops_users AS actor');
     expect(activityQuery).toContain('LIMIT 100');
+  });
+
+  describe('filters and keyset paging (OM-16)', () => {
+    const row = (id: string, lastSeen = '2026-08-22 03:01:00.123456+00') => ({
+      id,
+      fingerprint: `fp-${id}`,
+      title: 't',
+      errorCode: null,
+      source: 'api',
+      severity: 'high',
+      status: 'new',
+      firstSeenAt: '2026-08-22T03:00:00.000Z',
+      lastSeenAt: '2026-08-22T03:01:00.123Z',
+      occurrenceCount: '1',
+      affectedUserCount: '0',
+      cursorTs: lastSeen
+    });
+    const capture = (rows: unknown[] = []) => {
+      const calls: Array<{ sql: string; parameters: readonly unknown[] }> = [];
+      const inbox = new PostgresIssueInbox({
+        query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+          calls.push({ sql, parameters });
+          return { rows: rows as T[] };
+        }
+      });
+      return { inbox, calls };
+    };
+    const A = '11111111-1111-4111-8111-111111111111';
+    const B = '22222222-2222-4222-8222-222222222222';
+    const C = '33333333-3333-4333-8333-333333333333';
+
+    it('limit clamps 1..100 and fetches one extra row', async () => {
+      for (const [given, expected] of [
+        [0, 1],
+        [-5, 1],
+        [500, 100],
+        [Number.NaN, 50],
+        [7.9, 7]
+      ] as const) {
+        const { inbox, calls } = capture();
+        await inbox.list({ limit: given });
+        expect(calls[0]?.parameters.at(-1), String(given)).toBe(expected + 1);
+      }
+    });
+
+    it('orders by (last_seen_at, id) descending and emits an opaque cursor with the exact timestamp', async () => {
+      const { inbox, calls } = capture([row(A), row(B), row(C)]);
+      const page = await inbox.list({ limit: 2 });
+      expect(calls[0]?.sql).toContain('ORDER BY last_seen_at DESC, id DESC');
+      expect(page.issues.map((issue) => issue.id)).toEqual([A, B]);
+      expect(page.issues[0]).not.toHaveProperty('cursorTs');
+      expect(Buffer.from(page.nextCursor!, 'base64url').toString('utf8')).toBe(
+        `2026-08-22 03:01:00.123456+00|${B}`
+      );
+    });
+
+    it('applies a cursor as a row-value comparison and rejects malformed cursors', async () => {
+      const cursor = Buffer.from(`2026-08-22 03:01:00.123456+00|${B}`).toString('base64url');
+      const { inbox, calls } = capture();
+      await inbox.list({ limit: 10, cursor });
+      expect(calls[0]?.sql).toContain('(last_seen_at, id) < ($1::timestamptz, $2::uuid)');
+      expect(calls[0]?.parameters.slice(0, 2)).toEqual(['2026-08-22 03:01:00.123456+00', B]);
+      for (const bad of [
+        '!!!',
+        Buffer.from('nope').toString('base64url'),
+        Buffer.from(`x|${B}`).toString('base64url'),
+        Buffer.from(`2026-08-22 03:01:00+00|not-a-uuid`).toString('base64url')
+      ]) {
+        await expect(capture().inbox.list({ limit: 10, cursor: bad })).rejects.toMatchObject({
+          code: 'INVALID_ISSUE_CURSOR'
+        });
+      }
+    });
+
+    it('filters combine with AND and are fully parameterised', async () => {
+      const from = new Date('2026-08-01T00:00:00.000Z');
+      const to = new Date('2026-08-31T00:00:00.000Z');
+      const { inbox, calls } = capture();
+      await inbox.list({
+        limit: 10,
+        filter: {
+          from,
+          to,
+          source: ['api', 'browser'],
+          severity: ['high'],
+          status: ['new', 'regressed'],
+          release: 'abc',
+          route: '/api/x',
+          requestId: 'req-1',
+          q: 'timeout'
+        }
+      });
+      const sql = calls[0]!.sql;
+      for (const fragment of [
+        'last_seen_at >=',
+        'last_seen_at <=',
+        'source = ANY(',
+        'severity = ANY(',
+        'status = ANY(',
+        'FROM releases',
+        'e.route =',
+        'e.request_id =',
+        'title ILIKE'
+      ]) {
+        expect(sql, fragment).toContain(fragment);
+      }
+      expect(sql.match(/\bAND\b/gu)!.length).toBeGreaterThanOrEqual(8);
+      expect(sql).not.toContain('timeout');
+      expect(sql).not.toContain('/api/x');
+      expect(calls[0]!.parameters).toEqual(
+        expect.arrayContaining([
+          from,
+          to,
+          ['api', 'browser'],
+          ['high'],
+          ['new', 'regressed'],
+          'abc',
+          '/api/x',
+          'req-1'
+        ])
+      );
+    });
+
+    it('q escapes % _ and backslash and is limited to 100 characters', async () => {
+      const { inbox, calls } = capture();
+      await inbox.list({ limit: 10, filter: { q: '50%_off\\x' } });
+      expect(calls[0]!.sql).toContain("ESCAPE '\\'");
+      expect(calls[0]!.parameters).toContain('%50\\%\\_off\\\\x%');
+      const long = capture();
+      await long.inbox.list({ limit: 10, filter: { q: 'a'.repeat(250) } });
+      expect(long.calls[0]!.parameters).toContain(`%${'a'.repeat(100)}%`);
+    });
+
+    it('ignores empty filters and rejects invalid dates', async () => {
+      const { inbox, calls } = capture();
+      await inbox.list({ limit: 10, filter: { source: [], q: '   ', route: '' } });
+      expect(calls[0]!.sql).not.toContain('ANY(');
+      expect(calls[0]!.sql).not.toContain('ILIKE');
+      await expect(
+        capture().inbox.list({ limit: 10, filter: { from: new Date('nope') } })
+      ).rejects.toMatchObject({ code: 'INVALID_ISSUE_FILTER' });
+    });
   });
 });

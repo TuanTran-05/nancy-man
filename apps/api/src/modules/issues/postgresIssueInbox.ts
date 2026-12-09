@@ -21,22 +21,147 @@ export type InboxIssue = Omit<IssueRow, 'occurrenceCount' | 'affectedUserCount'>
   affectedUserCount: number;
 };
 
+export type IssueInboxFilter = {
+  from?: Date;
+  to?: Date;
+  source?: string[];
+  severity?: string[];
+  status?: string[];
+  /** Matches an issue whose first or last release has this release_sha or build_id. */
+  release?: string;
+  /** Issues with an occurrence on this route (the same occurrence as requestId when both are given). */
+  route?: string;
+  requestId?: string;
+  /** Case-insensitive substring of the title; % _ and backslash are literal; max 100 characters. */
+  q?: string;
+};
+
+export class IssueInboxInputError extends Error {
+  constructor(
+    readonly code: 'INVALID_ISSUE_CURSOR' | 'INVALID_ISSUE_FILTER',
+    message: string
+  ) {
+    super(message);
+    this.name = 'IssueInboxInputError';
+  }
+}
+
+const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 100;
+const MAX_QUERY_LENGTH = 100;
+// Cursor = base64url(`<last_seen_at::text exactly as PostgreSQL printed it>|<issue uuid>`). The text form
+// keeps microseconds, which a JS Date would truncate and then skip or repeat rows.
+const CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?([+-]\d{2}(:\d{2})?)?$/u;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const LIKE_SPECIAL = /[\\%_]/gu;
+
+function clampLimit(limit: number): number {
+  if (!Number.isFinite(limit)) return DEFAULT_LIMIT;
+  return Math.max(1, Math.min(Math.trunc(limit), MAX_LIMIT));
+}
+
+function decodeCursor(cursor: string): { timestamp: string; id: string } {
+  const invalid = () => new IssueInboxInputError('INVALID_ISSUE_CURSOR', 'Invalid issue cursor');
+  if (!/^[A-Za-z0-9_-]{1,200}$/u.test(cursor)) throw invalid();
+  const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
+  const separator = decoded.lastIndexOf('|');
+  const timestamp = decoded.slice(0, separator);
+  const id = decoded.slice(separator + 1);
+  if (separator < 0 || !CURSOR_TIMESTAMP.test(timestamp) || !UUID.test(id)) throw invalid();
+  return { timestamp, id };
+}
+
+function encodeCursor(timestamp: string, id: string): string {
+  return Buffer.from(`${timestamp}|${id}`, 'utf8').toString('base64url');
+}
+
+function escapeLike(value: string): string {
+  return value.replace(LIKE_SPECIAL, (character) => `\\${character}`);
+}
+
+function nonEmpty(values: string[] | undefined): string[] | null {
+  const cleaned = (values ?? []).filter((value) => typeof value === 'string' && value !== '');
+  return cleaned.length ? cleaned : null;
+}
+
+function validDate(value: Date | undefined, name: string): Date | null {
+  if (value === undefined) return null;
+  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+    throw new IssueInboxInputError('INVALID_ISSUE_FILTER', `Invalid ${name} date`);
+  }
+  return value;
+}
+
 export class PostgresIssueInbox {
   constructor(private readonly database: Database) {}
-  async list(input: { limit: number }): Promise<InboxIssue[]> {
-    const limit = Math.max(1, Math.min(input.limit, 100));
-    const { rows } = await this.database.query<IssueRow>(
+
+  async list(input: {
+    limit: number;
+    cursor?: string;
+    filter?: IssueInboxFilter;
+  }): Promise<{ issues: InboxIssue[]; nextCursor: string | null }> {
+    const limit = clampLimit(input.limit);
+    const parameters: unknown[] = [];
+    const bind = (value: unknown) => `$${parameters.push(value)}`;
+    const where: string[] = [];
+    const filter = input.filter ?? {};
+
+    if (input.cursor !== undefined) {
+      const cursor = decodeCursor(input.cursor);
+      where.push(
+        `(last_seen_at, id) < (${bind(cursor.timestamp)}::timestamptz, ${bind(cursor.id)}::uuid)`
+      );
+    }
+    const from = validDate(filter.from, 'from');
+    if (from) where.push(`last_seen_at >= ${bind(from)}`);
+    const to = validDate(filter.to, 'to');
+    if (to) where.push(`last_seen_at <= ${bind(to)}`);
+    const source = nonEmpty(filter.source);
+    if (source) where.push(`source = ANY(${bind(source)}::text[])`);
+    const severity = nonEmpty(filter.severity);
+    if (severity) where.push(`severity = ANY(${bind(severity)}::text[])`);
+    const status = nonEmpty(filter.status);
+    if (status) where.push(`status = ANY(${bind(status)}::text[])`);
+    if (filter.release) {
+      const release = bind(filter.release);
+      const matching = `(SELECT id FROM releases WHERE release_sha::text = ${release} OR build_id = ${release})`;
+      where.push(`(first_release_id IN ${matching} OR last_release_id IN ${matching})`);
+    }
+    const occurrence: string[] = [];
+    if (filter.route) occurrence.push(`e.route = ${bind(filter.route)}`);
+    if (filter.requestId) occurrence.push(`e.request_id = ${bind(filter.requestId)}`);
+    if (occurrence.length) {
+      where.push(
+        `EXISTS (SELECT 1 FROM error_events e WHERE e.issue_id = error_issues.id AND ${occurrence.join(' AND ')})`
+      );
+    }
+    const q = filter.q?.trim().slice(0, MAX_QUERY_LENGTH);
+    if (q) where.push(`title ILIKE ${bind(`%${escapeLike(q)}%`)} ESCAPE '\\'`);
+
+    const { rows } = await this.database.query<IssueRow & { cursorTs: string }>(
       `SELECT id, fingerprint, title, error_code AS "errorCode", source, severity, status,
         first_seen_at AS "firstSeenAt", last_seen_at AS "lastSeenAt",
-        occurrence_count AS "occurrenceCount", affected_user_count AS "affectedUserCount"
-       FROM error_issues ORDER BY last_seen_at DESC LIMIT $1`,
-      [limit + 1]
+        occurrence_count AS "occurrenceCount", affected_user_count AS "affectedUserCount",
+        last_seen_at::text AS "cursorTs"
+       FROM error_issues
+       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+       ORDER BY last_seen_at DESC, id DESC LIMIT ${bind(limit + 1)}`,
+      parameters
     );
-    return rows.slice(0, limit).map((row) => ({
-      ...row,
-      occurrenceCount: Number(row.occurrenceCount),
-      affectedUserCount: Number(row.affectedUserCount)
-    }));
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    return {
+      issues: page.map((row) => {
+        const issue: IssueRow & { cursorTs?: string } = { ...row };
+        delete issue.cursorTs; // internal paging value, never part of the issue summary
+        return {
+          ...issue,
+          occurrenceCount: Number(issue.occurrenceCount),
+          affectedUserCount: Number(issue.affectedUserCount)
+        };
+      }),
+      nextCursor: rows.length > limit && last ? encodeCursor(last.cursorTs, last.id) : null
+    };
   }
 
   async detail(

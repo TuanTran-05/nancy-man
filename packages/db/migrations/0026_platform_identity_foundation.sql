@@ -37,3 +37,7 @@ CREATE TABLE IF NOT EXISTS platform_staff_identities (
   first_seen_at timestamptz NOT NULL DEFAULT now(),
   last_seen_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- OM-16: keyset paging for the issue inbox, ORDER BY last_seen_at DESC, id DESC.
+CREATE INDEX IF NOT EXISTS error_issues_last_seen_id_idx
+  ON error_issues (last_seen_at DESC, id DESC);
