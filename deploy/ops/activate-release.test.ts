@@ -187,6 +187,8 @@ function setup(options: {
   fence?: boolean;
   credential?: boolean;
   nginxT?: string;
+  /** Effective `nginx -T` output after the Nth `nginx -s reload` (index = reloads so far; 0 = before any). */
+  nginxTByReload?: Record<number, string>;
   systemctlExtra?: string;
 }): Setup {
   const root = fixtureRoot();
@@ -207,6 +209,9 @@ function setup(options: {
   writeFileSync(join(root, 'freeze-sequence'), `${(options.freeze ?? ['off']).join('\n')}\n`);
   writeFileSync(join(root, 'active.txt'), `${(options.active ?? []).join('\n')}\n`);
   writeFileSync(join(root, 'nginx-T.txt'), options.nginxT ?? GOOD_NGINX);
+  for (const [count, text] of Object.entries(options.nginxTByReload ?? {})) {
+    writeFileSync(join(root, `nginx-T-${count}.txt`), text);
+  }
   executable(
     join(root, 'stubs/systemctl'),
     `printf '%s\\n' "$*" >> "$EDUTRACK_OPS_RELEASE_TEST_ROOT/calls.log"
@@ -219,8 +224,13 @@ exit 0`
   );
   executable(
     join(root, 'stubs/nginx'),
-    `printf 'nginx %s\\n' "$*" >> "$EDUTRACK_OPS_RELEASE_TEST_ROOT/calls.log"
-case "$1" in -T) cat "$EDUTRACK_OPS_RELEASE_TEST_ROOT/nginx-T.txt";; esac
+    `R="$EDUTRACK_OPS_RELEASE_TEST_ROOT"
+printf 'nginx %s\\n' "$*" >> "$R/calls.log"
+n=$(cat "$R/reload-count" 2>/dev/null || echo 0)
+case "$1" in
+  -s) [ "$2" = reload ] && echo $((n + 1)) > "$R/reload-count";;
+  -T) if [ -f "$R/nginx-T-$n.txt" ]; then cat "$R/nginx-T-$n.txt"; else cat "$R/nginx-T.txt"; fi;;
+esac
 exit 0`
   );
   executable(
@@ -235,11 +245,13 @@ exec "$@"`
 
 function runActivate(
   s: Setup,
-  args: string[] = ['c'.repeat(40)]
+  args: string[] = ['c'.repeat(40)],
+  extraEnv: Record<string, string> = {}
 ): { status: number | null; stdout: string; stderr: string; calls: string } {
   const result = spawnSync('bash', [activate, ...args], {
     env: {
       ...process.env,
+      ...extraEnv,
       EDUTRACK_OPS_RELEASE_TEST_MODE: '1',
       EDUTRACK_OPS_RELEASE_TEST_ROOT: s.root,
       EDUTRACK_OPS_TEST_SYSTEMCTL: join(s.root, 'stubs/systemctl'),
@@ -490,6 +502,55 @@ describe('topology-driven activate-release', () => {
       nginxT: `${nginxConfig([{ names: ['man.thienuy.edu.vn'], include: false, proxy: false }])}${GOOD_NGINX}`
     });
     expect(runActivate(redirectOnly).status).toBe(0);
+  });
+
+  it('re-validates the include after reload and rolls back with a second reload when it is gone (exit 4)', () => {
+    const missingOne = nginxConfig([
+      { names: ['man.thienuy.edu.vn'], include: true },
+      { names: ['vps.thienuy.edu.vn'], include: false }
+    ]);
+    const s = setup({
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      nginxT: GOOD_NGINX, // before the first reload the candidate looks fine
+      nginxTByReload: { 1: missingOne, 2: GOOD_NGINX } // after reload #1 the live config lost the include
+    });
+    const result = runActivate(s);
+    expect(result.status).toBe(4);
+    expect(result.stderr).toContain('FREEZE_INCLUDE_MISSING');
+    expect(reloads(result.calls)).toBe(2);
+    expect(readlinkSync(join(s.root, 'current'))).toBe(s.prev);
+    expect(result.stderr).not.toContain('RELEASE_ROLLBACK_FREEZE_INCLUDE_MISSING');
+  });
+
+  it('checks the include again on the restored configuration after a post-reload rollback', () => {
+    const missingOne = nginxConfig([
+      { names: ['man.thienuy.edu.vn'], include: true },
+      { names: ['vps.thienuy.edu.vn'], include: false }
+    ]);
+    const s = setup({
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      nginxT: GOOD_NGINX,
+      nginxTByReload: { 1: missingOne, 2: missingOne } // rolled-back config still lacks the include
+    });
+    const result = runActivate(s);
+    expect(result.status).toBe(4); // primary exit code is unchanged
+    expect(result.stderr).toContain('FREEZE_INCLUDE_MISSING');
+    expect(result.stderr).toContain('RELEASE_ROLLBACK_FREEZE_INCLUDE_MISSING');
+    expect(reloads(result.calls)).toBe(2);
+  });
+
+  it('does not leak a credential reference from the caller environment into the freeze CLI', () => {
+    const s = setup({ target: topology({ freezeFloor: true }), targetCli: true, fence: true });
+    const result = runActivate(s, ['c'.repeat(40)], {
+      OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE: `postgresql://u:${SECRET}@x/db`
+    });
+    expect(result.status).toBe(0);
+    expect(read(join(s.root, 'cli-env.log'))).not.toContain(SECRET);
+    expect(read(join(s.root, 'cli-env.log'))).not.toContain('OPS_PLATFORM_VERIFIER');
   });
 
   it('after man is retired only the vps block is required', () => {

@@ -427,7 +427,14 @@ rollback() {
   for index in "${!REMOVED_UNITS[@]}"; do
     if [[ "${REMOVED_ACTIVE[$index]}" == active ]]; then "$SYSTEMCTL" enable --now "${REMOVED_UNITS[$index]}" >/dev/null 2>&1 || rollback_failed=1; fi
   done
-  if [[ "$skip_reload" != 1 ]]; then "$NGINX" -s reload >/dev/null 2>&1 || rollback_failed=1; fi
+  if [[ "$skip_reload" != 1 ]]; then
+    "$NGINX" -s reload >/dev/null 2>&1 || rollback_failed=1
+    # The restored configuration is live again: re-check the freeze include against the previous
+    # topology. Warn only (own marker); the primary exit code and message are unchanged.
+    if [[ "$FLOOR_ACTIVE" == 1 ]] && ! validate_fence_include "$CURRENT_TOPOLOGY"; then
+      printf 'RELEASE_ROLLBACK_FREEZE_INCLUDE_MISSING\n' >&2
+    fi
+  fi
   cleanup_transaction || rollback_failed=1
   trap - EXIT
   if [[ "$rollback_failed" == 1 ]]; then printf 'RELEASE_ROLLBACK_FAILED primary=%s\n' "$primary" >&2; fi
