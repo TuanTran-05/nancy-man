@@ -30,8 +30,10 @@ export async function runOpsCli(args: readonly string[], io: CliIo): Promise<num
 // Built-in commands (lazy default dependencies, built only when the command runs).
 import { registerDefaultFreezeCommand } from './freeze.js';
 import { registerDefaultFlagsCommand } from './flags.js';
+import { registerDefaultStatusCommand } from './opsStatus.js';
 registerDefaultFreezeCommand(registerOpsCommand);
 registerDefaultFlagsCommand(registerOpsCommand);
+registerDefaultStatusCommand(registerOpsCommand);
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   void runOpsCli(process.argv.slice(2), {

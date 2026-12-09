@@ -66,10 +66,13 @@ describe('collector failsafe', () => {
         status: 200
       });
     });
-    expect(messages).toEqual([
+    // OM-2B: the fixed stopped line is followed only by the static SSH fallback (no console URL
+    // is configured in this test, so no link is added).
+    const fixed = [
       'CRITICAL: ops-collector stopped; open https://man.thienuy.edu.vn',
-      'CRITICAL: ops-collector stopped; open https://man.thienuy.edu.vn'
-    ]);
+      'Nếu man không truy cập được: SSH vào VPS và chạy: sudo -u edutrack-ops-api edutrack-ops status'
+    ].join('\n');
+    expect(messages).toEqual([fixed, fixed]);
   });
 
   it('delivers once when configured and linked sources contain the same recipient', async () => {

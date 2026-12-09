@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createOpsStore } from '../storage/store.js';
-import { createAlertService, formatAlertText } from './alertService.js';
+import { createAlertService, formatAlertText, opsAccessGuidance } from './alertService.js';
 import type { CollectorTransition } from '../collector/collector.js';
 import { encryptSecret } from '../security/crypto.js';
 
@@ -119,6 +119,98 @@ describe('alert outbox', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  describe('OM-2B SSH fallback guidance (OPS_CONSOLE_URL)', () => {
+    const SSH = 'sudo -u edutrack-ops-api edutrack-ops status';
+
+    it('always carries the SSH instruction and adds the vps console link only for the exact HTTPS host', () => {
+      expect(opsAccessGuidance(undefined)).toContain(SSH);
+      expect(opsAccessGuidance(undefined)).not.toContain('http');
+      expect(opsAccessGuidance('https://vps.thienuy.edu.vn/admin/system')).toContain(
+        'https://vps.thienuy.edu.vn/admin/system'
+      );
+      expect(opsAccessGuidance('https://vps.thienuy.edu.vn')).toContain(
+        'https://vps.thienuy.edu.vn'
+      );
+      expect(opsAccessGuidance('https://vps.thienuy.edu.vn/admin?token=abc#frag')).not.toMatch(
+        /token|frag/u
+      );
+    });
+
+    it.each([
+      '',
+      'not a url',
+      'http://vps.thienuy.edu.vn/',
+      'https://vps.thienuy.edu.vn.evil.example/',
+      'https://evilvps.thienuy.edu.vn/',
+      'https://man.thienuy.edu.vn/',
+      'https://user:pw@vps.thienuy.edu.vn/',
+      'https://vps.thienuy.edu.vn:8443/',
+      'javascript:alert(1)'
+    ])('falls back to SSH-only guidance for a missing or wrong console URL: %s', (url) => {
+      const text = opsAccessGuidance(url);
+      expect(text).toContain(SSH);
+      expect(text).not.toMatch(/https?:|evil|user|pw/u);
+    });
+
+    it('is appended to opened/recovered alert text and to the collector_failed delivery', async () => {
+      const directory = mkdtempSync(join(tmpdir(), 'ops-alert-ssh-'));
+      const store = createOpsStore(
+        join(directory, 'ops.sqlite'),
+        () => new Date('2026-08-23T00:00:00Z')
+      );
+      const texts: string[] = [];
+      const service = createAlertService({
+        store,
+        botToken: 'secret',
+        recipients: [recipient('ops-a')],
+        recipientKey,
+        timeoutMs: 5000,
+        now: () => new Date('2026-08-23T00:00:00Z'),
+        consoleUrl: 'https://vps.thienuy.edu.vn/admin/system',
+        sender: async (_config, text) => {
+          texts.push(text);
+          return { messageId: '1' };
+        }
+      });
+      try {
+        await service.queueTransitionDelivery(transition());
+        const incident = store.readDashboardOverview().openIncidents[0]!;
+        store.enqueueDelivery({
+          incidentId: incident.id,
+          recipientCiphertext: recipient('ops-a').recipientCiphertext,
+          kind: 'collector_failed',
+          nextAttemptAt: '2026-08-23T00:00:00.000Z',
+          lastErrorCode: null
+        });
+        await service.deliverDueAlerts(new Date('2026-08-23T00:00:01Z'));
+        expect(texts).toHaveLength(2);
+        for (const text of texts) {
+          expect(text).toContain('https://man.thienuy.edu.vn');
+          expect(text).toContain(SSH);
+          expect(text).toContain('https://vps.thienuy.edu.vn/admin/system');
+        }
+        expect(texts.some((text) => text.startsWith('CRITICAL: ops-collector stopped'))).toBe(true);
+      } finally {
+        store.getDatabaseForBackup().close();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
+    it('formatAlertText takes the already-validated console URL option', () => {
+      const text = formatAlertText({
+        level: 'critical',
+        monitor: 'collector',
+        occurrenceCount: 1,
+        observedAt: '2026-09-18T14:00:01Z',
+        recovered: false,
+        consoleUrl: 'https://vps.thienuy.edu.vn/admin/system'
+      });
+      expect(text).toContain(SSH);
+      expect(text).toContain('https://vps.thienuy.edu.vn/admin/system');
+      expect(text.trimEnd().split('\n').at(-1)).not.toBe('https://man.thienuy.edu.vn');
+    });
   });
 
   describe('formatAlertText and parseAlertDetails', () => {

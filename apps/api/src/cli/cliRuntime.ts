@@ -19,6 +19,7 @@ import { readOpsRuntimeConfig } from '../runtime/runtimeConfig.js';
 import { withFlock } from './fileLock.js';
 import { createReservationCloser, type DrainSnapshot, type FreezeCliDeps } from './freeze.js';
 import { createPostgresFlagStore, type FlagStore } from './flags.js';
+import type { StatusRuntime } from './opsStatus.js';
 
 /**
  * Default dependencies for the host CLI (`sudo -u edutrack-ops-api edutrack-ops ...`). It reads the
@@ -119,6 +120,18 @@ export async function buildDefaultFlagStore(): Promise<{ store: FlagStore; close
       database,
       auditLedger: (tx) => new PostgresOpsAuditLedger({ database: { transaction: (operation) => operation(tx) } })
     }),
+    close: () => pool.end()
+  };
+}
+
+/** OM-2B: private read access for `edutrack-ops status` (Ops PG + loopback ops-web monitor). */
+export async function buildDefaultStatusRuntime(): Promise<StatusRuntime> {
+  const { config, resolver, pool, database } = await openOpsDatabase();
+  const monitorHmac = (await resolver.resolve(config.legacyMonitoringHmacReference)) ?? null;
+  return {
+    database,
+    monitorHmac,
+    monitorOrigin: process.env.OPS_MONITOR_ORIGIN?.trim() || 'http://127.0.0.1:3101',
     close: () => pool.end()
   };
 }
