@@ -140,6 +140,21 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     id: '0025_realtime_metric_dedup_partition_lock',
     fileName: '0025_realtime_metric_dedup_partition_lock.sql',
     checksum: '1080b132c411bb3316eef622909fd8ef3ed19cb6790d417ac2eeac39c2ebdf5d'
+  },
+  {
+    id: '0026_platform_identity_foundation',
+    fileName: '0026_platform_identity_foundation.sql',
+    checksum: 'dae01bb4fb984f56552179ff70c76a26110a4b5d7966b21d3d2e2403cc34b41d'
+  },
+  {
+    id: '0027_dual_principal_actors',
+    fileName: '0027_dual_principal_actors.sql',
+    checksum: '8e75e1683228785a0eb65c144f32829b06be510f000377acac52ddfa73bd8a4b'
+  },
+  {
+    id: '0028_audit_ledger_v2',
+    fileName: '0028_audit_ledger_v2.sql',
+    checksum: '927ccc92edab51937883da08dee841479ad4bbeb2ba4ceb8868f8ddc99d09544'
   }
 ];
 

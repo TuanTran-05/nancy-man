@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { canonicalizeAuditPayload, createAuditEntryHash } from './hashChain.js';
+import { canonicalizeAuditPayload, createAuditEntryHash, createAuditEntryHashV2 } from './hashChain.js';
 
 describe('audit hash chain', () => {
   it('canonicalizes nested audit metadata independent of object insertion order', () => {
@@ -26,5 +26,41 @@ describe('audit hash chain', () => {
     expect(
       createAuditEntryHash({ previousHash: first, payload: { ...payload, subjectId: 'SQL_124' } })
     ).not.toBe(second);
+  });
+});
+
+describe('audit hash chain v2 (OM-13)', () => {
+  const payload = { action: 'sql.previewed', subjectId: 'SQL_123' };
+
+  it('v2 entry hash covers actor kind and id', () => {
+    const asUser = createAuditEntryHashV2({
+      previousHash: null,
+      payload,
+      actor: { kind: 'ops_user', id: 'u1' }
+    });
+    const asStaff = createAuditEntryHashV2({
+      previousHash: null,
+      payload,
+      actor: { kind: 'platform_staff', id: 'u1' }
+    });
+    const otherId = createAuditEntryHashV2({
+      previousHash: null,
+      payload,
+      actor: { kind: 'ops_user', id: 'u2' }
+    });
+    expect(asUser).toMatch(/^[a-f0-9]{64}$/);
+    expect(asStaff).not.toBe(asUser);
+    expect(otherId).not.toBe(asUser);
+  });
+
+  it('v2 hash is createAuditEntryHash over the payload plus formatVersion and actor', () => {
+    expect(
+      createAuditEntryHashV2({ previousHash: null, payload, actor: { kind: 'ops_user', id: null } })
+    ).toBe(
+      createAuditEntryHash({
+        previousHash: null,
+        payload: { ...payload, formatVersion: 2, actor: { kind: 'ops_user', id: null } }
+      })
+    );
   });
 });

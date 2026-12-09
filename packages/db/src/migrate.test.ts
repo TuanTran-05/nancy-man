@@ -62,7 +62,10 @@ describe('Ops database migration runner', () => {
       '0022_database_pii_reveal',
       '0023_database_pii_grant_binding',
       '0024_realtime_browser_metrics',
-      '0025_realtime_metric_dedup_partition_lock'
+      '0025_realtime_metric_dedup_partition_lock',
+      '0026_platform_identity_foundation',
+      '0027_dual_principal_actors',
+      '0028_audit_ledger_v2'
     ]);
     const migrationSql = executed.join('\n');
     for (const table of requiredTables) {
@@ -104,7 +107,10 @@ describe('Ops database migration runner', () => {
     expect(result.appliedMigrations).toEqual([
       '0023_database_pii_grant_binding',
       '0024_realtime_browser_metrics',
-      '0025_realtime_metric_dedup_partition_lock'
+      '0025_realtime_metric_dedup_partition_lock',
+      '0026_platform_identity_foundation',
+      '0027_dual_principal_actors',
+      '0028_audit_ledger_v2'
     ]);
     expect(executed.join('\n')).toContain('ops_secret_elevations');
     expect(executed.join('\n')).toContain('database_pii_grants_binding');
@@ -143,7 +149,10 @@ describe('Ops database migration runner', () => {
 
     expect(result.appliedMigrations).toEqual([
       '0024_realtime_browser_metrics',
-      '0025_realtime_metric_dedup_partition_lock'
+      '0025_realtime_metric_dedup_partition_lock',
+      '0026_platform_identity_foundation',
+      '0027_dual_principal_actors',
+      '0028_audit_ledger_v2'
     ]);
     expect(executed.join('\n')).toContain('realtime_metric_ingest_dedup');
     expect(executed.join('\n')).toContain('realtime_browser_metric_buckets');
@@ -175,7 +184,12 @@ describe('Ops database migration runner', () => {
       }
     });
 
-    expect(result.appliedMigrations).toEqual(['0025_realtime_metric_dedup_partition_lock']);
+    expect(result.appliedMigrations).toEqual([
+      '0025_realtime_metric_dedup_partition_lock',
+      '0026_platform_identity_foundation',
+      '0027_dual_principal_actors',
+      '0028_audit_ledger_v2'
+    ]);
     expect(executed.join('\n')).toContain('pg_advisory_xact_lock');
   });
 
