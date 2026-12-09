@@ -4,6 +4,8 @@ import type { Request, Response, Router } from 'express';
 import { z } from 'zod';
 import {
   BoundedNonceReplayCache,
+  legacyMonitoringSignatureVersion,
+  parseMonitoringPrincipal,
   verifyLegacyMonitoringRequest,
   type LegacyMonitoringRole
 } from '../../../../../packages/contracts/src/legacyMonitoringProtocol.js';
@@ -13,7 +15,16 @@ import type { OpsZaloRouteDependencies } from './zaloRoutes.js';
 import { publicOverview } from './monitorRoutes.js';
 
 type InternalRequest = Request & { rawBody?: string };
-type InternalPrincipal = { userId: string; role: LegacyMonitoringRole };
+type InternalPrincipal = {
+  userId: string;
+  role: LegacyMonitoringRole;
+  version: 1 | 2;
+  /**
+   * Account key stored in SQLite audit/ack/zalo rows: the plain id for man (v1) and ops_user
+   * callers, `platform_staff:<authUid>` for a Platform staff principal.
+   */
+  accountKey: string;
+};
 
 const roleSchema = z.enum(['ops_viewer', 'ops_maintainer', 'ops_owner']);
 const ackSchema = z
@@ -70,13 +81,24 @@ export function attachInternalCanonicalRoutes(
       response.status(403).json({ code: 'LOOPBACK_REQUIRED' });
       return null;
     }
+    const signatureHeader = request.get('X-Ops-Internal-Signature') ?? '';
+    const version = legacyMonitoringSignatureVersion(signatureHeader);
+    // v1 ignores X-Ops-Principal entirely (it is not covered by a v1 signature).
+    const principalHeader = version === 2 ? (request.get('X-Ops-Principal') ?? '') : undefined;
+    const namespaced =
+      principalHeader === undefined ? null : parseMonitoringPrincipal(principalHeader);
     const userId = request.get('X-Ops-Principal-Id') ?? '';
     const role = roleSchema.safeParse(request.get('X-Ops-Principal-Role'));
     const timestamp = request.get('X-Ops-Internal-Timestamp') ?? '';
     const nonce = request.get('X-Ops-Internal-Nonce') ?? '';
     const signature = request.get('X-Ops-Internal-Signature') ?? '';
     const rawBody = request.rawBody ?? '';
-    if (!/^[A-Za-z0-9_-]{1,128}$/u.test(userId) || !role.success) {
+    if (
+      !/^[A-Za-z0-9_-]{1,128}$/u.test(userId) ||
+      !role.success ||
+      version === null ||
+      (version === 2 && (!namespaced || namespaced.id !== userId))
+    ) {
       response.status(401).json({ code: 'INVALID_INTERNAL_AUTHENTICATION' });
       return null;
     }
@@ -90,6 +112,7 @@ export function attachInternalCanonicalRoutes(
       rawBody,
       userId,
       role: role.data,
+      ...(version === 2 ? { principal: principalHeader } : {}),
       nonceStore,
       now: now()
     });
@@ -97,7 +120,27 @@ export function attachInternalCanonicalRoutes(
       response.status(verificationCode(result.code)).json({ code: result.code });
       return null;
     }
-    return { userId, role: role.data };
+    // Counted only after the signature (and nonce) verified, so unauthenticated traffic cannot
+    // move the v1-vs-v2 evidence OM-54 relies on.
+    const at = now();
+    try {
+      input.store.recordInternalProtocolCall({
+        day: at.toISOString().slice(0, 10),
+        route: request.path,
+        version
+      });
+    } catch (error) {
+      captureOpsException(error, { code: 'UNHANDLED_OPS_EXCEPTION', source: 'api', status: 500 });
+    }
+    return {
+      userId,
+      role: role.data,
+      version,
+      accountKey:
+        version === 2 && namespaced?.ns === 'platform_staff'
+          ? `platform_staff:${namespaced.id}`
+          : userId
+    };
   }
 
   router.get('/internal/v1/monitoring/overview', async (request, response) => {
@@ -147,7 +190,7 @@ export function attachInternalCanonicalRoutes(
     try {
       response.json(
         input.store.acknowledgeIncident(parsed.data.incidentId, {
-          accountId: principal.userId,
+          accountId: principal.accountKey,
           note: parsed.data.note,
           now: now().toISOString()
         })
@@ -166,12 +209,19 @@ export function attachInternalCanonicalRoutes(
     }
   });
 
+  // v2 only (v1 callers get 404 from the path allowlist). OM-54 step 0 reads this to prove v1 = 0.
+  router.get('/internal/v1/monitoring/protocol-stats', async (request, response) => {
+    const principal = await authenticate(request as InternalRequest, response);
+    if (!principal) return;
+    response.json({ rows: input.store.readInternalProtocolCalls() });
+  });
+
   if (!input.zalo) return;
   const zalo = input.zalo;
   router.get('/internal/v1/monitoring/zalo/link', async (request, response) => {
     const principal = await authenticate(request as InternalRequest, response);
     if (!principal) return;
-    const status = zalo.store.getZaloLinkStatus(principal.userId);
+    const status = zalo.store.getZaloLinkStatus(principal.accountKey);
     response.json(status ? { linked: true, ...status } : { linked: false });
   });
   router.post('/internal/v1/monitoring/zalo/link-code', async (request, response) => {
@@ -182,14 +232,14 @@ export function attachInternalCanonicalRoutes(
     const code = createOpsZaloLinkCode();
     zalo.store.createZaloLinkCode({
       codeHash: hashZaloLinkCode(code, zalo.config.linkCodePepper),
-      principalId: principal.userId,
+      principalId: principal.accountKey,
       expiresAt: expiresAt.toISOString(),
       createdAt: createdAt.toISOString()
     });
     zalo.store.recordAuditEvent({
-      actorId: principal.userId,
+      actorId: principal.accountKey,
       action: 'zalo_link_code_created',
-      target: principal.userId,
+      target: principal.accountKey,
       details: { expiresAt: expiresAt.toISOString() },
       occurredAt: createdAt.toISOString()
     });
@@ -201,11 +251,11 @@ export function attachInternalCanonicalRoutes(
     const principal = await authenticate(request as InternalRequest, response);
     if (!principal) return;
     const at = now().toISOString();
-    zalo.store.disableZaloLink(principal.userId, at);
+    zalo.store.disableZaloLink(principal.accountKey, at);
     zalo.store.recordAuditEvent({
-      actorId: principal.userId,
+      actorId: principal.accountKey,
       action: 'zalo_link_disabled',
-      target: principal.userId,
+      target: principal.accountKey,
       details: {},
       occurredAt: at
     });

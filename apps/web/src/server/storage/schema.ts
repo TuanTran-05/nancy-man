@@ -127,13 +127,43 @@ CREATE TABLE IF NOT EXISTS zalo_links (
   chat_id_ciphertext TEXT NOT NULL,
   linked_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
-  disabled_at TEXT
+  disabled_at TEXT,
+  link_generation INTEGER NOT NULL DEFAULT 1,
+  principal_ns TEXT NOT NULL DEFAULT 'ops_user'
 );
 
 CREATE TABLE IF NOT EXISTS zalo_webhook_events (
   event_id TEXT PRIMARY KEY,
   principal_id TEXT NOT NULL,
   created_at TEXT NOT NULL
+);
+
+-- OM-18: schema only (used by OM-28 sender / OM-54 cutover). Not read or written by the v1 paths.
+CREATE TABLE IF NOT EXISTS alert_deliveries_v2 (
+  id TEXT PRIMARY KEY,
+  incident_id TEXT REFERENCES incidents(id) ON DELETE SET NULL,
+  recipient_principal_ns TEXT NOT NULL DEFAULT 'ops_user',
+  recipient_ciphertext TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  state TEXT NOT NULL,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  last_error_code TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sender_owner (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  owner TEXT NOT NULL CHECK (owner IN ('ops_web', 'ops_api')),
+  changed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS internal_protocol_calls (
+  day TEXT NOT NULL,
+  route TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK (version IN (1, 2)),
+  count INTEGER NOT NULL,
+  PRIMARY KEY (day, route, version)
 );
 
 CREATE INDEX IF NOT EXISTS idx_samples_monitor_observed ON monitor_samples (monitor, observed_at DESC);

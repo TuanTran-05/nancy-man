@@ -10,6 +10,34 @@ export const INTERNAL_MONITORING_PATHS = new Set([
   '/internal/v1/monitoring/zalo/unlink'
 ]);
 
+// Protocol v2 only: monitoring routes that exist for the Platform console (OM-12d/17/19b). v1 (man)
+// callers can never reach them.
+export const INTERNAL_MONITORING_V2_ONLY_PATHS = new Set([
+  '/internal/v1/monitoring/freeze-drain',
+  '/internal/v1/monitoring/zalo/principal-mapping',
+  '/internal/v1/monitoring/protocol-stats'
+]);
+
+export type MonitoringPrincipalNamespace = 'platform_staff' | 'ops_user';
+export type MonitoringPrincipalString = `${MonitoringPrincipalNamespace}:${string}`;
+
+const PRINCIPAL_PATTERN = /^(platform_staff|ops_user):([A-Za-z0-9_-]{1,128})$/u;
+
+/** `platform_staff:<authUid>` | `ops_user:<uuid>`; the id is 1..128 of [A-Za-z0-9_-]. */
+export function parseMonitoringPrincipal(
+  value: string
+): { ns: MonitoringPrincipalNamespace; id: string } | null {
+  const match = PRINCIPAL_PATTERN.exec(value);
+  return match ? { ns: match[1] as MonitoringPrincipalNamespace, id: match[2]! } : null;
+}
+
+/** 1 for a `v1=` signature, 2 for `v2=`, null otherwise. */
+export function legacyMonitoringSignatureVersion(signature: string): 1 | 2 | null {
+  if (/^v1=/iu.test(signature)) return 1;
+  if (/^v2=/iu.test(signature)) return 2;
+  return null;
+}
+
 export type LegacyMonitoringRole = 'ops_viewer' | 'ops_maintainer' | 'ops_owner';
 export type LegacyMonitoringRequest = {
   method: string;
@@ -19,6 +47,8 @@ export type LegacyMonitoringRequest = {
   rawBody: string;
   userId: string;
   role: LegacyMonitoringRole;
+  /** Present => protocol v2 (namespaced principal covered by the signature). */
+  principal?: string;
 };
 export type LegacyMonitoringVerification =
   | { ok: true }
@@ -32,10 +62,10 @@ export type LegacyMonitoringVerification =
         | 'BODY_TOO_LARGE';
     };
 
-function canonicalRequest(input: LegacyMonitoringRequest): string {
+function canonicalRequest(input: LegacyMonitoringRequest, version: 1 | 2): string {
   const bodyHash = createHash('sha256').update(input.rawBody, 'utf8').digest('hex');
-  return [
-    'v1',
+  const lines = [
+    `v${version}`,
     input.method.toUpperCase(),
     input.path,
     input.timestamp,
@@ -43,13 +73,18 @@ function canonicalRequest(input: LegacyMonitoringRequest): string {
     bodyHash,
     input.userId,
     input.role
-  ].join('\n');
+  ];
+  if (version === 2) lines.push(input.principal ?? '');
+  return lines.join('\n');
 }
 
 export function signLegacyMonitoringRequest(
   input: LegacyMonitoringRequest & { secret: string }
 ): string {
-  return `v1=${createHmac('sha256', input.secret).update(canonicalRequest(input), 'utf8').digest('hex')}`;
+  const version = input.principal === undefined ? 1 : 2;
+  return `v${version}=${createHmac('sha256', input.secret)
+    .update(canonicalRequest(input, version), 'utf8')
+    .digest('hex')}`;
 }
 
 export class BoundedNonceReplayCache {
@@ -79,7 +114,14 @@ export async function verifyLegacyMonitoringRequest(
   }
 ): Promise<LegacyMonitoringVerification> {
   const now = input.now ?? new Date();
-  if (!INTERNAL_MONITORING_PATHS.has(input.path.split('?', 1)[0] ?? '')) {
+  // The signature prefix selects the protocol version. A v2 signature is only valid over the v2
+  // canonical form (which covers the principal), so a v2 request can never be downgraded to v1.
+  const version = legacyMonitoringSignatureVersion(input.signature);
+  const route = input.path.split('?', 1)[0] ?? '';
+  const pathAllowed =
+    INTERNAL_MONITORING_PATHS.has(route) ||
+    (version === 2 && INTERNAL_MONITORING_V2_ONLY_PATHS.has(route));
+  if (!pathAllowed) {
     return { ok: false, code: 'PATH_NOT_ALLOWED' };
   }
   if (Buffer.byteLength(input.rawBody, 'utf8') > MAX_INTERNAL_MONITORING_BODY_BYTES) {
@@ -92,10 +134,21 @@ export async function verifyLegacyMonitoringRequest(
   if (!/^[A-Za-z0-9_-]{16,255}$/u.test(input.nonce) || !input.userId || !input.secret) {
     return { ok: false, code: 'INVALID_SIGNATURE' };
   }
-  const supplied = /^v1=([a-f0-9]{64})$/iu.exec(input.signature)?.[1];
-  if (!supplied) return { ok: false, code: 'INVALID_SIGNATURE' };
-  const expected = Buffer.from(signLegacyMonitoringRequest(input), 'utf8');
-  const actual = Buffer.from(`v1=${supplied}`, 'utf8');
+  const supplied = /^v[12]=([a-f0-9]{64})$/iu.exec(input.signature)?.[1];
+  if (!supplied || version === null) return { ok: false, code: 'INVALID_SIGNATURE' };
+  if (version === 2) {
+    const principal =
+      input.principal === undefined ? null : parseMonitoringPrincipal(input.principal);
+    if (!principal || principal.id !== input.userId)
+      return { ok: false, code: 'INVALID_SIGNATURE' };
+  }
+  const expected = Buffer.from(
+    `v${version}=${createHmac('sha256', input.secret)
+      .update(canonicalRequest(input, version), 'utf8')
+      .digest('hex')}`,
+    'utf8'
+  );
+  const actual = Buffer.from(`v${version}=${supplied}`, 'utf8');
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
     return { ok: false, code: 'INVALID_SIGNATURE' };
   }

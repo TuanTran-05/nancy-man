@@ -252,4 +252,89 @@ describe('Ops SQLite store', () => {
     ).toMatchObject({ outcome: 'linked', principalId: 'legacy-account' });
     database.close();
   });
+
+  describe('OM-18 schema', () => {
+    it('creates internal_protocol_calls, alert_deliveries_v2 and sender_owner on a fresh database', () => {
+      const store = makeStore();
+      const database = store.getDatabaseForBackup();
+      const tables = (
+        database.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{
+          name: string;
+        }>
+      ).map((t) => t.name);
+      expect(tables).toEqual(
+        expect.arrayContaining(['internal_protocol_calls', 'alert_deliveries_v2', 'sender_owner'])
+      );
+      const columns = database.prepare('PRAGMA table_info(zalo_links)').all() as Array<{
+        name: string;
+        dflt_value: string | null;
+      }>;
+      expect(columns.find((c) => c.name === 'link_generation')?.dflt_value).toBe('1');
+      expect(columns.find((c) => c.name === 'principal_ns')?.dflt_value).toBe("'ops_user'");
+      expect(() =>
+        database
+          .prepare(
+            "INSERT INTO internal_protocol_calls (day, route, version, count) VALUES ('2026-12-01', 'r', 3, 1)"
+          )
+          .run()
+      ).toThrow();
+      database.close();
+    });
+
+    it('existing zalo_links get link_generation=1 and principal_ns=ops_user when opening a pre-OM-18 database', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'ops-store-om18-'));
+      tempDirs.push(dir);
+      const databasePath = join(dir, 'ops.sqlite');
+      const legacy = new Database(databasePath);
+      legacy.exec(schemaSql);
+      legacy.exec(
+        'DROP TABLE zalo_links; DROP TABLE internal_protocol_calls; DROP TABLE alert_deliveries_v2; DROP TABLE sender_owner;'
+      );
+      legacy.exec(`CREATE TABLE zalo_links (
+        principal_id TEXT PRIMARY KEY, chat_id_hash TEXT NOT NULL UNIQUE, chat_id_ciphertext TEXT NOT NULL,
+        linked_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, disabled_at TEXT)`);
+      legacy
+        .prepare(
+          "INSERT INTO zalo_links VALUES ('owner-1', 'h', 'c', '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z', NULL)"
+        )
+        .run();
+      legacy.prepare('INSERT INTO schema_version (version) VALUES (4)').run();
+      legacy.close();
+
+      const store = createOpsStore(databasePath, () => new Date('2026-08-23T00:00:00.000Z'));
+      const database = store.getDatabaseForBackup();
+      expect(
+        database.prepare('SELECT principal_id, link_generation, principal_ns FROM zalo_links').all()
+      ).toEqual([{ principal_id: 'owner-1', link_generation: 1, principal_ns: 'ops_user' }]);
+      expect(store.getZaloLinkStatus('owner-1')).toBeDefined();
+      // reopening is idempotent
+      database.close();
+      const again = createOpsStore(databasePath, () => new Date('2026-08-23T00:00:00.000Z'));
+      again.getDatabaseForBackup().close();
+    });
+
+    it('counts protocol calls per day/route/version and reads them back', () => {
+      const store = makeStore();
+      store.recordInternalProtocolCall({
+        day: '2026-12-01',
+        route: '/internal/v1/monitoring/overview',
+        version: 1
+      });
+      store.recordInternalProtocolCall({
+        day: '2026-12-01',
+        route: '/internal/v1/monitoring/overview',
+        version: 1
+      });
+      store.recordInternalProtocolCall({
+        day: '2026-12-01',
+        route: '/internal/v1/monitoring/overview',
+        version: 2
+      });
+      expect(store.readInternalProtocolCalls()).toEqual([
+        { day: '2026-12-01', route: '/internal/v1/monitoring/overview', version: 1, count: 2 },
+        { day: '2026-12-01', route: '/internal/v1/monitoring/overview', version: 2, count: 1 }
+      ]);
+      store.getDatabaseForBackup().close();
+    });
+  });
 });

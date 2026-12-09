@@ -157,6 +157,9 @@ export interface OpsStore {
     createdAt: string;
   }): void;
   getZaloLinkStatus(principalId: string): ZaloLinkStatus | undefined;
+  /** Increments the per-day/route/protocol-version counter (receiver, after signature verified). */
+  recordInternalProtocolCall(input: { day: string; route: string; version: 1 | 2 }): void;
+  readInternalProtocolCalls(): Array<{ day: string; route: string; version: 1 | 2; count: number }>;
   consumeZaloLink(input: {
     codeHash: string;
     principalId?: string;
@@ -241,7 +244,7 @@ function migrateDeliveryRecipients(
   if (legacyRows.length > 0 && !recipientKey)
     throw new Error('OPS_ZALO_RECIPIENT_KEY is required to migrate legacy alert deliveries');
 
-  db.exec('ALTER TABLE alert_deliveries RENAME TO alert_deliveries_v2');
+  db.exec('ALTER TABLE alert_deliveries RENAME TO alert_deliveries_pre_v3');
   db.exec(`
     CREATE TABLE alert_deliveries (
       id TEXT PRIMARY KEY,
@@ -273,7 +276,7 @@ function migrateDeliveryRecipients(
       row.last_error_code,
       row.created_at
     );
-  db.exec('DROP TABLE alert_deliveries_v2');
+  db.exec('DROP TABLE alert_deliveries_pre_v3');
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_deliveries_due ON alert_deliveries (state, next_attempt_at)'
   );
@@ -324,6 +327,16 @@ function migrateZaloPrincipals(db: SqliteDatabase, fromVersion: number): boolean
   return true;
 }
 
+// OM-18: namespaced principal columns on zalo_links (existing rows are man ops_user links, generation 1).
+// Idempotent, so it covers fresh, v4 and just-migrated databases without a schema version bump.
+function ensureZaloLinkPrincipalColumns(db: SqliteDatabase): void {
+  const columns = db.prepare('PRAGMA table_info(zalo_links)').all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === 'link_generation'))
+    db.exec('ALTER TABLE zalo_links ADD COLUMN link_generation INTEGER NOT NULL DEFAULT 1');
+  if (!columns.some((column) => column.name === 'principal_ns'))
+    db.exec("ALTER TABLE zalo_links ADD COLUMN principal_ns TEXT NOT NULL DEFAULT 'ops_user'");
+}
+
 export function createOpsStore(
   path: string,
   now: () => Date = () => new Date(),
@@ -357,6 +370,7 @@ export function createOpsStore(
       if (!requiresLegacySanitization)
         db.prepare('UPDATE schema_version SET version = ?').run(SCHEMA_VERSION);
     }
+    ensureZaloLinkPrincipalColumns(db);
     db.exec(
       'CREATE INDEX IF NOT EXISTS idx_zalo_link_codes_principal_expiry ON zalo_link_codes (principal_id, expires_at)'
     );
@@ -1074,6 +1088,21 @@ export function createOpsStore(
       db.prepare(
         'INSERT INTO login_attempts (username, attempted_at, success) VALUES (?, ?, ?)'
       ).run(input.username, input.attemptedAt, input.success ? 1 : 0);
+    },
+
+    recordInternalProtocolCall(input) {
+      db.prepare(
+        `INSERT INTO internal_protocol_calls (day, route, version, count) VALUES (?, ?, ?, 1)
+         ON CONFLICT (day, route, version) DO UPDATE SET count = count + 1`
+      ).run(input.day, input.route, input.version);
+    },
+
+    readInternalProtocolCalls() {
+      return db
+        .prepare(
+          'SELECT day, route, version, count FROM internal_protocol_calls ORDER BY day, route, version'
+        )
+        .all() as Array<{ day: string; route: string; version: 1 | 2; count: number }>;
     },
 
     createZaloLinkCode(input) {
