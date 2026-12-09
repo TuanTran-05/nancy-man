@@ -38,6 +38,7 @@ describe('promoteLogIssue', () => {
     const result = promoteLogIssue({
       record: record({ requestId: undefined }),
       matchedStructured: match,
+      logFingerprint,
       admittedSelfCount: 0
     });
     expect(result.kind).toBe('envelope');
@@ -47,6 +48,7 @@ describe('promoteLogIssue', () => {
     const result = promoteLogIssue({
       record: record(),
       matchedStructured: { ...match, requestId: 'REQ_01K3ZABCDEF0123456789ABCDF' },
+      logFingerprint,
       admittedSelfCount: 0
     });
     expect(result.kind).toBe('envelope');
