@@ -488,7 +488,7 @@ describe('internal canonical monitoring adapter', () => {
     });
   });
 
-  it('freeze-drain returns the barrier snapshot (fresh state, inflight) to a signed request, unknown without a barrier', async () => {
+  it('freeze-drain returns the barrier snapshot (fresh state, inflight) to a v2-signed request, unknown without a barrier', async () => {
     const value = fixture();
     const barrier = createLinkWriteBarrier({
       readState: async () => ({ state: 'on', since: '2026-12-09T10:00:00.000Z' })
@@ -507,14 +507,20 @@ describe('internal canonical monitoring adapter', () => {
     });
     try {
       const path = '/internal/v1/monitoring/freeze-drain';
+      const cli = () => signedV2({ method: 'GET', path, principal: 'ops_user:edutrack-ops-cli' }).headers;
       await request(withBarrier)
         .get(path)
-        .set(signedRequest({ method: 'GET', path }).headers)
+        .set(cli())
         .expect(200, { state: 'on', since: '2026-12-09T10:00:00.000Z', inflight: 0 });
       await request(without)
         .get(path)
-        .set(signedRequest({ method: 'GET', path }).headers)
+        .set(cli())
         .expect(200, { state: 'unknown', since: null, inflight: 0 });
+      // v2 only: a v1 (man) signature never reaches it
+      await request(withBarrier)
+        .get(path)
+        .set(signedRequest({ method: 'GET', path }).headers)
+        .expect(404);
       await request(withBarrier).get(path).expect(401);
     } finally {
       value.store.getDatabaseForBackup().close();

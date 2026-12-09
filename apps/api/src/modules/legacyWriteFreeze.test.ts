@@ -32,7 +32,7 @@ describe('issue routes under freeze', () => {
       '/issues',
       createIssueRouter({
         authorize: async () => maintainer,
-        inbox: { list: async () => [{ id: 'i' }] },
+        inbox: { list: async () => ({ issues: [{ id: 'i' }] }) },
         workflow: workflow as never,
         admission
       })

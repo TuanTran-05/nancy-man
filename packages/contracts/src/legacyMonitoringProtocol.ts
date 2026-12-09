@@ -7,8 +7,7 @@ export const INTERNAL_MONITORING_PATHS = new Set([
   '/internal/v1/monitoring/incidents/ack',
   '/internal/v1/monitoring/zalo/link',
   '/internal/v1/monitoring/zalo/link-code',
-  '/internal/v1/monitoring/zalo/unlink',
-  '/internal/v1/monitoring/freeze-drain'
+  '/internal/v1/monitoring/zalo/unlink'
 ]);
 
 // Protocol v2 only: monitoring routes that exist for the Platform console (OM-12d/17/19b). v1 (man)

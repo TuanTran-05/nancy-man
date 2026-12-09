@@ -5,7 +5,7 @@ import { Client } from 'pg';
 
 import { getOpsPool } from '../../../../packages/db/src/client.js';
 import { PostgresOpsAuditLedger } from '../modules/audit/postgresAuditLedger.js';
-import { LegacyMonitoringClient } from '../modules/monitoring/legacyMonitoringClient.js';
+import { MonitoringClientV2 } from '../modules/monitoring/legacyMonitoringClient.js';
 import { FileSecretResolver } from '../runtime/fileSecretResolver.js';
 import {
   createVerifierPool,
@@ -42,7 +42,7 @@ export async function buildDefaultFreezeDeps(): Promise<{ deps: FreezeCliDeps; c
   const verifierUrl = verifierReference ? await resolver.resolve(verifierReference) : null;
   const verifierPool = verifierUrl ? createVerifierPool(verifierUrl) : null;
   const hmac = await resolver.resolve(config.legacyMonitoringHmacReference);
-  const monitoring = hmac ? new LegacyMonitoringClient({ secret: hmac }) : null;
+  const monitoring = hmac ? new MonitoringClientV2({ secret: hmac }) : null;
   const runDirectory = freezeRunDirectory(process.env);
 
   const deps: FreezeCliDeps = {
@@ -74,7 +74,7 @@ export async function buildDefaultFreezeDeps(): Promise<{ deps: FreezeCliDeps; c
     },
     readDrain: async () => {
       if (!monitoring) throw new Error('legacy monitoring credential is unavailable');
-      const body = (await monitoring.getFreezeDrain({ userId: 'edutrack-ops-cli', role: 'ops_viewer' })) as Partial<DrainSnapshot>;
+      const body = (await monitoring.getFreezeDrain({ kind: 'ops_user', userId: 'edutrack-ops-cli', sessionId: 'cli' })) as Partial<DrainSnapshot>;
       if (
         (body.state !== 'on' && body.state !== 'off' && body.state !== 'unknown') ||
         typeof body.inflight !== 'number' ||

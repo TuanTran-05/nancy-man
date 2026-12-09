@@ -68,10 +68,6 @@ export class LegacyMonitoringClient {
   }
 
   /** OM-19b: ops-web link-write barrier snapshot used by `edutrack-ops freeze wait-drain`. */
-  async getFreezeDrain(principal: Principal): Promise<unknown> {
-    return this.request('/internal/v1/monitoring/freeze-drain', 'GET', undefined, principal);
-  }
-
   async getZaloLink(principal: Principal): Promise<unknown> {
     return this.request('/internal/v1/monitoring/zalo/link', 'GET', undefined, principal);
   }
@@ -178,6 +174,11 @@ export class MonitoringClientV2 {
       { incidentId: input.incidentId, note: input.note },
       p
     );
+  }
+
+  /** OM-19b: ops-web freeze barrier snapshot read by `edutrack-ops freeze wait-drain` (v2 only). */
+  getFreezeDrain(p: OpsPrincipalRef): Promise<unknown> {
+    return this.request('/internal/v1/monitoring/freeze-drain', 'GET', undefined, p);
   }
 
   getZaloLink(p: OpsPrincipalRef): Promise<unknown> {
