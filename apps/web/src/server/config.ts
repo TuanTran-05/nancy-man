@@ -21,6 +21,8 @@ export interface WebConfig {
   zaloRecipientKey: Buffer;
   zaloTimeoutMs: number;
   zaloLinkTtlSeconds: number;
+  /** OM-17: link codes created before this ISO instant are expired. Unset = no cutover. */
+  zaloLinkCutoverAt?: string;
   legacyMonitoringHmacFile: string;
   telemetry?: ServerTelemetryRuntimeConfig;
   telemetryHmacFile?: string;
@@ -79,6 +81,14 @@ const positiveInteger = (env: Env, name: string, fallback?: number): number => {
   const value = Number(raw);
   if (!Number.isInteger(value) || value <= 0) throw new Error(`${name} must be a positive integer`);
   return value;
+};
+
+const optionalIsoInstant = (env: Env, name: string): string | undefined => {
+  const raw = (env[name] ?? '').trim();
+  if (!raw) return undefined;
+  const parsed = Date.parse(raw);
+  if (!Number.isFinite(parsed)) throw new Error(`${name} must be an ISO-8601 timestamp`);
+  return new Date(parsed).toISOString();
 };
 
 const parseRecipients = (env: Env): string[] => {
@@ -205,6 +215,9 @@ export function loadWebConfig(env: Env = process.env): WebConfig {
     zaloRecipientKey: requiredKey(env, 'OPS_ZALO_RECIPIENT_KEY'),
     zaloTimeoutMs: positiveInteger(env, 'OPS_ALERT_ZALO_TIMEOUT_MS', 10000),
     zaloLinkTtlSeconds: positiveInteger(env, 'OPS_ZALO_LINK_TTL_SECONDS', 600),
+    ...(optionalIsoInstant(env, 'OPS_ZALO_LINK_CUTOVER_AT')
+      ? { zaloLinkCutoverAt: optionalIsoInstant(env, 'OPS_ZALO_LINK_CUTOVER_AT') }
+      : {}),
     legacyMonitoringHmacFile: required(env, 'OPS_LEGACY_MONITORING_HMAC_FILE'),
     telemetry,
     ...(telemetry.enabled ? { telemetryHmacFile: required(env, 'OPS_TELEMETRY_HMAC_FILE') } : {})

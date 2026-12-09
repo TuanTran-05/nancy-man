@@ -391,4 +391,99 @@ describe('internal canonical monitoring adapter', () => {
       }
     });
   });
+
+  describe('POST /internal/v1/monitoring/zalo/principal-mapping (OM-17)', () => {
+    const path = '/internal/v1/monitoring/zalo/principal-mapping';
+    const zaloConfig = {
+      botToken: 'b',
+      webhookSecret: 'w'.repeat(32),
+      linkCodePepper: 'p'.repeat(32),
+      chatHashSecret: 'h'.repeat(32),
+      recipientKey: Buffer.alloc(32, 8),
+      timeoutMs: 5000,
+      linkTtlSeconds: 600
+    };
+    function mappingApp() {
+      const value = fixture();
+      const app = createOpsApp({
+        store: value.store,
+        auth: value.auth,
+        zalo: { store: value.store, auth: value.auth, config: zaloConfig, now: () => value.now },
+        internalMonitoring: { secret: 'adapter-secret', now: () => value.now }
+      });
+      return { ...value, app };
+    }
+    const body = JSON.stringify({ legacyPrincipalId: 'legacy-1', platformAuthUid: 'uid-1' });
+
+    it('writes the mapping for a v2 ops_user principal and audits it with the server-derived approver', async () => {
+      const value = mappingApp();
+      try {
+        await request(value.app)
+          .post(path)
+          .set(signedV2({ method: 'POST', path, body, principal: 'ops_user:cli-1' }).headers)
+          .send(body)
+          .expect(201, { outcome: 'created' });
+        expect(value.store.getPrincipalMapping('legacy-1')).toMatchObject({
+          platformAuthUid: 'uid-1',
+          approvedBy: 'ops_user:cli-1'
+        });
+        expect(value.store.listAuditEvents()).toContainEqual(
+          expect.objectContaining({ action: 'zalo_principal_mapping_created', actorId: 'cli-1' })
+        );
+        await request(value.app)
+          .post(path)
+          .set(signedV2({ method: 'POST', path, body, principal: 'ops_user:cli-1' }).headers)
+          .send(body)
+          .expect(200, { outcome: 'unchanged' });
+        const other = JSON.stringify({ legacyPrincipalId: 'legacy-1', platformAuthUid: 'uid-2' });
+        await request(value.app)
+          .post(path)
+          .set(signedV2({ method: 'POST', path, body: other, principal: 'ops_user:cli-1' }).headers)
+          .send(other)
+          .expect(409);
+      } finally {
+        value.store.getDatabaseForBackup().close();
+        rmSync(value.directory, { recursive: true, force: true });
+      }
+    });
+
+    it('rejects v1, platform_staff principals, non-owner roles and malformed bodies', async () => {
+      const value = mappingApp();
+      try {
+        await request(value.app)
+          .post(path)
+          .set(signedRequest({ method: 'POST', path, body }).headers)
+          .send(body)
+          .expect(404);
+        await request(value.app)
+          .post(path)
+          .set(signedV2({ method: 'POST', path, body, principal: 'platform_staff:uid-9' }).headers)
+          .send(body)
+          .expect(403);
+        await request(value.app)
+          .post(path)
+          .set(
+            signedV2({
+              method: 'POST',
+              path,
+              body,
+              principal: 'ops_user:cli-1',
+              role: 'ops_viewer'
+            }).headers
+          )
+          .send(body)
+          .expect(403);
+        const bad = JSON.stringify({ legacyPrincipalId: '', platformAuthUid: 'uid 1', extra: 1 });
+        await request(value.app)
+          .post(path)
+          .set(signedV2({ method: 'POST', path, body: bad, principal: 'ops_user:cli-1' }).headers)
+          .send(bad)
+          .expect(400);
+        expect(value.store.getPrincipalMapping('legacy-1')).toBeUndefined();
+      } finally {
+        value.store.getDatabaseForBackup().close();
+        rmSync(value.directory, { recursive: true, force: true });
+      }
+    });
+  });
 });

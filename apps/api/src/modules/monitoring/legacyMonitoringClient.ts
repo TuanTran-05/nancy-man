@@ -187,11 +187,26 @@ export class MonitoringClientV2 {
     await this.request('/internal/v1/monitoring/zalo/unlink', 'POST', {}, p);
   }
 
+  /** OM-17: pair a legacy man account with a Platform staff auth uid (ops_user principal only). */
+  async setZaloPrincipalMapping(
+    p: OpsPrincipalRef,
+    input: { legacyPrincipalId: string; platformAuthUid: string }
+  ): Promise<{ outcome: 'created' | 'unchanged' | 'conflict' }> {
+    return (await this.request(
+      '/internal/v1/monitoring/zalo/principal-mapping',
+      'POST',
+      { legacyPrincipalId: input.legacyPrincipalId, platformAuthUid: input.platformAuthUid },
+      p,
+      [409]
+    )) as { outcome: 'created' | 'unchanged' | 'conflict' };
+  }
+
   private async request(
     path: string,
     method: 'GET' | 'POST',
     payload: Record<string, unknown> | undefined,
-    principal: OpsPrincipalRef
+    principal: OpsPrincipalRef,
+    acceptedErrorStatuses: readonly number[] = []
   ): Promise<unknown> {
     const id = principal.kind === 'platform_staff' ? principal.authUid : principal.userId;
     const namespaced = `${principal.kind}:${id}`;
@@ -225,7 +240,8 @@ export class MonitoringClientV2 {
         'X-Ops-Principal-Role': role
       }
     });
-    if (!response.ok) throw new Error('LEGACY_MONITORING_UNAVAILABLE');
+    if (!response.ok && !acceptedErrorStatuses.includes(response.status))
+      throw new Error('LEGACY_MONITORING_UNAVAILABLE');
     if (response.status === 204) return undefined;
     return response.json();
   }

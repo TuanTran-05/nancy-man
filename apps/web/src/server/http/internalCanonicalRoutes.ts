@@ -19,6 +19,8 @@ type InternalPrincipal = {
   userId: string;
   role: LegacyMonitoringRole;
   version: 1 | 2;
+  /** Namespace of a v2 principal (`ops_user` for v1 callers). */
+  ns: 'platform_staff' | 'ops_user';
   /**
    * Account key stored in SQLite audit/ack/zalo rows: the plain id for man (v1) and ops_user
    * callers, `platform_staff:<authUid>` for a Platform staff principal.
@@ -27,6 +29,12 @@ type InternalPrincipal = {
 };
 
 const roleSchema = z.enum(['ops_viewer', 'ops_maintainer', 'ops_owner']);
+const principalMappingSchema = z
+  .object({
+    legacyPrincipalId: z.string().min(1).max(128),
+    platformAuthUid: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u)
+  })
+  .strict();
 const ackSchema = z
   .object({ incidentId: z.string().min(1).max(128), note: z.string().min(1).max(500) })
   .strict();
@@ -136,6 +144,7 @@ export function attachInternalCanonicalRoutes(
       userId,
       role: role.data,
       version,
+      ns: version === 2 && namespaced?.ns === 'platform_staff' ? 'platform_staff' : 'ops_user',
       accountKey:
         version === 2 && namespaced?.ns === 'platform_staff'
           ? `platform_staff:${namespaced.id}`
@@ -246,6 +255,42 @@ export function attachInternalCanonicalRoutes(
     response
       .status(201)
       .json({ code, expiresAt: expiresAt.toISOString(), command: `/link ${code}` });
+  });
+  // v2 only (allowlist). Approved legacy -> Platform staff pairing used by the in-place link handoff
+  // (OM-17). Only ops_user principals (the CLI) may write it; a Platform staff session may not pair itself.
+  router.post('/internal/v1/monitoring/zalo/principal-mapping', async (request, response) => {
+    const principal = await authenticate(request as InternalRequest, response);
+    if (!principal) return;
+    if (principal.version !== 2 || principal.ns !== 'ops_user' || principal.role !== 'ops_owner') {
+      response.status(403).json({ code: 'PRINCIPAL_NOT_ALLOWED' });
+      return;
+    }
+    const parsed = principalMappingSchema.safeParse(request.body);
+    if (!parsed.success) {
+      response.status(400).json({ code: 'INVALID_PRINCIPAL_MAPPING' });
+      return;
+    }
+    const at = now().toISOString();
+    const result = zalo.store.upsertPrincipalMapping({
+      legacyPrincipalId: parsed.data.legacyPrincipalId,
+      platformAuthUid: parsed.data.platformAuthUid,
+      approvedBy: `ops_user:${principal.userId}`,
+      approvedAt: at
+    });
+    if (result.outcome === 'conflict') {
+      response.status(409).json({ outcome: 'conflict' });
+      return;
+    }
+    if (result.outcome === 'created') {
+      zalo.store.recordAuditEvent({
+        actorId: principal.accountKey,
+        action: 'zalo_principal_mapping_created',
+        target: parsed.data.legacyPrincipalId,
+        details: { platformAuthUid: parsed.data.platformAuthUid },
+        occurredAt: at
+      });
+    }
+    response.status(result.outcome === 'created' ? 201 : 200).json({ outcome: result.outcome });
   });
   router.post('/internal/v1/monitoring/zalo/unlink', async (request, response) => {
     const principal = await authenticate(request as InternalRequest, response);

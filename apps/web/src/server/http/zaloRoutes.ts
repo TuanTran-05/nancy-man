@@ -22,6 +22,8 @@ export interface OpsZaloRouteConfig {
   recipientKey: Buffer;
   timeoutMs: number;
   linkTtlSeconds: number;
+  /** OPS_ZALO_LINK_CUTOVER_AT (ISO): link codes created before it are expired (OM-17). */
+  linkCutoverAt?: string;
 }
 
 export interface OpsZaloRouteDependencies {
@@ -177,14 +179,15 @@ export function attachZaloRoutes(
       chatIdHash: hashZaloChatId(message.chat.id, deps.config.chatHashSecret),
       chatIdCiphertext: encryptSecret(message.chat.id, deps.config.recipientKey),
       eventId: message.message_id,
-      now: at
+      now: at,
+      ...(deps.config.linkCutoverAt ? { cutoverAt: deps.config.linkCutoverAt } : {})
     });
     if (result.outcome === 'linked') {
       deps.store.recordAuditEvent({
         actorId: result.accountId,
-        action: 'zalo_linked',
+        action: result.transferredFrom ? 'zalo_link_transferred' : 'zalo_linked',
         target: result.accountId,
-        details: {},
+        details: result.transferredFrom ? { transferredFrom: result.transferredFrom } : {},
         occurredAt: at
       });
       void confirmationSender(
@@ -207,6 +210,18 @@ export function attachZaloRoutes(
         return undefined;
       });
       response.status(200).json({ success: true });
+      return;
+    }
+    if (result.outcome === 'platform_principal_already_linked') {
+      void confirmationSender(
+        {
+          botToken: deps.config.botToken,
+          recipientId: message.chat.id,
+          timeoutMs: deps.config.timeoutMs
+        },
+        'Tài khoản đã có liên kết khác — gỡ liên kết hiện tại trước'
+      ).catch(() => undefined);
+      ignored(response, 'platform_principal_already_linked');
       return;
     }
     if (result.outcome === 'already_processed') {

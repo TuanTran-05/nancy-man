@@ -313,6 +313,211 @@ describe('Ops SQLite store', () => {
       again.getDatabaseForBackup().close();
     });
 
+    describe('OM-17 in-place Zalo link ownership transfer', () => {
+      const T0 = '2026-08-23T00:00:00.000Z';
+      const staff = 'platform_staff:auth-uid-1';
+      const code = (
+        store: ReturnType<typeof makeStore>,
+        hash: string,
+        principalId: string,
+        createdAt = T0
+      ) =>
+        store.createZaloLinkCode({
+          codeHash: hash,
+          principalId,
+          expiresAt: '2026-08-23T01:00:00.000Z',
+          createdAt
+        });
+      const consume = (
+        store: ReturnType<typeof makeStore>,
+        codeHash: string,
+        eventId: string,
+        extra: { cutoverAt?: string } = {}
+      ) =>
+        store.consumeZaloLink({
+          codeHash,
+          chatIdHash: 'chat-hash',
+          chatIdCiphertext: 'ciphertext-from-webhook',
+          eventId,
+          now: '2026-08-23T00:05:00.000Z',
+          ...extra
+        });
+      const seedLegacy = (store: ReturnType<typeof makeStore>) => {
+        code(store, 'legacy-code', 'legacy-1');
+        store.consumeZaloLink({
+          codeHash: 'legacy-code',
+          chatIdHash: 'chat-hash',
+          chatIdCiphertext: 'original-ciphertext',
+          eventId: 'legacy-event',
+          now: '2026-08-23T00:01:00.000Z'
+        });
+      };
+      const rows = (store: ReturnType<typeof makeStore>) =>
+        store
+          .getDatabaseForBackup()
+          .prepare(
+            'SELECT principal_id, principal_ns, chat_id_hash, chat_id_ciphertext, link_generation, disabled_at FROM zalo_links ORDER BY principal_id'
+          )
+          .all();
+      const map = (store: ReturnType<typeof makeStore>, authUid = 'auth-uid-1') =>
+        store.upsertPrincipalMapping({
+          legacyPrincipalId: 'legacy-1',
+          platformAuthUid: authUid,
+          approvedBy: 'ops_user:cli',
+          approvedAt: T0
+        });
+
+      it('transfers ownership in place with mapping', () => {
+        const store = makeStore();
+        seedLegacy(store);
+        expect(map(store)).toEqual({ outcome: 'created' });
+        code(store, 'staff-code', staff);
+        const result = consume(store, 'staff-code', 'staff-event');
+        expect(result).toMatchObject({
+          outcome: 'linked',
+          principalId: staff,
+          transferredFrom: 'legacy-1'
+        });
+        expect(rows(store)).toEqual([
+          {
+            principal_id: staff,
+            principal_ns: 'platform_staff',
+            chat_id_hash: 'chat-hash',
+            chat_id_ciphertext: 'original-ciphertext',
+            link_generation: 2,
+            disabled_at: null
+          }
+        ]);
+        expect(store.getZaloLinkStatus(staff)).toBeDefined();
+        expect(store.getZaloLinkStatus('legacy-1')).toBeUndefined();
+        store.getDatabaseForBackup().close();
+      });
+
+      it('rejects when platform principal already has active row', () => {
+        const store = makeStore();
+        seedLegacy(store);
+        map(store);
+        store
+          .getDatabaseForBackup()
+          .prepare(
+            "INSERT INTO zalo_links (principal_id, chat_id_hash, chat_id_ciphertext, linked_at, last_seen_at, principal_ns) VALUES (?, 'other-chat', 'x', ?, ?, 'platform_staff')"
+          )
+          .run(staff, T0, T0);
+        code(store, 'staff-code', staff);
+        expect(consume(store, 'staff-code', 'staff-event')).toEqual({
+          outcome: 'platform_principal_already_linked'
+        });
+        expect(rows(store)).toHaveLength(2);
+        expect(
+          store
+            .getDatabaseForBackup()
+            .prepare('SELECT consumed_at FROM zalo_link_codes WHERE code_hash = ?')
+            .get('staff-code')
+        ).toEqual({ consumed_at: null });
+        store.getDatabaseForBackup().close();
+      });
+
+      it('rejects when platform principal has disabled row', () => {
+        const store = makeStore();
+        seedLegacy(store);
+        map(store);
+        store
+          .getDatabaseForBackup()
+          .prepare(
+            "INSERT INTO zalo_links (principal_id, chat_id_hash, chat_id_ciphertext, linked_at, last_seen_at, disabled_at, principal_ns) VALUES (?, 'other-chat', 'x', ?, ?, ?, 'platform_staff')"
+          )
+          .run(staff, T0, T0, T0);
+        code(store, 'staff-code', staff);
+        expect(consume(store, 'staff-code', 'staff-event')).toEqual({
+          outcome: 'platform_principal_already_linked'
+        });
+        expect(rows(store).map((row) => (row as { principal_id: string }).principal_id)).toEqual([
+          'legacy-1',
+          staff
+        ]);
+        store.getDatabaseForBackup().close();
+      });
+
+      it('rejects without mapping (unchanged behaviour) and when mapping belongs to another auth uid', () => {
+        const store = makeStore();
+        seedLegacy(store);
+        code(store, 'staff-code', staff);
+        expect(consume(store, 'staff-code', 'e1')).toEqual({ outcome: 'chat_already_linked' });
+        map(store, 'someone-else');
+        code(store, 'staff-code-2', staff);
+        expect(consume(store, 'staff-code-2', 'e2')).toEqual({ outcome: 'chat_already_linked' });
+        expect(rows(store)).toEqual([
+          expect.objectContaining({ principal_id: 'legacy-1', link_generation: 1 })
+        ]);
+        store.getDatabaseForBackup().close();
+      });
+
+      it('concurrent relink serialized (one wins, other rejected)', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'ops-store-om17-'));
+        tempDirs.push(dir);
+        const path = join(dir, 'ops.sqlite');
+        const open = () => createOpsStore(path, () => new Date(T0), recipientKey);
+        const a = open();
+        const b = open();
+        seedLegacy(a);
+        a.upsertPrincipalMapping({
+          legacyPrincipalId: 'legacy-1',
+          platformAuthUid: 'auth-uid-1',
+          approvedBy: 'x',
+          approvedAt: T0
+        });
+        code(a, 'code-a', staff);
+        code(a, 'code-b', 'platform_staff:auth-uid-2');
+        const first = consume(a, 'code-a', 'ev-a');
+        const second = consume(b, 'code-b', 'ev-b');
+        expect(first.outcome).toBe('linked');
+        expect(second.outcome).toBe('chat_already_linked');
+        expect(rows(a)).toEqual([
+          expect.objectContaining({ principal_id: staff, link_generation: 2 })
+        ]);
+        expect(consume(b, 'code-a', 'ev-a2').outcome).toBe('invalid_code');
+        a.getDatabaseForBackup().close();
+        b.getDatabaseForBackup().close();
+      });
+
+      it('pending code created before cutover rejected', () => {
+        const store = makeStore();
+        seedLegacy(store);
+        map(store);
+        code(store, 'old-code', staff, '2026-08-23T00:02:00.000Z');
+        expect(consume(store, 'old-code', 'e1', { cutoverAt: '2026-08-23T00:03:00.000Z' })).toEqual(
+          {
+            outcome: 'invalid_code'
+          }
+        );
+        code(store, 'new-code', staff, '2026-08-23T00:04:00.000Z');
+        expect(
+          consume(store, 'new-code', 'e2', { cutoverAt: '2026-08-23T00:03:00.000Z' }).outcome
+        ).toBe('linked');
+        store.getDatabaseForBackup().close();
+      });
+
+      it('stores and reads principal mapping; one auth uid per legacy id, conflicts reported', () => {
+        const store = makeStore();
+        expect(map(store)).toEqual({ outcome: 'created' });
+        expect(map(store)).toEqual({ outcome: 'unchanged' });
+        expect(map(store, 'auth-uid-2')).toEqual({ outcome: 'conflict' });
+        expect(
+          store.upsertPrincipalMapping({
+            legacyPrincipalId: 'legacy-2',
+            platformAuthUid: 'auth-uid-1',
+            approvedBy: 'x',
+            approvedAt: T0
+          })
+        ).toEqual({ outcome: 'conflict' });
+        expect(store.getPrincipalMapping('legacy-1')).toMatchObject({
+          platformAuthUid: 'auth-uid-1'
+        });
+        expect(store.getPrincipalMapping('nobody')).toBeUndefined();
+        store.getDatabaseForBackup().close();
+      });
+    });
+
     it('counts protocol calls per day/route/version and reads them back', () => {
       const store = makeStore();
       store.recordInternalProtocolCall({

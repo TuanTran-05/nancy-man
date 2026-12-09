@@ -4,6 +4,13 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { schemaSql, SCHEMA_VERSION } from './schema.js';
 import { encryptSecret } from '../security/crypto.js';
+import {
+  getPrincipalMapping,
+  platformAuthUidOf,
+  upsertPrincipalMapping,
+  type PrincipalMappingRecord,
+  type PrincipalMappingUpsertResult
+} from './principalMapping.js';
 import type {
   AlertDelivery,
   DashboardOverview,
@@ -72,10 +79,19 @@ export interface ZaloLinkStatus {
 }
 
 export type ZaloLinkConsumeResult =
-  | { outcome: 'linked'; principalId: string; accountId: string; linkedAt: string }
+  | {
+      outcome: 'linked';
+      principalId: string;
+      accountId: string;
+      linkedAt: string;
+      /** Set when an existing legacy row was handed to a Platform staff principal in place (OM-17). */
+      transferredFrom?: string;
+    }
   | { outcome: 'already_processed' }
   | { outcome: 'invalid_code' }
-  | { outcome: 'chat_already_linked' };
+  | { outcome: 'chat_already_linked' }
+  /** OM-17: the Platform principal already owns a (possibly disabled) row; nothing was changed. */
+  | { outcome: 'platform_principal_already_linked' };
 
 export interface ZaloRecipientRecord {
   recipientHash: string;
@@ -168,7 +184,11 @@ export interface OpsStore {
     chatIdCiphertext: string;
     eventId: string;
     now: string;
+    /** Codes created before this instant are treated as expired (OPS_ZALO_LINK_CUTOVER_AT). */
+    cutoverAt?: string;
   }): ZaloLinkConsumeResult;
+  upsertPrincipalMapping(input: PrincipalMappingRecord): PrincipalMappingUpsertResult;
+  getPrincipalMapping(legacyPrincipalId: string): PrincipalMappingRecord | undefined;
   disableZaloLink(principalId: string, disabledAt: string): void;
   listActiveZaloRecipients(): ZaloRecipientRecord[];
   getDatabaseForBackup(): SqliteDatabase;
@@ -1130,32 +1150,77 @@ export function createOpsStore(
         }
         const code = db
           .prepare(
-            'SELECT principal_id, expires_at, consumed_at FROM zalo_link_codes WHERE code_hash = ?'
+            'SELECT principal_id, expires_at, created_at, consumed_at FROM zalo_link_codes WHERE code_hash = ?'
           )
           .get(input.codeHash) as
-          | { principal_id: string; expires_at: string; consumed_at: string | null }
+          | {
+              principal_id: string;
+              expires_at: string;
+              created_at: string;
+              consumed_at: string | null;
+            }
           | undefined;
         if (!code || code.consumed_at || Date.parse(code.expires_at) <= Date.parse(input.now)) {
           return { outcome: 'invalid_code' };
         }
+        if (input.cutoverAt && !(Date.parse(code.created_at) >= Date.parse(input.cutoverAt))) {
+          return { outcome: 'invalid_code' };
+        }
         const existingClaim = db
           .prepare(
-            'SELECT principal_id FROM zalo_links WHERE chat_id_hash = ? AND disabled_at IS NULL'
+            'SELECT principal_id, principal_ns FROM zalo_links WHERE chat_id_hash = ? AND disabled_at IS NULL'
           )
-          .get(input.chatIdHash) as { principal_id: string } | undefined;
+          .get(input.chatIdHash) as { principal_id: string; principal_ns: string } | undefined;
         if (existingClaim && existingClaim.principal_id !== code.principal_id) {
-          return { outcome: 'chat_already_linked' };
+          // OM-17: a Platform staff code may take over the legacy row of the paired man account.
+          const authUid = platformAuthUidOf(code.principal_id);
+          const mapping =
+            authUid !== null && existingClaim.principal_ns === 'ops_user'
+              ? getPrincipalMapping(db, existingClaim.principal_id)
+              : undefined;
+          if (!mapping || mapping.platformAuthUid !== authUid) {
+            return { outcome: 'chat_already_linked' };
+          }
+          if (db.prepare('SELECT 1 FROM zalo_links WHERE principal_id = ?').get(code.principal_id)) {
+            return { outcome: 'platform_principal_already_linked' };
+          }
+          db.prepare(
+            `UPDATE zalo_links
+             SET principal_id = ?, principal_ns = 'platform_staff', link_generation = link_generation + 1, last_seen_at = ?
+             WHERE principal_id = ? AND disabled_at IS NULL`
+          ).run(code.principal_id, input.now, existingClaim.principal_id);
+          db.prepare('UPDATE zalo_link_codes SET consumed_at = ? WHERE code_hash = ?').run(
+            input.now,
+            input.codeHash
+          );
+          db.prepare(
+            'INSERT INTO zalo_webhook_events (event_id, principal_id, created_at) VALUES (?, ?, ?)'
+          ).run(input.eventId, code.principal_id, input.now);
+          return {
+            outcome: 'linked',
+            principalId: code.principal_id,
+            accountId: code.principal_id,
+            linkedAt: input.now,
+            transferredFrom: existingClaim.principal_id
+          };
         }
         db.prepare(
-          `INSERT INTO zalo_links (principal_id, chat_id_hash, chat_id_ciphertext, linked_at, last_seen_at, disabled_at)
-           VALUES (?, ?, ?, ?, ?, NULL)
+          `INSERT INTO zalo_links (principal_id, chat_id_hash, chat_id_ciphertext, linked_at, last_seen_at, disabled_at, principal_ns)
+           VALUES (?, ?, ?, ?, ?, NULL, ?)
            ON CONFLICT(principal_id) DO UPDATE SET
              chat_id_hash = excluded.chat_id_hash,
              chat_id_ciphertext = excluded.chat_id_ciphertext,
              linked_at = excluded.linked_at,
              last_seen_at = excluded.last_seen_at,
              disabled_at = NULL`
-        ).run(code.principal_id, input.chatIdHash, input.chatIdCiphertext, input.now, input.now);
+        ).run(
+          code.principal_id,
+          input.chatIdHash,
+          input.chatIdCiphertext,
+          input.now,
+          input.now,
+          platformAuthUidOf(code.principal_id) === null ? 'ops_user' : 'platform_staff'
+        );
         db.prepare('UPDATE zalo_link_codes SET consumed_at = ? WHERE code_hash = ?').run(
           input.now,
           input.codeHash
@@ -1170,7 +1235,17 @@ export function createOpsStore(
           linkedAt: input.now
         };
       });
-      return transaction();
+      // BEGIN IMMEDIATE: the read-check-write of an ownership transfer must not interleave with
+      // another writer (second webhook / second process) on the same database file.
+      return transaction.immediate();
+    },
+
+    upsertPrincipalMapping(input) {
+      return upsertPrincipalMapping(db, input);
+    },
+
+    getPrincipalMapping(legacyPrincipalId) {
+      return getPrincipalMapping(db, legacyPrincipalId);
     },
 
     disableZaloLink(principalId, disabledAt) {

@@ -132,6 +132,14 @@ CREATE TABLE IF NOT EXISTS zalo_links (
   principal_ns TEXT NOT NULL DEFAULT 'ops_user'
 );
 
+-- OM-17: approved legacy (man ops_user) -> Platform staff identity pairing for in-place Zalo link transfer.
+CREATE TABLE IF NOT EXISTS principal_mapping (
+  legacy_principal_id TEXT PRIMARY KEY,
+  platform_auth_uid TEXT NOT NULL UNIQUE,
+  approved_by TEXT,
+  approved_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS zalo_webhook_events (
   event_id TEXT PRIMARY KEY,
   principal_id TEXT NOT NULL,

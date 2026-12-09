@@ -105,6 +105,38 @@ describe('LegacyMonitoringClient', () => {
       expect(JSON.parse(String(init?.body))).toEqual({ incidentId: 'inc-1', note: 'Đã kiểm tra' });
     });
 
+    it('setZaloPrincipalMapping posts the mapping as ops_user and surfaces 409 as a conflict outcome', async () => {
+      const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+      const fetchImpl = vi.fn(async (input: string | URL, init?: RequestInit) => {
+        calls.push({ url: String(input), init });
+        return new Response(
+          JSON.stringify({ outcome: calls.length === 1 ? 'created' : 'conflict' }),
+          {
+            status: calls.length === 1 ? 201 : 409
+          }
+        );
+      });
+      const client = new MonitoringClientV2({
+        secret: 'adapter-secret',
+        fetchImpl,
+        nonce: () => 'nonce-0123456789abcdef'
+      });
+      const input = { legacyPrincipalId: 'legacy-1', platformAuthUid: 'uid-1' };
+      await expect(client.setZaloPrincipalMapping(opsUser, input)).resolves.toEqual({
+        outcome: 'created'
+      });
+      await expect(client.setZaloPrincipalMapping(opsUser, input)).resolves.toEqual({
+        outcome: 'conflict'
+      });
+      expect(calls[0]!.url).toBe(
+        'http://127.0.0.1:3101/internal/v1/monitoring/zalo/principal-mapping'
+      );
+      expect(JSON.parse(String(calls[0]!.init?.body))).toEqual(input);
+      expect(new Headers(calls[0]!.init?.headers).get('x-ops-principal')).toBe(
+        `ops_user:${opsUser.userId}`
+      );
+    });
+
     it('covers every method with the right route and an ops_user principal', async () => {
       const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
       const client = clientWith(calls);
