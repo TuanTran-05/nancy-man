@@ -385,7 +385,12 @@ export function createOpsApiRuntime(input: {
   const ingest = { browser, server, browserCorsOrigins: input.config.browserCorsOrigins };
   return {
     // Dedicated ingest-only listener (3102): same services as the legacy app, no other route.
-    ingestApp: createIngestOnlyApi({ ingest, releases }),
+    ingestApp: createIngestOnlyApi({
+      ingest,
+      releases,
+      ...(input.telemetry ? { telemetry: input.telemetry } : {}),
+      trustedProxy: 'loopback'
+    }),
     app: createOpsApi({
       ingest,
       ...(input.telemetry ? { telemetry: input.telemetry } : {}),
