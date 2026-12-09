@@ -4,6 +4,13 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { schemaSql, SCHEMA_VERSION } from './schema.js';
 import { encryptSecret } from '../security/crypto.js';
+import {
+  getPrincipalMapping,
+  platformAuthUidOf,
+  upsertPrincipalMapping,
+  type PrincipalMappingRecord,
+  type PrincipalMappingUpsertResult
+} from './principalMapping.js';
 import type {
   AlertDelivery,
   DashboardOverview,
@@ -72,10 +79,19 @@ export interface ZaloLinkStatus {
 }
 
 export type ZaloLinkConsumeResult =
-  | { outcome: 'linked'; principalId: string; accountId: string; linkedAt: string }
+  | {
+      outcome: 'linked';
+      principalId: string;
+      accountId: string;
+      linkedAt: string;
+      /** Set when an existing legacy row was handed to a Platform staff principal in place (OM-17). */
+      transferredFrom?: string;
+    }
   | { outcome: 'already_processed' }
   | { outcome: 'invalid_code' }
-  | { outcome: 'chat_already_linked' };
+  | { outcome: 'chat_already_linked' }
+  /** OM-17: the Platform principal already owns a (possibly disabled) row; nothing was changed. */
+  | { outcome: 'platform_principal_already_linked' };
 
 export interface ZaloRecipientRecord {
   recipientHash: string;
@@ -157,6 +173,9 @@ export interface OpsStore {
     createdAt: string;
   }): void;
   getZaloLinkStatus(principalId: string): ZaloLinkStatus | undefined;
+  /** Increments the per-day/route/protocol-version counter (receiver, after signature verified). */
+  recordInternalProtocolCall(input: { day: string; route: string; version: 1 | 2 }): void;
+  readInternalProtocolCalls(): Array<{ day: string; route: string; version: 1 | 2; count: number }>;
   consumeZaloLink(input: {
     codeHash: string;
     principalId?: string;
@@ -165,7 +184,11 @@ export interface OpsStore {
     chatIdCiphertext: string;
     eventId: string;
     now: string;
+    /** Codes created before this instant are treated as expired (OPS_ZALO_LINK_CUTOVER_AT). */
+    cutoverAt?: string;
   }): ZaloLinkConsumeResult;
+  upsertPrincipalMapping(input: PrincipalMappingRecord): PrincipalMappingUpsertResult;
+  getPrincipalMapping(legacyPrincipalId: string): PrincipalMappingRecord | undefined;
   disableZaloLink(principalId: string, disabledAt: string): void;
   listActiveZaloRecipients(): ZaloRecipientRecord[];
   getDatabaseForBackup(): SqliteDatabase;
@@ -241,7 +264,7 @@ function migrateDeliveryRecipients(
   if (legacyRows.length > 0 && !recipientKey)
     throw new Error('OPS_ZALO_RECIPIENT_KEY is required to migrate legacy alert deliveries');
 
-  db.exec('ALTER TABLE alert_deliveries RENAME TO alert_deliveries_v2');
+  db.exec('ALTER TABLE alert_deliveries RENAME TO alert_deliveries_pre_v3');
   db.exec(`
     CREATE TABLE alert_deliveries (
       id TEXT PRIMARY KEY,
@@ -273,7 +296,7 @@ function migrateDeliveryRecipients(
       row.last_error_code,
       row.created_at
     );
-  db.exec('DROP TABLE alert_deliveries_v2');
+  db.exec('DROP TABLE alert_deliveries_pre_v3');
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_deliveries_due ON alert_deliveries (state, next_attempt_at)'
   );
@@ -324,6 +347,16 @@ function migrateZaloPrincipals(db: SqliteDatabase, fromVersion: number): boolean
   return true;
 }
 
+// OM-18: namespaced principal columns on zalo_links (existing rows are man ops_user links, generation 1).
+// Idempotent, so it covers fresh, v4 and just-migrated databases without a schema version bump.
+function ensureZaloLinkPrincipalColumns(db: SqliteDatabase): void {
+  const columns = db.prepare('PRAGMA table_info(zalo_links)').all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === 'link_generation'))
+    db.exec('ALTER TABLE zalo_links ADD COLUMN link_generation INTEGER NOT NULL DEFAULT 1');
+  if (!columns.some((column) => column.name === 'principal_ns'))
+    db.exec("ALTER TABLE zalo_links ADD COLUMN principal_ns TEXT NOT NULL DEFAULT 'ops_user'");
+}
+
 export function createOpsStore(
   path: string,
   now: () => Date = () => new Date(),
@@ -357,6 +390,7 @@ export function createOpsStore(
       if (!requiresLegacySanitization)
         db.prepare('UPDATE schema_version SET version = ?').run(SCHEMA_VERSION);
     }
+    ensureZaloLinkPrincipalColumns(db);
     db.exec(
       'CREATE INDEX IF NOT EXISTS idx_zalo_link_codes_principal_expiry ON zalo_link_codes (principal_id, expires_at)'
     );
@@ -1076,6 +1110,21 @@ export function createOpsStore(
       ).run(input.username, input.attemptedAt, input.success ? 1 : 0);
     },
 
+    recordInternalProtocolCall(input) {
+      db.prepare(
+        `INSERT INTO internal_protocol_calls (day, route, version, count) VALUES (?, ?, ?, 1)
+         ON CONFLICT (day, route, version) DO UPDATE SET count = count + 1`
+      ).run(input.day, input.route, input.version);
+    },
+
+    readInternalProtocolCalls() {
+      return db
+        .prepare(
+          'SELECT day, route, version, count FROM internal_protocol_calls ORDER BY day, route, version'
+        )
+        .all() as Array<{ day: string; route: string; version: 1 | 2; count: number }>;
+    },
+
     createZaloLinkCode(input) {
       const principalId = input.principalId ?? input.accountId;
       if (!principalId) throw new Error('Zalo principal is required');
@@ -1101,32 +1150,77 @@ export function createOpsStore(
         }
         const code = db
           .prepare(
-            'SELECT principal_id, expires_at, consumed_at FROM zalo_link_codes WHERE code_hash = ?'
+            'SELECT principal_id, expires_at, created_at, consumed_at FROM zalo_link_codes WHERE code_hash = ?'
           )
           .get(input.codeHash) as
-          | { principal_id: string; expires_at: string; consumed_at: string | null }
+          | {
+              principal_id: string;
+              expires_at: string;
+              created_at: string;
+              consumed_at: string | null;
+            }
           | undefined;
         if (!code || code.consumed_at || Date.parse(code.expires_at) <= Date.parse(input.now)) {
           return { outcome: 'invalid_code' };
         }
+        if (input.cutoverAt && !(Date.parse(code.created_at) >= Date.parse(input.cutoverAt))) {
+          return { outcome: 'invalid_code' };
+        }
         const existingClaim = db
           .prepare(
-            'SELECT principal_id FROM zalo_links WHERE chat_id_hash = ? AND disabled_at IS NULL'
+            'SELECT principal_id, principal_ns FROM zalo_links WHERE chat_id_hash = ? AND disabled_at IS NULL'
           )
-          .get(input.chatIdHash) as { principal_id: string } | undefined;
+          .get(input.chatIdHash) as { principal_id: string; principal_ns: string } | undefined;
         if (existingClaim && existingClaim.principal_id !== code.principal_id) {
-          return { outcome: 'chat_already_linked' };
+          // OM-17: a Platform staff code may take over the legacy row of the paired man account.
+          const authUid = platformAuthUidOf(code.principal_id);
+          const mapping =
+            authUid !== null && existingClaim.principal_ns === 'ops_user'
+              ? getPrincipalMapping(db, existingClaim.principal_id)
+              : undefined;
+          if (!mapping || mapping.platformAuthUid !== authUid) {
+            return { outcome: 'chat_already_linked' };
+          }
+          if (db.prepare('SELECT 1 FROM zalo_links WHERE principal_id = ?').get(code.principal_id)) {
+            return { outcome: 'platform_principal_already_linked' };
+          }
+          db.prepare(
+            `UPDATE zalo_links
+             SET principal_id = ?, principal_ns = 'platform_staff', link_generation = link_generation + 1, last_seen_at = ?
+             WHERE principal_id = ? AND disabled_at IS NULL`
+          ).run(code.principal_id, input.now, existingClaim.principal_id);
+          db.prepare('UPDATE zalo_link_codes SET consumed_at = ? WHERE code_hash = ?').run(
+            input.now,
+            input.codeHash
+          );
+          db.prepare(
+            'INSERT INTO zalo_webhook_events (event_id, principal_id, created_at) VALUES (?, ?, ?)'
+          ).run(input.eventId, code.principal_id, input.now);
+          return {
+            outcome: 'linked',
+            principalId: code.principal_id,
+            accountId: code.principal_id,
+            linkedAt: input.now,
+            transferredFrom: existingClaim.principal_id
+          };
         }
         db.prepare(
-          `INSERT INTO zalo_links (principal_id, chat_id_hash, chat_id_ciphertext, linked_at, last_seen_at, disabled_at)
-           VALUES (?, ?, ?, ?, ?, NULL)
+          `INSERT INTO zalo_links (principal_id, chat_id_hash, chat_id_ciphertext, linked_at, last_seen_at, disabled_at, principal_ns)
+           VALUES (?, ?, ?, ?, ?, NULL, ?)
            ON CONFLICT(principal_id) DO UPDATE SET
              chat_id_hash = excluded.chat_id_hash,
              chat_id_ciphertext = excluded.chat_id_ciphertext,
              linked_at = excluded.linked_at,
              last_seen_at = excluded.last_seen_at,
              disabled_at = NULL`
-        ).run(code.principal_id, input.chatIdHash, input.chatIdCiphertext, input.now, input.now);
+        ).run(
+          code.principal_id,
+          input.chatIdHash,
+          input.chatIdCiphertext,
+          input.now,
+          input.now,
+          platformAuthUidOf(code.principal_id) === null ? 'ops_user' : 'platform_staff'
+        );
         db.prepare('UPDATE zalo_link_codes SET consumed_at = ? WHERE code_hash = ?').run(
           input.now,
           input.codeHash
@@ -1141,7 +1235,17 @@ export function createOpsStore(
           linkedAt: input.now
         };
       });
-      return transaction();
+      // BEGIN IMMEDIATE: the read-check-write of an ownership transfer must not interleave with
+      // another writer (second webhook / second process) on the same database file.
+      return transaction.immediate();
+    },
+
+    upsertPrincipalMapping(input) {
+      return upsertPrincipalMapping(db, input);
+    },
+
+    getPrincipalMapping(legacyPrincipalId) {
+      return getPrincipalMapping(db, legacyPrincipalId);
     },
 
     disableZaloLink(principalId, disabledAt) {

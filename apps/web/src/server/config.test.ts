@@ -36,6 +36,17 @@ describe('ops configuration', () => {
   it('rejects a public web listener', () =>
     expect(() => loadWebConfig({ ...base, OPS_LISTEN_HOST: '0.0.0.0' })).toThrow('127.0.0.1'));
 
+  it('parses OPS_ZALO_LINK_CUTOVER_AT as an ISO instant (OM-17) and rejects garbage', () => {
+    expect(loadWebConfig(base).zaloLinkCutoverAt).toBeUndefined();
+    expect(
+      loadWebConfig({ ...base, OPS_ZALO_LINK_CUTOVER_AT: '2026-11-20T03:00:00+07:00' })
+        .zaloLinkCutoverAt
+    ).toBe('2026-11-19T20:00:00.000Z');
+    expect(() => loadWebConfig({ ...base, OPS_ZALO_LINK_CUTOVER_AT: 'tomorrow' })).toThrow(
+      'OPS_ZALO_LINK_CUTOVER_AT'
+    );
+  });
+
   it('accepts a valid web config with a 32-byte key', () => {
     expect(loadWebConfig(base)).toMatchObject({ dbPath: ':memory:', port: 3101 });
   });

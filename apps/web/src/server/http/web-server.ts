@@ -88,7 +88,8 @@ export function startWebServer() {
           chatHashSecret: config.zaloChatHashSecret,
           recipientKey: config.zaloRecipientKey,
           timeoutMs: config.zaloTimeoutMs,
-          linkTtlSeconds: config.zaloLinkTtlSeconds
+          linkTtlSeconds: config.zaloLinkTtlSeconds,
+          ...(config.zaloLinkCutoverAt ? { linkCutoverAt: config.zaloLinkCutoverAt } : {})
         }
       },
       internalMonitoring: { secret: legacyMonitoringHmac },
