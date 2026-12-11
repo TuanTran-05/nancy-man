@@ -3,6 +3,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { Secret, TOTP } from 'otpauth';
 
 const envelopeVersion = 'v1';
+const totpPeriodMs = 30_000;
 
 function assertKey(encryptionKey: Buffer): void {
   if (encryptionKey.length !== 32) {
@@ -55,14 +56,31 @@ export function decryptTotpSecret(encryptedSecret: string, encryptionKey: Buffer
   ]).toString('utf8');
 }
 
+/** Returns the matched Unix TOTP step (30 seconds) so callers can reject cross-session replays. */
+export function matchTotpTimeStep(input: {
+  encryptedSecret: string;
+  encryptionKey: Buffer;
+  token: string;
+  now: Date;
+}): number | null {
+  const timestamp = input.now.getTime();
+  if (!Number.isFinite(timestamp)) return null;
+  const secret = decryptTotpSecret(input.encryptedSecret, input.encryptionKey);
+  const totp = new TOTP({ secret, algorithm: 'SHA1', digits: 6, period: 30 });
+  const delta = totp.validate({ token: input.token, timestamp, window: 1 });
+  return delta === null ? null : Math.floor(timestamp / totpPeriodMs) + delta;
+}
+
 export function verifyTotp(input: {
   encryptedSecret: string;
   encryptionKey: Buffer;
   token: string;
   timestamp?: number;
 }): boolean {
-  const secret = decryptTotpSecret(input.encryptedSecret, input.encryptionKey);
-  const totp = new TOTP({ secret, algorithm: 'SHA1', digits: 6, period: 30 });
-
-  return totp.validate({ token: input.token, timestamp: input.timestamp, window: 1 }) !== null;
+  return matchTotpTimeStep({
+    encryptedSecret: input.encryptedSecret,
+    encryptionKey: input.encryptionKey,
+    token: input.token,
+    now: new Date(input.timestamp ?? Date.now())
+  }) !== null;
 }

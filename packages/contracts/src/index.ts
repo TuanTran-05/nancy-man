@@ -9,3 +9,4 @@ export * from './workerProtocol.js';
 export * from './legacyMonitoringProtocol.js';
 export * from './opsPrincipal.js';
 export * from './opsLogs.js';
+export * from './platformOpsGrants.js';
