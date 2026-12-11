@@ -7,7 +7,10 @@ export default defineConfig({
       'apps/api/src/modules/database/databaseAudit.integration.test.ts',
       'apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts',
       'apps/api/src/modules/logs/logBatchPostgres.integration.test.ts',
-      'apps/api/src/modules/issues/postgresIssueInbox.postgres.test.ts'
+      'packages/db/src/opsSchemaAdmissionPostgres.integration.test.ts',
+      'apps/processor/src/jobs/errorBackfillPostgres.integration.test.ts',
+      'apps/processor/src/jobs/errorCutoverParityPostgres.integration.test.ts',
+      'apps/processor/src/jobs/errorSchemaCutoverPostgres.integration.test.ts'
     ],
     fileParallelism: false,
     testTimeout: 60_000,

@@ -172,9 +172,24 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     checksum: 'f165262d2cc886f717d4e415c41ba2d1856ba371e00bb858764901731d4ec351'
   },
   {
-    id: '0032_ops_log_issue_links',
-    fileName: '0032_ops_log_issue_links.sql',
-    checksum: '81cf94a6a0d4918f888c9a5f1476b7f6485d0825b8e27a84fcd3b696a1743259'
+    id: '0032_ops_schema_admission',
+    fileName: '0032_ops_schema_admission.sql',
+    checksum: 'ca792ea66f887395c03be0901e391a0f8ed782f7f538788db140507bb8fbe711'
+  },
+  {
+    id: '0033_ops_error_daily_expand',
+    fileName: '0033_ops_error_daily_expand.sql',
+    checksum: 'afd10c58428280ba20932a84e1bf394b189df1f2af83bf7d277d0bc7429dd5cb'
+  },
+  {
+    id: '0034_ops_error_daily_dependencies',
+    fileName: '0034_ops_error_daily_dependencies.sql',
+    checksum: '8d2c914e7dc73159dbb0c9c3106c28cf68fdb0d351845284fb4a4ea360e243aa'
+  },
+  {
+    id: '0035_ops_alert_sender',
+    fileName: '0035_ops_alert_sender.sql',
+    checksum: 'bdeff74d0ccd1e6dbf4d3d9f61a3154773ea254bc9d01da3fd6608198f482598'
   }
 ];
 
