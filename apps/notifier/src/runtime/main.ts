@@ -3,6 +3,10 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { getOpsPool } from '../../../../packages/db/src/client.js';
+import {
+  withCurrentOpsAdmission,
+  withOpsAdmission
+} from '../../../../packages/db/src/opsSchemaAdmission.js';
 
 import { FileSecretResolver } from '../../../api/src/runtime/fileSecretResolver.js';
 import { createPoolDatabase } from '../../../api/src/runtime/poolDatabase.js';
@@ -82,9 +86,9 @@ export async function startOpsNotifier(
     const runtimePool = pool;
     const database = createPoolDatabase(runtimePool);
     await database.query('SELECT 1');
-    const scheduler = new PostgresAlertScheduler({
+    const generation = await withCurrentOpsAdmission({
       database,
-      outbox: new PostgresAlertOutbox(database)
+      work: async (_transaction, current) => current
     });
     const partitionScheduler = new PostgresMetricDedupPartitionScheduler({
       database,
@@ -100,7 +104,16 @@ export async function startOpsNotifier(
       while (!stopping) {
         const now = new Date();
         await partitionScheduler.schedule(now);
-        await scheduler.schedule(now);
+        await withOpsAdmission({
+          database,
+          schemaVersion: generation.schemaVersion,
+          epoch: generation.epoch,
+          work: async (transaction) =>
+            new PostgresAlertScheduler({
+              database: transaction,
+              outbox: new PostgresAlertOutbox(transaction)
+            }).schedule(now)
+        });
         if (!stopping) await wait(pollIntervalMs);
       }
     })();

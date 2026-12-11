@@ -1,6 +1,10 @@
 import { realtimeMetricsBucketStartEpochMs } from './realtimeMetricsSummary.js';
-import { realtimeMetricCounterFields, realtimeMetricHistogramFields } from './realtimeMetricsSqlFields.js';
+import {
+  realtimeMetricCounterFields,
+  realtimeMetricHistogramFields
+} from './realtimeMetricsSqlFields.js';
 import type { MetricsSummaryIngestRecord } from './browserIngest.js';
+import { withCurrentOpsAdmission } from '../../../../../packages/db/src/opsSchemaAdmission.js';
 
 type QueryDatabase = {
   query: <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
@@ -167,9 +171,11 @@ export class PostgresIngestStore {
   }
 
   async insertRaw(record: PersistedRawIngestRecord): Promise<{ duplicate: boolean }> {
-    return this.database.transaction(async (database) => {
-      const accepted = await database.query<ExistingIdempotency>(
-        `
+    return withCurrentOpsAdmission({
+      database: this.database,
+      work: async (database, generation) => {
+        const accepted = await database.query<ExistingIdempotency>(
+          `
           INSERT INTO ingest_idempotency (
             ingest_client_id,
             idempotency_key,
@@ -179,78 +185,95 @@ export class PostgresIngestStore {
           ON CONFLICT (ingest_client_id, idempotency_key) DO NOTHING
           RETURNING event_id AS "eventId", payload_hash AS "payloadHash"
         `,
-        [record.ingestClientId, record.idempotencyKey, record.eventId, record.payloadHash]
-      );
+          [record.ingestClientId, record.idempotencyKey, record.eventId, record.payloadHash]
+        );
 
-      if (!accepted.rows[0]) {
-        const existing = await database.query<ExistingIdempotency>(
-          `
+        if (!accepted.rows[0]) {
+          const existing = await database.query<ExistingIdempotency>(
+            `
             SELECT event_id AS "eventId", payload_hash AS "payloadHash"
             FROM ingest_idempotency
             WHERE ingest_client_id = $1 AND idempotency_key = $2
             FOR KEY SHARE
           `,
-          [record.ingestClientId, record.idempotencyKey]
-        );
-        const previous = existing.rows[0];
-        if (
-          !previous ||
-          previous.eventId !== record.eventId ||
-          previous.payloadHash !== record.payloadHash
-        ) {
-          throw new IngestIdempotencyConflictError();
+            [record.ingestClientId, record.idempotencyKey]
+          );
+          const previous = existing.rows[0];
+          if (
+            !previous ||
+            previous.eventId !== record.eventId ||
+            previous.payloadHash !== record.payloadHash
+          ) {
+            throw new IngestIdempotencyConflictError();
+          }
+          return { duplicate: true };
         }
-        return { duplicate: true };
-      }
 
-      await database.query(
-        `
-          INSERT INTO ingest_envelopes (
-            id,
-            received_at,
-            ingest_client_id,
-            idempotency_key,
-            event_id,
-            source,
-            request_id,
-            trace_id,
-            payload,
-            payload_hash,
-            redacted
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)
-        `,
-        [
-          record.id,
-          record.receivedAt,
-          record.ingestClientId,
-          record.idempotencyKey,
-          record.eventId,
-          record.source,
-          record.requestId ?? null,
-          record.traceId ?? null,
-          JSON.stringify(record.payload),
-          record.payloadHash,
-          record.redacted
-        ]
-      );
-      await database.query(
-        `
-          INSERT INTO ingest_processing (
-            envelope_id,
-            envelope_received_at,
-            received_at
-          ) VALUES ($1, $2, $3)
-        `,
-        [record.id, record.receivedAt, record.receivedAt]
-      );
-      return { duplicate: false };
+        if (generation.schemaVersion === 1) {
+          await database.query(
+            `
+            INSERT INTO ingest_envelopes (
+              id, received_at, ingest_client_id, idempotency_key, event_id, source,
+              request_id, trace_id, payload, payload_hash, redacted
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)
+          `,
+            [
+              record.id,
+              record.receivedAt,
+              record.ingestClientId,
+              record.idempotencyKey,
+              record.eventId,
+              record.source,
+              record.requestId ?? null,
+              record.traceId ?? null,
+              JSON.stringify(record.payload),
+              record.payloadHash,
+              record.redacted
+            ]
+          );
+          await database.query(
+            `INSERT INTO ingest_processing (envelope_id, envelope_received_at, received_at)
+           VALUES ($1, $2, $3)`,
+            [record.id, record.receivedAt, record.receivedAt]
+          );
+        } else {
+          await database.query(
+            `
+            INSERT INTO ingest_envelopes_v2 (
+              id, received_at, first_indexed_at, ingest_client_id, idempotency_key, event_id,
+              source, request_id, trace_id, payload, payload_hash, redacted
+            ) VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)
+          `,
+            [
+              record.id,
+              record.receivedAt,
+              record.ingestClientId,
+              record.idempotencyKey,
+              record.eventId,
+              record.source,
+              record.requestId ?? null,
+              record.traceId ?? null,
+              JSON.stringify(record.payload),
+              record.payloadHash,
+              record.redacted
+            ]
+          );
+          await database.query(
+            `INSERT INTO ingest_processing_v2 (
+             envelope_id, envelope_first_indexed_at, received_at
+           ) VALUES ($1, $2, $3)`,
+            [record.id, record.receivedAt, record.receivedAt]
+          );
+        }
+        return { duplicate: false };
+      }
     });
   }
 
-  async insertMetricsSummary(
-    record: MetricsSummaryIngestRecord
-  ): Promise<{ duplicate: boolean }> {
-    const bucketStartEpochMs = realtimeMetricsBucketStartEpochMs(record.summary.summary.bucketStart);
+  async insertMetricsSummary(record: MetricsSummaryIngestRecord): Promise<{ duplicate: boolean }> {
+    const bucketStartEpochMs = realtimeMetricsBucketStartEpochMs(
+      record.summary.summary.bucketStart
+    );
     if (bucketStartEpochMs === null) {
       throw new Error('Invalid realtime metrics bucket start');
     }
@@ -272,12 +295,14 @@ export class PostgresIngestStore {
     const additiveColumns = [
       'sample_reports',
       ...realtimeMetricCounterFields.map(({ column }) => column),
-      ...realtimeMetricHistogramFields.flatMap(({ column: prefix }) => [`${prefix}_count`, `${prefix}_sum_ms`])
+      ...realtimeMetricHistogramFields.flatMap(({ column: prefix }) => [
+        `${prefix}_count`,
+        `${prefix}_sum_ms`
+      ])
     ];
     const updateColumns = [
       ...additiveColumns.map(
-        (column) =>
-          `${column} = realtime_browser_metric_buckets.${column} + EXCLUDED.${column}`
+        (column) => `${column} = realtime_browser_metric_buckets.${column} + EXCLUDED.${column}`
       ),
       ...realtimeMetricHistogramFields.flatMap(({ column: prefix }) => [
         `${prefix}_max_ms = GREATEST(realtime_browser_metric_buckets.${prefix}_max_ms, EXCLUDED.${prefix}_max_ms)`,
@@ -299,8 +324,10 @@ export class PostgresIngestStore {
     ];
     const placeholders = values.map((_, index) => `$${index + 1}`);
 
-    return this.database.transaction(async (database) => {
-      const dedupInsert = `
+    return withCurrentOpsAdmission({
+      database: this.database,
+      work: async (database) => {
+        const dedupInsert = `
           INSERT INTO realtime_metric_ingest_dedup (
             bucket_date,
             ingest_client_id,
@@ -311,38 +338,37 @@ export class PostgresIngestStore {
           ON CONFLICT (bucket_date, ingest_client_id, idempotency_key) DO NOTHING
           RETURNING payload_hash AS "payloadHash"
         `;
-      const dedupInsertParameters = [
-        bucketDate,
-        record.ingestClientId,
-        record.idempotencyKey,
-        record.payloadHash,
-        record.receivedAt
-      ];
-      const partitionSavepoint = 'realtime_metric_dedup_partition_retry';
-      await database.query(`SAVEPOINT ${partitionSavepoint}`);
-      let accepted: { rows: ExistingMetricsIdempotency[] };
-      try {
-        accepted = await database.query<ExistingMetricsIdempotency>(
-          dedupInsert,
-          dedupInsertParameters
-        );
-      } catch (error) {
-        if (!isMissingMetricsDedupPartitionError(error)) throw error;
-        await database.query(`ROLLBACK TO SAVEPOINT ${partitionSavepoint}`);
-        await database.query(
-          'SELECT ensure_realtime_metric_dedup_partitions($1::date)',
-          [bucketDate]
-        );
-        accepted = await database.query<ExistingMetricsIdempotency>(
-          dedupInsert,
-          dedupInsertParameters
-        );
-      }
-      await database.query(`RELEASE SAVEPOINT ${partitionSavepoint}`);
+        const dedupInsertParameters = [
+          bucketDate,
+          record.ingestClientId,
+          record.idempotencyKey,
+          record.payloadHash,
+          record.receivedAt
+        ];
+        const partitionSavepoint = 'realtime_metric_dedup_partition_retry';
+        await database.query(`SAVEPOINT ${partitionSavepoint}`);
+        let accepted: { rows: ExistingMetricsIdempotency[] };
+        try {
+          accepted = await database.query<ExistingMetricsIdempotency>(
+            dedupInsert,
+            dedupInsertParameters
+          );
+        } catch (error) {
+          if (!isMissingMetricsDedupPartitionError(error)) throw error;
+          await database.query(`ROLLBACK TO SAVEPOINT ${partitionSavepoint}`);
+          await database.query('SELECT ensure_realtime_metric_dedup_partitions($1::date)', [
+            bucketDate
+          ]);
+          accepted = await database.query<ExistingMetricsIdempotency>(
+            dedupInsert,
+            dedupInsertParameters
+          );
+        }
+        await database.query(`RELEASE SAVEPOINT ${partitionSavepoint}`);
 
-      if (!accepted.rows[0]) {
-        const existing = await database.query<ExistingMetricsIdempotency>(
-          `
+        if (!accepted.rows[0]) {
+          const existing = await database.query<ExistingMetricsIdempotency>(
+            `
             SELECT payload_hash AS "payloadHash"
             FROM realtime_metric_ingest_dedup
             WHERE bucket_date = $1::date
@@ -350,25 +376,26 @@ export class PostgresIngestStore {
               AND idempotency_key = $3
             FOR KEY SHARE
           `,
-          [bucketDate, record.ingestClientId, record.idempotencyKey]
-        );
-        if (existing.rows[0]?.payloadHash !== record.payloadHash) {
-          throw new IngestIdempotencyConflictError();
+            [bucketDate, record.ingestClientId, record.idempotencyKey]
+          );
+          if (existing.rows[0]?.payloadHash !== record.payloadHash) {
+            throw new IngestIdempotencyConflictError();
+          }
+          return { duplicate: true };
         }
-        return { duplicate: true };
-      }
 
-      await database.query(
-        `
+        await database.query(
+          `
           INSERT INTO realtime_browser_metric_buckets (
             ${columnNames.join(',\n            ')}
           ) VALUES (${placeholders.join(', ')})
           ON CONFLICT (${metricKeyColumns.join(', ')}) DO UPDATE SET
             ${updateColumns.join(',\n            ')}
         `,
-        values
-      );
-      return { duplicate: false };
+          values
+        );
+        return { duplicate: false };
+      }
     });
   }
 }

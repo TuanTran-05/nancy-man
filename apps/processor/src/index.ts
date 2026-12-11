@@ -4,12 +4,14 @@ import type { TelemetryEnvelopeV1 } from '../../../packages/contracts/src/teleme
 
 import type { IssueProcessorRepository } from './issues/processEnvelope.js';
 import { processEnvelope } from './issues/processEnvelope.js';
+import type { ErrorClaimToken } from './jobs/errorSchemaCutover.js';
 
 type ClaimedEnvelope = {
   envelopeId: string;
   receivedAt: Date;
   ingestClientId: string;
   attemptCount?: number;
+  claimToken: ErrorClaimToken;
   envelope: TelemetryEnvelopeV1;
   identity?: { userRef: string; role: string; displayLabel: string; sessionHash: string };
 };
@@ -20,9 +22,9 @@ export async function runProcessorOnce(input: {
   workerId: string;
   queue: {
     claimNext: (workerId: string, now: Date) => Promise<ClaimedEnvelope | null>;
-    markRetry: (envelopeId: string, now: Date) => Promise<void>;
+    markRetry: (claimToken: ErrorClaimToken, now: Date) => Promise<void>;
     deadLetter?: (input: {
-      envelopeId: string;
+      claimToken: ErrorClaimToken;
       envelope: TelemetryEnvelopeV1;
       attemptCount: number;
       now: Date;
@@ -59,6 +61,7 @@ export async function runProcessorOnce(input: {
       {
         envelopeId: claimed.envelopeId,
         receivedAt: claimed.receivedAt,
+        claimToken: claimed.claimToken,
         ingestClientId: claimed.ingestClientId,
         envelope: claimed.envelope,
         ...(claimed.identity ? { identity: claimed.identity } : {})
@@ -96,7 +99,7 @@ export async function runProcessorOnce(input: {
     const attemptCount = (claimed.attemptCount ?? 0) + 1;
     if (input.queue.deadLetter && attemptCount >= maxAttempts) {
       await input.queue.deadLetter({
-        envelopeId: claimed.envelopeId,
+        claimToken: claimed.claimToken,
         envelope: claimed.envelope,
         attemptCount,
         now: now(),
@@ -104,7 +107,7 @@ export async function runProcessorOnce(input: {
       });
       return { processed: false, deadLettered: true };
     }
-    await input.queue.markRetry(claimed.envelopeId, now());
+    await input.queue.markRetry(claimed.claimToken, now());
     return { processed: false, retried: true };
   }
 }

@@ -1,16 +1,44 @@
 import { describe, expect, it } from 'vitest';
 
 import { PostgresIssueRepository } from './postgresIssueRepository.js';
+import type {
+  OpsGeneration,
+  OpsRuntimeDatabase
+} from '../../../../packages/db/src/opsSchemaAdmission.js';
+import type { ErrorClaimToken } from '../jobs/errorSchemaCutover.js';
 
 type Query = <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
+const generation: OpsGeneration = { admission: 'open', schemaVersion: 1, epoch: 1n };
 
-function transactionalDatabase(query: Query) {
+function token(envelopeId = 'envelope-1'): ErrorClaimToken {
+  const timestamp = new Date('2026-08-22T08:00:00.000Z');
+  return {
+    envelopeId,
+    envelopeTimestamp: timestamp,
+    workerId: 'processor-test',
+    claimedAt: timestamp,
+    schemaVersion: 1,
+    epoch: 1n
+  };
+}
+
+function fencedQuery(query: Query): Query {
+  return async <T>(sql: string, parameters?: readonly unknown[]) => {
+    if (sql.includes('SELECT admission, schema_version, epoch')) {
+      return { rows: [{ admission: 'open', schema_version: 1, epoch: '1' }] as T[] };
+    }
+    if (sql.includes('SELECT 1 FROM ingest_processing')) return { rows: [{}] as T[] };
+    return query<T>(sql, parameters);
+  };
+}
+
+function transactionalDatabase(query: Query): OpsRuntimeDatabase {
   return {
     query,
     transaction: async <T>(operation: (database: { query: Query }) => Promise<T>) => {
       await query('BEGIN');
       try {
-        const result = await operation({ query });
+        const result = await operation({ query: fencedQuery(query) });
         await query('COMMIT');
         return result;
       } catch (error) {
@@ -29,11 +57,14 @@ describe('PostgresIssueRepository', () => {
       rootQueries.push(sql);
       throw new Error('An issue write escaped its transaction connection');
     };
-    const repository = new PostgresIssueRepository({
-      query: escapedRootQuery,
-      transaction: async <T>(operation: (database: { query: Query }) => Promise<T>) =>
-        operation({ query: transactionQuery })
-    });
+    const repository = new PostgresIssueRepository(
+      {
+        query: escapedRootQuery,
+        transaction: async <T>(operation: (database: { query: Query }) => Promise<T>) =>
+          operation({ query: fencedQuery(transactionQuery) })
+      },
+      generation
+    );
 
     async function transactionQuery<T>(sql: string) {
       transactionQueries.push(sql);
@@ -41,10 +72,14 @@ describe('PostgresIssueRepository', () => {
     }
 
     await expect(
-      repository.withTransaction(async (transaction) => transaction.findIssue('sha256:abc'))
+      repository.withTransaction(token(), async (transaction) =>
+        transaction.findIssue('sha256:abc')
+      )
     ).resolves.toBeNull();
     expect(rootQueries).toEqual([]);
-    expect(transactionQueries).toEqual([expect.stringContaining('FOR UPDATE')]);
+    expect(transactionQueries).toEqual(
+      expect.arrayContaining([expect.stringContaining('FOR UPDATE')])
+    );
   });
 
   it('uses a transaction, locked fingerprint lookup and idempotent affected-user registry', async () => {
@@ -62,10 +97,11 @@ describe('PostgresIssueRepository', () => {
           return { rows: [{ userReference: 'USR_1' }] as T[] };
         }
         return { rows: [] as T[] };
-      })
+      }),
+      generation
     );
 
-    await repository.withTransaction(async (transaction) => {
+    await repository.withTransaction(token(), async (transaction) => {
       await transaction.findIssue('sha256:abc');
       const created = await transaction.createIssue({
         fingerprint: 'sha256:abc',
@@ -125,16 +161,21 @@ describe('PostgresIssueRepository', () => {
     const repository = new PostgresIssueRepository(
       transactionalDatabase(async <T>(sql: string) => {
         queries.push(sql);
+        if (sql.includes('UPDATE ingest_processing')) {
+          return { rows: [{ envelopeId: 'envelope-1' }] as T[] };
+        }
         return { rows: [] as T[] };
-      })
+      }),
+      generation
     );
 
-    await repository.withTransaction((transaction) => transaction.markProcessed('envelope-1'));
+    await repository.withTransaction(token(), (transaction) => transaction.markProcessed(token()));
 
-    expect(queries).toEqual([
-      'BEGIN',
-      expect.stringContaining("state = 'processed', processed_at = now(), completed_at = now()"),
-      'COMMIT'
-    ]);
+    expect(queries).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('pg_advisory_xact_lock_shared'),
+        expect.stringContaining("state = 'processed', processed_at = now(), completed_at = now()")
+      ])
+    );
   });
 });

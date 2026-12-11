@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { getOpsPool } from '../../../../packages/db/src/client.js';
+import { withCurrentOpsAdmission } from '../../../../packages/db/src/opsSchemaAdmission.js';
 
 import { FileSecretResolver } from '../../../api/src/runtime/fileSecretResolver.js';
 import { createPoolDatabase } from '../../../api/src/runtime/poolDatabase.js';
@@ -103,8 +104,12 @@ export async function startOpsProcessor(
     const runtimePool = pool;
     const database = createPoolDatabase(runtimePool);
     await database.query('SELECT 1');
-    const queue = new PostgresProcessorQueue(database);
-    const repository = new PostgresIssueRepository(database);
+    const generation = await withCurrentOpsAdmission({
+      database,
+      work: async (_transaction, current) => current
+    });
+    const queue = new PostgresProcessorQueue(database, generation);
+    const repository = new PostgresIssueRepository(database, generation);
     const queryWithSignal = createAbortablePoolQuery(runtimePool);
     const sourceMapStorage = new PostgresSourceMapStorage(
       { queryWithSignal },

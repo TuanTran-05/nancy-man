@@ -2,6 +2,7 @@ import type { TelemetryEnvelopeV1 } from '../../../../packages/contracts/src/tel
 import { describe, expect, it } from 'vitest';
 
 import { processEnvelope, type IssueProcessorRepository } from './processEnvelope.js';
+import type { ErrorClaimToken } from '../jobs/errorSchemaCutover.js';
 
 type FakeIssue = {
   id: string;
@@ -9,6 +10,18 @@ type FakeIssue = {
   occurrenceCount: number;
   affectedUserCount: number;
 };
+
+function claimToken(envelopeId: string): ErrorClaimToken {
+  const timestamp = new Date('2026-08-22T08:00:00.000Z');
+  return {
+    envelopeId,
+    envelopeTimestamp: timestamp,
+    workerId: 'processor-test',
+    claimedAt: timestamp,
+    schemaVersion: 1,
+    epoch: 1n
+  };
+}
 
 function envelope(eventId: `EVT_${string}`, userRef = 'USR_1'): TelemetryEnvelopeV1 {
   return {
@@ -49,7 +62,7 @@ function repository(): IssueProcessorRepository & {
     issues,
     events,
     activities,
-    withTransaction: async (operation) => operation(store),
+    withTransaction: async (_claimToken, operation) => operation(store),
     findIssue: async (fingerprint) => issues.get(fingerprint) ?? null,
     createIssue: async (input) => {
       const issue: FakeIssue = {
@@ -89,6 +102,7 @@ describe('processEnvelope', () => {
       {
         envelopeId: 'env-1',
         receivedAt: new Date('2026-08-22T08:00:01.000Z'),
+        claimToken: claimToken('env-1'),
         envelope: envelope('EVT_01K3ZABCDEF0123456789ABCDE')
       },
       store
@@ -97,6 +111,7 @@ describe('processEnvelope', () => {
       {
         envelopeId: 'env-2',
         receivedAt: new Date('2026-08-22T08:01:01.000Z'),
+        claimToken: claimToken('env-2'),
         envelope: envelope('EVT_01K3ZABCDEF0123456789ABCDF', 'USR_2')
       },
       store
@@ -117,6 +132,7 @@ describe('processEnvelope', () => {
       {
         envelopeId: 'env-1',
         receivedAt: new Date('2026-08-22T08:00:01.000Z'),
+        claimToken: claimToken('env-1'),
         envelope: envelope('EVT_01K3ZABCDEF0123456789ABCDE')
       },
       store
@@ -130,6 +146,7 @@ describe('processEnvelope', () => {
         {
           envelopeId: 'env-2',
           receivedAt: new Date('2026-08-22T08:01:01.000Z'),
+          claimToken: claimToken('env-2'),
           envelope: envelope('EVT_01K3ZABCDEF0123456789ABCDF')
         },
         store
@@ -143,6 +160,7 @@ describe('processEnvelope', () => {
       {
         envelopeId: 'env-3',
         receivedAt: new Date('2026-08-22T08:02:01.000Z'),
+        claimToken: claimToken('env-3'),
         envelope: envelope('EVT_01K3ZABCDEF0123456789ABCDG')
       },
       store
@@ -155,6 +173,7 @@ describe('processEnvelope', () => {
         {
           envelopeId: 'env-4',
           receivedAt: new Date('2026-08-22T08:03:01.000Z'),
+          claimToken: claimToken('env-4'),
           envelope: envelope('EVT_01K3ZABCDEF0123456789ABCDH')
         },
         store
@@ -169,6 +188,7 @@ describe('processEnvelope', () => {
       {
         envelopeId: 'env-source-map',
         receivedAt: new Date('2026-08-22T08:00:01.000Z'),
+        claimToken: claimToken('env-source-map'),
         envelope: {
           ...envelope('EVT_01K3ZABCDEF0123456789ABCDE'),
           error: {

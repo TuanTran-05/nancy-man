@@ -6,6 +6,7 @@ import { fingerprintEvent } from './fingerprint.js';
 import type { LogIssueLinkStore } from './postgresLogIssueLinks.js';
 import { normalizeEvent, type NormalizedEvent } from '../normalize/normalizeEvent.js';
 import type { SymbolicationStatus } from '../normalize/normalizeEvent.js';
+import type { ErrorClaimToken } from '../jobs/errorSchemaCutover.js';
 
 type IssueStatus = 'new' | 'acknowledged' | 'investigating' | 'resolved' | 'ignored' | 'regressed';
 
@@ -38,13 +39,14 @@ export type IssueProcessorOperations = {
     activityType: 'regressed';
     occurredAt: Date;
   }) => Promise<void>;
-  markProcessed: (envelopeId: string) => Promise<void>;
+  markProcessed: (claimToken: ErrorClaimToken) => Promise<void>;
   /** OM-25B: log<->issue relation store bound to the same connection/transaction; absent on fakes. */
   logLinks?: LogIssueLinkStore;
 };
 
 export type IssueProcessorRepository = IssueProcessorOperations & {
   withTransaction: <T>(
+    claimToken: ErrorClaimToken,
     operation: (repository: IssueProcessorOperations) => Promise<T>
   ) => Promise<T>;
 };
@@ -60,6 +62,7 @@ export async function processEnvelope(
   input: {
     envelopeId: string;
     receivedAt: Date;
+    claimToken: ErrorClaimToken;
     envelope: TelemetryEnvelopeV1;
     identity?: SignedIdentity;
     ingestClientId?: string;
@@ -110,7 +113,7 @@ export async function processEnvelope(
   }
   const fingerprint = fingerprintEvent(event);
 
-  return repository.withTransaction(async (transaction) => {
+  return repository.withTransaction(input.claimToken, async (transaction) => {
     let issue = await transaction.findIssue(fingerprint);
     let stateChange: 'created' | 'regressed' | undefined;
     if (!issue) {
@@ -121,7 +124,7 @@ export async function processEnvelope(
 
     const occurrence = await transaction.insertOccurrence({ issueId: issue.id, event });
     if (!occurrence.inserted) {
-      await transaction.markProcessed(input.envelopeId);
+      await transaction.markProcessed(input.claimToken);
       return {
         issueId: issue.id,
         fingerprint,
@@ -146,7 +149,7 @@ export async function processEnvelope(
       affectedUserCount: issue.affectedUserCount + (occurrence.newAffectedUser ? 1 : 0),
       lastSeenAt: event.occurredAt
     });
-    await transaction.markProcessed(input.envelopeId);
+    await transaction.markProcessed(input.claimToken);
 
     return {
       issueId: issue.id,
