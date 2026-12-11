@@ -31,9 +31,11 @@ export async function runOpsCli(args: readonly string[], io: CliIo): Promise<num
 import { registerDefaultFreezeCommand } from './freeze.js';
 import { registerDefaultFlagsCommand } from './flags.js';
 import { registerDefaultStatusCommand } from './opsStatus.js';
+import { registerDefaultPlatformTotpCommands } from './platformTotpCli.js';
 registerDefaultFreezeCommand(registerOpsCommand);
 registerDefaultFlagsCommand(registerOpsCommand);
 registerDefaultStatusCommand(registerOpsCommand);
+registerDefaultPlatformTotpCommands(registerOpsCommand);
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   void runOpsCli(process.argv.slice(2), {

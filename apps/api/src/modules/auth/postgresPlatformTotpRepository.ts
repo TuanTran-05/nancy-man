@@ -1,0 +1,133 @@
+import type { TransactionalQueryDatabase } from '../../runtime/poolDatabase.js';
+import type {
+  PlatformTotpMode,
+  PlatformTotpPendingFactor,
+  PlatformTotpRepository
+} from './platformTotpService.js';
+
+type QueryDatabase = Pick<TransactionalQueryDatabase, 'query' | 'transaction'>;
+
+const LOCK_NAMESPACE = 31_071;
+
+export class PostgresPlatformTotpRepository implements PlatformTotpRepository {
+  constructor(private readonly database: QueryDatabase) {}
+
+  async beginEnrollment(input: {
+    authUid: string;
+    mode: PlatformTotpMode;
+    factorId: string;
+    encryptedSecret: string;
+    expiresAt: Date;
+    now: Date;
+  }): Promise<{ factorGeneration: number }> {
+    return this.database.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, $2))', [input.authUid, LOCK_NAMESPACE]);
+      await tx.query(
+        `DELETE FROM ops_platform_totp_factors
+          WHERE auth_uid = $1 AND state = 'pending' AND expires_at <= $2`,
+        [input.authUid, input.now]
+      );
+      const active = await tx.query<{ factor_id: string }>(
+        `SELECT factor_id FROM ops_platform_totp_factors
+          WHERE auth_uid = $1 AND state = 'active' LIMIT 1`,
+        [input.authUid]
+      );
+      if (input.mode === 'enroll' && active.rows.length) throw new Error('ENROLLMENT_ALREADY_ACTIVE');
+      if (input.mode === 'enroll') {
+        const pending = await tx.query<{ factor_id: string }>(
+          `SELECT factor_id FROM ops_platform_totp_factors
+            WHERE auth_uid = $1 AND state = 'pending' LIMIT 1`, [input.authUid]
+        );
+        if (pending.rows.length) throw new Error('ENROLLMENT_PENDING');
+      } else {
+        await tx.query(
+          `UPDATE ops_platform_totp_factors
+              SET state = 'revoked', revoked_at = $2
+            WHERE auth_uid = $1 AND state IN ('active', 'pending')`,
+          [input.authUid, input.now]
+        );
+        await tx.query(
+          `UPDATE ops_platform_grants SET revoked_at = $2
+            WHERE auth_uid = $1 AND revoked_at IS NULL`,
+          [input.authUid, input.now]
+        );
+      }
+      const generation = await tx.query<{ next_generation: number }>(
+        `SELECT COALESCE(max(generation), 0) + 1 AS next_generation
+           FROM ops_platform_totp_factors WHERE auth_uid = $1`, [input.authUid]
+      );
+      const factorGeneration = Number(generation.rows[0]?.next_generation ?? 1);
+      await tx.query(
+        `INSERT INTO ops_platform_totp_factors
+          (factor_id, auth_uid, generation, state, encrypted_secret, created_at, expires_at)
+         VALUES ($1, $2, $3, 'pending', $4, $5, $6)`,
+        [input.factorId, input.authUid, factorGeneration, input.encryptedSecret, input.now, input.expiresAt]
+      );
+      return { factorGeneration };
+    });
+  }
+
+  async findPendingFactor(input: {
+    pendingId: string;
+    authUid: string;
+    now: Date;
+  }): Promise<PlatformTotpPendingFactor | null> {
+    const { rows } = await this.database.query<{
+      factorId: string;
+      generation: number;
+      encryptedSecret: string;
+    }>(
+      `SELECT factor_id AS "factorId", generation, encrypted_secret AS "encryptedSecret"
+         FROM ops_platform_totp_factors
+        WHERE factor_id = $1 AND auth_uid = $2 AND state = 'pending' AND expires_at > $3`,
+      [input.pendingId, input.authUid, input.now]
+    );
+    if (rows[0]) return rows[0];
+    const active = await this.database.query<{ factor_id: string }>(
+      `SELECT factor_id FROM ops_platform_totp_factors
+        WHERE auth_uid = $1 AND state = 'active' LIMIT 1`,
+      [input.authUid]
+    );
+    if (active.rows.length) throw new Error('ENROLLMENT_ALREADY_ACTIVE');
+    return null;
+  }
+
+  async confirmEnrollment(input: {
+    pendingId: string;
+    authUid: string;
+    factorGeneration: number;
+    timeStep: number;
+    now: Date;
+  }): Promise<void> {
+    await this.database.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, $2))', [input.authUid, LOCK_NAMESPACE]);
+      const active = await tx.query<{ factor_id: string }>(
+        `SELECT factor_id FROM ops_platform_totp_factors
+          WHERE auth_uid = $1 AND state = 'active' LIMIT 1`, [input.authUid]
+      );
+      if (active.rows.length) throw new Error('ENROLLMENT_ALREADY_ACTIVE');
+      const pending = await tx.query<{ factor_id: string }>(
+        `SELECT factor_id FROM ops_platform_totp_factors
+          WHERE factor_id = $1 AND auth_uid = $2 AND generation = $3
+            AND state = 'pending' AND expires_at > $4 FOR UPDATE`,
+        [input.pendingId, input.authUid, input.factorGeneration, input.now]
+      );
+      if (!pending.rows.length) throw new Error('ENROLLMENT_EXPIRED');
+      const replayFence = await tx.query<{ factor_id: string }>(
+        `INSERT INTO ops_totp_timestep_use (factor_id, factor_generation, time_step, used_at)
+         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING factor_id`,
+        [input.pendingId, input.factorGeneration, input.timeStep, input.now]
+      );
+      if (!replayFence.rows.length) throw new Error('TOTP_CODE_REPLAYED');
+      const activated = await tx.query<{ factor_id: string }>(
+        `UPDATE ops_platform_totp_factors
+            SET state = 'active', activated_at = $4
+          WHERE factor_id = $1 AND auth_uid = $2 AND generation = $3
+            AND state = 'pending' AND expires_at > $4
+          RETURNING factor_id`,
+        [input.pendingId, input.authUid, input.factorGeneration, input.now]
+      );
+      if (!activated.rows.length) throw new Error('ENROLLMENT_EXPIRED');
+    });
+  }
+}

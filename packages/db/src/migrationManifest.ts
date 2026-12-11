@@ -190,6 +190,16 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     id: '0035_ops_alert_sender',
     fileName: '0035_ops_alert_sender.sql',
     checksum: '69b8e5513de8669e01eaef934cc11ec8b7b45978ac5125b3377f04abb42c9cda'
+  },
+  {
+    id: '0037_ops_platform_totp',
+    fileName: '0037_ops_platform_totp.sql',
+    checksum: '144e086d416e8cb4697abda556717e274e5597fc31e9ec8dc9009fef978935b4'
+  },
+  {
+    id: '0038_ops_platform_grants',
+    fileName: '0038_ops_platform_grants.sql',
+    checksum: '2bd7617d8ed11f23455327f92ecde4c50de87b8777ff2057e319376084504530'
   }
 ];
 
