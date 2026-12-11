@@ -42,7 +42,7 @@ describe('BROKER_ROUTES', () => {
 
   it('the fixture is the byte-identical copy Platform pins (sha256)', () => {
     expect(createHash('sha256').update(readFileSync(FIXTURE_PATH)).digest('hex')).toBe(
-      'dbde603c1ac58dda29d36034624f359c54959f1691cba8d61bc255adbc686d6b'
+      'a4196bd8f612e6a5cef70bc9368b3c7b327440b8fee8d89c291d98e40cb16eb3'
     );
   });
 
@@ -55,6 +55,10 @@ describe('BROKER_ROUTES', () => {
   });
 
   it('matches by method and path, reports a method mismatch, refuses the rest', () => {
+    expect(matchBrokerRoute('GET', 'logs/coverage')).toMatchObject({
+      kind: 'match',
+      entry: { suffix: 'logs/coverage', mutation: false }
+    });
     expect(matchBrokerRoute('GET', 'issues/abc_1-2')).toMatchObject({
       kind: 'match',
       entry: { suffix: 'issues/:issueId' }

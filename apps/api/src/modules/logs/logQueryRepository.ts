@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
 
+import { LOG_SOURCE_COVERAGE_WINDOW_SECONDS } from '../../../../../packages/contracts/src/opsLogs.js';
 import type {
   LogGap,
   LogQuery,
   LogQueryPage,
   LogRecord,
+  LogSourceCoverage,
   LogTailEvent,
   LogTailPage
 } from '../../../../../packages/contracts/src/opsLogs.js';
@@ -17,6 +19,8 @@ const INDEXED_DEFAULT_LIMIT = 100;
 const INDEXED_MAX_LIMIT = 500;
 const INDEXED_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const TAIL_LIMIT = 100;
+const COVERAGE_WINDOW_MS = LOG_SOURCE_COVERAGE_WINDOW_SECONDS * 1_000;
+const COVERAGE_STATEMENT_TIMEOUT_MS = 4_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const SHA256 = /^[0-9a-f]{64}$/u;
 const SOURCE_ID = /^[A-Za-z0-9._:-]{1,128}$/u;
@@ -24,7 +28,7 @@ const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/u;
 const PG_TIMESTAMP =
   /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[+-]\d{2}(?::?\d{2})?|Z)?$/u;
 
-type QueryDatabase = Pick<TransactionalQueryDatabase, 'query'>;
+type QueryDatabase = Pick<TransactionalQueryDatabase, 'query' | 'transaction'>;
 
 export class LogQueryInputError extends Error {
   constructor(
@@ -58,6 +62,21 @@ type TailCursor = {
   logs: TailPosition;
   gaps: TailPosition;
 };
+type CoverageRow = {
+  sourceId: string;
+  lastIngestedAt: string | Date | null;
+  lagSeconds: string | number | null;
+  droppedCount: string | number | null;
+  gapCount: string | number | null;
+  partial: boolean;
+  reason: LogSourceCoverage['reason'];
+};
+
+function safeCount(value: string | number | null): number | null {
+  if (value === null) return null;
+  const parsed = typeof value === 'number' ? value : Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
 
 function isoDate(value: string): Date | null {
   if (!ISO_UTC.test(value)) return null;
@@ -265,10 +284,103 @@ function isTailPosition(value: unknown, log: boolean): value is TailPosition {
 }
 
 export class PostgresLogQueryRepository {
+  private readonly sourceIds: readonly string[];
+
   constructor(
     private readonly database: QueryDatabase,
-    private readonly now: () => Date = () => new Date()
-  ) {}
+    private readonly now: () => Date = () => new Date(),
+    sourceIds: readonly string[] = []
+  ) {
+    if (sourceIds.some((sourceId) => !SOURCE_ID.test(sourceId))) {
+      throw new Error('LOG_QUERY_SOURCE_INVENTORY_INVALID');
+    }
+    this.sourceIds = [...new Set(sourceIds)].sort();
+  }
+
+  /** Aggregate the durable cursor and bounded admission-gap records without adding schema. */
+  async queryCoverage(signal: AbortSignal): Promise<readonly LogSourceCoverage[]> {
+    signal.throwIfAborted();
+    const endedAt = this.now();
+    const startedAt = new Date(endedAt.getTime() - COVERAGE_WINDOW_MS);
+    const rows = await this.database.transaction(async (database) => {
+      signal.throwIfAborted();
+      await database.query(
+        `SELECT set_config('statement_timeout', $1, $2)`,
+        [`${COVERAGE_STATEMENT_TIMEOUT_MS}ms`, true]
+      );
+      signal.throwIfAborted();
+      const result = await database.query<CoverageRow>(
+        `WITH source_ids AS (
+         SELECT unnest($3::text[]) AS source_id
+       ), gap_metrics AS (
+         SELECT source_id,
+                count(*)::text AS gap_count,
+                sum(count) FILTER (WHERE reason IN ('quota', 'spool-full'))::text AS dropped_count,
+                coalesce(bool_or(count IS NULL) FILTER (WHERE reason IN ('quota', 'spool-full')), false)
+                  AS dropped_count_unknown
+           FROM log_gaps
+          WHERE observed_at >= $1::timestamptz AND observed_at <= $2::timestamptz
+          GROUP BY source_id
+       )
+       SELECT sources.source_id AS "sourceId",
+              cursors.acked_at AS "lastIngestedAt",
+              CASE WHEN cursors.source_id IS NULL THEN NULL
+                   ELSE greatest(0, floor(extract(epoch FROM ($2::timestamptz - cursors.acked_at))))::text
+              END AS "lagSeconds",
+              CASE WHEN cursors.source_id IS NULL OR metrics.dropped_count_unknown THEN NULL
+                   ELSE coalesce(metrics.dropped_count, '0')
+              END AS "droppedCount",
+              coalesce(metrics.gap_count, '0') AS "gapCount",
+              (cursors.source_id IS NULL OR coalesce(metrics.dropped_count_unknown, false)) AS partial,
+              CASE WHEN cursors.source_id IS NULL THEN 'cursor-unavailable'
+                   WHEN coalesce(metrics.dropped_count_unknown, false) THEN 'dropped-count-unknown'
+                   ELSE NULL
+              END AS reason
+         FROM source_ids AS sources
+         LEFT JOIN logagent_cursors AS cursors ON cursors.source_id = sources.source_id
+         LEFT JOIN gap_metrics AS metrics ON metrics.source_id = sources.source_id
+        ORDER BY sources.source_id ASC`,
+        [startedAt.toISOString(), endedAt.toISOString(), this.sourceIds]
+      );
+      signal.throwIfAborted();
+      return result.rows;
+    });
+    signal.throwIfAborted();
+
+    return rows.map((row) => {
+      let reason = row.reason;
+      const lastIngestedAt =
+        row.lastIngestedAt === null
+          ? null
+          : row.lastIngestedAt instanceof Date
+            ? row.lastIngestedAt
+            : new Date(row.lastIngestedAt);
+      const validLastIngestedAt = lastIngestedAt && Number.isFinite(lastIngestedAt.getTime());
+      const lagSeconds = safeCount(row.lagSeconds);
+      const droppedCount = row.droppedCount === null ? null : safeCount(row.droppedCount);
+      const gapCount = safeCount(row.gapCount);
+      if (row.lastIngestedAt !== null && !validLastIngestedAt && reason === null) {
+        reason = 'lag-unavailable';
+      } else if (row.lagSeconds !== null && lagSeconds === null && reason === null) {
+        reason = 'lag-unavailable';
+      }
+      if (
+        ((row.droppedCount !== null && droppedCount === null) || gapCount === null) &&
+        reason === null
+      ) {
+        reason = 'count-out-of-range';
+      }
+      return {
+        sourceId: row.sourceId,
+        lastIngestedAt: validLastIngestedAt ? lastIngestedAt.toISOString() : null,
+        lagSeconds,
+        droppedCount,
+        gapCount,
+        partial: row.partial || reason !== null,
+        reason
+      };
+    });
+  }
 
   async queryIndexed(query: LogQuery, signal: AbortSignal): Promise<LogQueryPage> {
     signal.throwIfAborted();

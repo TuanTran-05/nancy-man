@@ -8,8 +8,11 @@ export default defineConfig({
       'apps/sql-worker/src/security/databaseExplorerPostgres.integration.test.ts',
       'apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts',
       'apps/api/src/modules/logs/logBatchPostgres.integration.test.ts',
+      'apps/api/src/modules/issues/postgresIssueInbox.postgres.test.ts',
+      'packages/db/src/opsLogStoreMigration.postgres.test.ts',
       'packages/db/src/opsSchemaAdmissionPostgres.integration.test.ts',
       'apps/processor/src/jobs/errorBackfillPostgres.integration.test.ts',
+      'apps/api/src/modules/logs/logQueryCoverage.postgres.integration.test.ts',
       '.worktrees/**'
     ],
     setupFiles: ['apps/web/src/web/test-setup.ts']

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { loadLogSourceAllowlist, readLogBatchRuntime } from './logBatchWiring.js';
+import { loadLogSourceAllowlist, readLogBatchRuntime, readLogSourceIds } from './logBatchWiring.js';
 
 function manifest(content: unknown): string {
   const path = join(mkdtempSync(join(tmpdir(), 'ops-log-manifest-')), 'sources.json');
@@ -28,6 +28,13 @@ describe('log batch runtime wiring', () => {
     );
     expect(sources.get('nginx-access')).toEqual({ redaction: 'standard' });
     expect(sources.get('kernel')).toEqual({ redaction: 'strict' });
+  });
+
+  it('exposes manifest source ids for coverage even when the writer secret is not configured', () => {
+    const path = manifest({ sources: [{ id: 'nginx-access' }, { id: 'new-source', redaction: 'strict' }] });
+
+    expect(readLogSourceIds({ OPS_LOG_SOURCE_MANIFEST: path })).toEqual(['nginx-access', 'new-source']);
+    expect(readLogSourceIds({})).toEqual([]);
   });
 
   it.each([
