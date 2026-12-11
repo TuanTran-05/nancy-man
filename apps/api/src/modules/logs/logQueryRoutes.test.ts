@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { type Response as ExpressResponse } from 'express';
 import { request as httpRequest } from 'node:http';
 import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
@@ -58,6 +58,9 @@ function setup(
     querySource?: ReturnType<typeof vi.fn>;
     resolveIssue?: ReturnType<typeof vi.fn>;
     mountInBroker?: boolean;
+    sessionRecheckIntervalMs?: number;
+    streamTtlMs?: number;
+    stallFirstLogWrite?: (response: ExpressResponse) => void;
   } = {}
 ) {
   const authorize =
@@ -77,8 +80,8 @@ function setup(
     ...logQueries,
     now: () => NOW,
     pollIntervalMs: 2,
-    sessionRecheckIntervalMs: 2,
-    streamTtlMs: 100
+    sessionRecheckIntervalMs: overrides.sessionRecheckIntervalMs ?? 2,
+    streamTtlMs: overrides.streamTtlMs ?? 100
   });
   const app = overrides.mountInBroker
     ? createBrokerApi({
@@ -105,7 +108,29 @@ function setup(
         },
         identities: { upsert: async () => undefined }
       })
-    : express().use('/broker/v1/logs', router);
+    : express();
+  if (!overrides.mountInBroker) {
+    if (overrides.stallFirstLogWrite) {
+      app.use((_request, response, next) => {
+        const originalWrite = response.write.bind(response);
+        let stalled = false;
+        Object.defineProperty(response, 'write', {
+          configurable: true,
+          value: (chunk: string | Uint8Array) => {
+            const frame = Buffer.from(chunk).toString('utf8');
+            if (!stalled && frame.includes('event: log')) {
+              stalled = true;
+              overrides.stallFirstLogWrite?.(response);
+              return false;
+            }
+            return originalWrite(chunk);
+          }
+        });
+        next();
+      });
+    }
+    app.use('/broker/v1/logs', router);
+  }
   return { app, authorize, recheckSession, queryIndexed, queryTail, querySource, resolveIssue };
 }
 
@@ -244,7 +269,8 @@ describe('broker log query routes', () => {
         res.setEncoding('utf8');
         res.on('data', (chunk: string) => (body += chunk));
         res.on('end', () => callback(null, body));
-      });
+      })
+      .then((response) => response);
 
     expect(response.status).toBe(200);
     expect(response.headers['content-type']).toContain('text/event-stream');
@@ -259,6 +285,111 @@ describe('broker log query routes', () => {
     });
     expect(state.authorize).toHaveBeenCalledTimes(1);
     expect(state.recheckSession).toHaveBeenCalled();
+  });
+
+  it('rechecks and aborts a revoked tail while a page write is backpressured', async () => {
+    const firstEvent: LogStreamEvent = { type: 'log', record, cursor: 'tail-cursor-1' };
+    const queuedEvent: LogStreamEvent = { type: 'log', record, cursor: 'tail-cursor-2' };
+    let blocked = false;
+    let stalledResponse: ExpressResponse | undefined;
+    let releaseStall!: () => void;
+    const stalled = new Promise<void>((resolve) => (releaseStall = resolve));
+    let rechecksWhileBlocked = 0;
+    let rechecks = 0;
+    const state = setup({
+      sessionRecheckIntervalMs: 20,
+      streamTtlMs: 400,
+      stallFirstLogWrite: (response) => {
+        blocked = true;
+        stalledResponse = response;
+        releaseStall();
+      },
+      recheckSession: vi.fn(async () => {
+        rechecks += 1;
+        if (blocked) {
+          rechecksWhileBlocked += 1;
+          return { ok: false as const, status: 403 as const, code: 'NOT_ADMIN' };
+        }
+        return { ok: true as const, principal };
+      }),
+      queryTail: vi.fn(async () => ({
+        events: [firstEvent, queuedEvent],
+        nextCursor: 'tail-cursor-2'
+      }))
+    });
+    const responsePromise = request(state.app)
+      .get('/broker/v1/logs/tail?sourceId=nginx-access')
+      .buffer(true)
+      .parse((res, callback) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => (body += chunk));
+        res.on('end', () => callback(null, body));
+      })
+      .then((response) => response);
+
+    await stalled;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const checksDuringBackpressure = rechecksWhileBlocked;
+    blocked = false;
+    stalledResponse?.emit('drain');
+    const response = await responsePromise;
+
+    expect(checksDuringBackpressure).toBeGreaterThan(0);
+    expect(rechecks).toBeGreaterThan(0);
+    expect(state.queryTail).toHaveBeenCalledTimes(1);
+    expect(state.queryTail.mock.calls[0]?.[1].aborted).toBe(true);
+    expect(response.body).not.toContain('tail-cursor-2');
+  });
+
+  it('enforces tail TTL and stops a queued page while its write is backpressured', async () => {
+    const firstEvent: LogStreamEvent = { type: 'log', record, cursor: 'ttl-cursor-1' };
+    const queuedEvent: LogStreamEvent = { type: 'log', record, cursor: 'ttl-cursor-2' };
+    let blocked = false;
+    let stalledResponse: ExpressResponse | undefined;
+    let releaseStall!: () => void;
+    const stalled = new Promise<void>((resolve) => (releaseStall = resolve));
+    let rechecksWhileBlocked = 0;
+    const state = setup({
+      sessionRecheckIntervalMs: 20,
+      streamTtlMs: 60,
+      stallFirstLogWrite: (response) => {
+        blocked = true;
+        stalledResponse = response;
+        releaseStall();
+      },
+      recheckSession: vi.fn(async () => {
+        if (blocked) rechecksWhileBlocked += 1;
+        return { ok: true as const, principal };
+      }),
+      queryTail: vi.fn(async () => ({
+        events: [firstEvent, queuedEvent],
+        nextCursor: 'ttl-cursor-2'
+      }))
+    });
+    const responsePromise = request(state.app)
+      .get('/broker/v1/logs/tail?sourceId=nginx-access')
+      .buffer(true)
+      .parse((res, callback) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => (body += chunk));
+        res.on('end', () => callback(null, body));
+      })
+      .then((response) => response);
+
+    await stalled;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const abortedBeforeDrain = state.queryTail.mock.calls[0]?.[1].aborted;
+    const checksDuringBackpressure = rechecksWhileBlocked;
+    blocked = false;
+    stalledResponse?.emit('drain');
+    const response = await responsePromise;
+
+    expect(abortedBeforeDrain).toBe(true);
+    expect(checksDuringBackpressure).toBeGreaterThan(0);
+    expect(state.queryTail).toHaveBeenCalledTimes(1);
+    expect(response.body).not.toContain('ttl-cursor-2');
   });
 
   it('does not expose tail to a denied principal', async () => {

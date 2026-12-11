@@ -210,6 +210,35 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      resolve(undefined);
+      return;
+    }
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    const onAbort = () => {
+      cleanup();
+      resolve(undefined);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      }
+    );
+  });
+}
+
 async function writeSse(
   response: Response,
   event: LogStreamEvent,
@@ -392,53 +421,105 @@ export function createOpsLogQueryRouter(input: OpsLogQueryRouterInput): Router {
       startedAt + requestedTtlMs,
       startedAt + Math.max(1, auth.principal.deadline.getTime() - now().getTime())
     );
-    let nextRecheckAt = startedAt + recheckIntervalMs;
     let page = firstPage;
+
+    const stopWithControl = (event: LogStreamEvent) => {
+      if (controller.signal.aborted) return;
+      void writeSse(response, event, controller.signal).catch(() => undefined);
+      controller.abort();
+    };
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const armDeadline = () => {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      deadlineTimer = setTimeout(
+        () => stopWithControl({ type: 'control', code: 'stream-expired' }),
+        Math.max(0, deadlineAt - performance.now())
+      );
+    };
+    armDeadline();
+
+    void (async () => {
+      let nextRecheckAt = startedAt + recheckIntervalMs;
+      try {
+        while (!controller.signal.aborted) {
+          const untilRecheck = nextRecheckAt - performance.now();
+          if (untilRecheck > 0) {
+            await abortableDelay(
+              Math.min(untilRecheck, Math.max(1, deadlineAt - performance.now())),
+              controller.signal
+            );
+          }
+          if (controller.signal.aborted) return;
+          if (performance.now() >= deadlineAt) {
+            stopWithControl({ type: 'control', code: 'stream-expired' });
+            return;
+          }
+
+          let check: Awaited<ReturnType<BrokerSessionRecheck>> | undefined;
+          try {
+            check = await raceWithAbort(
+              Promise.resolve().then(() => input.recheckSession(auth.principal)),
+              controller.signal
+            );
+          } catch {
+            stopWithControl({
+              type: 'control',
+              code: 'upstream-unavailable',
+              reason: 'SESSION_CHECK_UNAVAILABLE'
+            });
+            return;
+          }
+          if (controller.signal.aborted) return;
+          if (!check?.ok) {
+            stopWithControl({
+              type: 'control',
+              code: 'session-ended',
+              reason: check?.code ?? 'SESSION_CHECK_UNAVAILABLE'
+            });
+            return;
+          }
+
+          let flags: Record<string, boolean> | undefined;
+          try {
+            flags = await raceWithAbort(
+              Promise.resolve().then(() => input.flags.read()),
+              controller.signal
+            );
+          } catch {
+            stopWithControl({
+              type: 'control',
+              code: 'upstream-unavailable',
+              reason: 'FLAGS_UNAVAILABLE'
+            });
+            return;
+          }
+          if (controller.signal.aborted) return;
+          if (!flags) return;
+          if (flags.console_read !== true || flags.log_reader !== true) {
+            stopWithControl({
+              type: 'control',
+              code: 'session-ended',
+              reason: 'FEATURE_DISABLED'
+            });
+            return;
+          }
+
+          deadlineAt = Math.min(
+            deadlineAt,
+            startedAt + Math.max(1, check.principal.deadline.getTime() - now().getTime())
+          );
+          armDeadline();
+          nextRecheckAt = performance.now() + recheckIntervalMs;
+        }
+      } catch {
+        stopWithControl({ type: 'control', code: 'upstream-unavailable' });
+      }
+    })();
 
     try {
       if (!(await writeSse(response, { type: 'control', code: 'opened' }, controller.signal)))
         return;
       while (!controller.signal.aborted && performance.now() < deadlineAt) {
-        if (performance.now() >= nextRecheckAt) {
-          let check: Awaited<ReturnType<BrokerSessionRecheck>>;
-          try {
-            check = await input.recheckSession(auth.principal);
-          } catch {
-            check = { ok: false, status: 503, code: 'SESSION_CHECK_UNAVAILABLE' };
-          }
-          if (!check.ok) {
-            await writeSse(
-              response,
-              { type: 'control', code: 'session-ended', reason: check.code },
-              controller.signal
-            );
-            break;
-          }
-          let flags: Record<string, boolean>;
-          try {
-            flags = await input.flags.read();
-          } catch {
-            await writeSse(
-              response,
-              { type: 'control', code: 'upstream-unavailable', reason: 'FLAGS_UNAVAILABLE' },
-              controller.signal
-            );
-            break;
-          }
-          if (flags.console_read !== true || flags.log_reader !== true) {
-            await writeSse(
-              response,
-              { type: 'control', code: 'session-ended', reason: 'FEATURE_DISABLED' },
-              controller.signal
-            );
-            break;
-          }
-          deadlineAt = Math.min(
-            deadlineAt,
-            startedAt + Math.max(1, check.principal.deadline.getTime() - now().getTime())
-          );
-          nextRecheckAt = performance.now() + recheckIntervalMs;
-        }
         for (const event of page.events) {
           if (!(await writeSse(response, event, controller.signal))) return;
           after = event.cursor;
@@ -464,9 +545,11 @@ export function createOpsLogQueryRouter(input: OpsLogQueryRouterInput): Router {
         }
       }
       if (!controller.signal.aborted && performance.now() >= deadlineAt) {
-        await writeSse(response, { type: 'control', code: 'stream-expired' }, controller.signal);
+        stopWithControl({ type: 'control', code: 'stream-expired' });
       }
     } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      controller.abort();
       cleanup();
       if (!response.writableEnded && !response.destroyed) response.end();
     }
