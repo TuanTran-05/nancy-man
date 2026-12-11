@@ -194,7 +194,7 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
   {
     id: '0037_ops_platform_totp',
     fileName: '0037_ops_platform_totp.sql',
-    checksum: '144e086d416e8cb4697abda556717e274e5597fc31e9ec8dc9009fef978935b4'
+    checksum: '6c8822a64ed461399b7832768fa7b77eb5f66dc2344b59f4cc9075416b7940d7'
   },
   {
     id: '0038_ops_platform_grants',

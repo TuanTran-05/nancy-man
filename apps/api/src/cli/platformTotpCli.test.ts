@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createTotpQrRenderer, runPlatformTotpCli, type PlatformTotpService, type TotpTerminalIo } from './platformTotpCli.js';
+import {
+  createTotpQrRenderer,
+  registerDefaultPlatformTotpCommands,
+  runPlatformTotpCli,
+  type PlatformTotpService,
+  type TotpTerminalIo
+} from './platformTotpCli.js';
 
 const pending = { pendingId: 'pending-1', otpauthUri: 'otpauth://totp/private-seed', expiresAt: new Date('2026-08-22T03:24:00.000Z') };
 function fixture(isTty = true) {
@@ -19,6 +25,12 @@ function fixture(isTty = true) {
 }
 
 describe('Platform TOTP host CLI', () => {
+  it('registers a dedicated rotate command', () => {
+    const names: string[] = [];
+    registerDefaultPlatformTotpCommands((name) => names.push(name));
+    expect(names).toEqual(['totp-enroll', 'totp-reset', 'totp-rotate']);
+  });
+
   it('refuses a non-TTY before starting enrollment or displaying the QR', async () => {
     const f = fixture(false);
     await expect(runPlatformTotpCli({ mode: 'enroll', authUid: 'platform-admin-1', ...f })).resolves.toBe(2);
@@ -44,6 +56,14 @@ describe('Platform TOTP host CLI', () => {
     expect(f.service.beginEnrollment).toHaveBeenCalledWith(expect.objectContaining({ mode: 'reset' }));
     expect(f.io.readCode).toHaveBeenCalledTimes(1);
     expect(f.output).toEqual(['TOTP_ENROLLED']);
+  });
+
+  it('shows the new QR and reports rotation separately after a pending web request', async () => {
+    const f = fixture();
+    await expect(runPlatformTotpCli({ mode: 'rotate', authUid: 'platform-admin-1', ...f })).resolves.toBe(0);
+    expect(f.service.beginEnrollment).toHaveBeenCalledWith(expect.objectContaining({ mode: 'rotate' }));
+    expect(f.io.showQr).toHaveBeenCalledWith(pending.otpauthUri);
+    expect(f.output).toEqual(['TOTP_ROTATED']);
   });
 
 

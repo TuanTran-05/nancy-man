@@ -20,16 +20,26 @@ export class PostgresPlatformTotpRepository implements PlatformTotpRepository {
     expiresAt: Date;
     now: Date;
   }): Promise<{ factorGeneration: number }> {
-    return this.database.transaction(async (tx) => {
+    const result = await this.database.transaction(async (tx) => {
       await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, $2))', [input.authUid, LOCK_NAMESPACE]);
       await tx.query(
         `DELETE FROM ops_platform_totp_factors
           WHERE auth_uid = $1 AND state = 'pending' AND expires_at <= $2`,
         [input.authUid, input.now]
       );
-      const active = await tx.query<{ factor_id: string }>(
-        `SELECT factor_id FROM ops_platform_totp_factors
-          WHERE auth_uid = $1 AND state = 'active' LIMIT 1`,
+      await tx.query(
+        `UPDATE ops_platform_totp_rotate_requests
+            SET status = 'expired'
+          WHERE status = 'pending' AND expires_at <= $1`,
+        [input.now]
+      );
+      await tx.query(
+        `DELETE FROM ops_platform_totp_rotate_requests
+          WHERE status = 'expired'`
+      );
+      const active = await tx.query<{ factor_id: string; generation: number }>(
+        `SELECT factor_id, generation FROM ops_platform_totp_factors
+          WHERE auth_uid = $1 AND state = 'active' ORDER BY generation DESC LIMIT 1 FOR UPDATE`,
         [input.authUid]
       );
       if (input.mode === 'enroll' && active.rows.length) throw new Error('ENROLLMENT_ALREADY_ACTIVE');
@@ -39,6 +49,29 @@ export class PostgresPlatformTotpRepository implements PlatformTotpRepository {
             WHERE auth_uid = $1 AND state = 'pending' LIMIT 1`, [input.authUid]
         );
         if (pending.rows.length) throw new Error('ENROLLMENT_PENDING');
+      } else if (input.mode === 'rotate') {
+        const activeFactor = active.rows[0];
+        if (!activeFactor) return null;
+        const consumedRequest = await tx.query<{ request_id: string }>(
+          `UPDATE ops_platform_totp_rotate_requests
+              SET status = 'consumed', consumed_at = $4
+            WHERE auth_uid = $1 AND factor_id = $2 AND factor_generation = $3
+              AND status = 'pending' AND expires_at > $4
+            RETURNING request_id`,
+          [input.authUid, activeFactor.factor_id, activeFactor.generation, input.now]
+        );
+        if (!consumedRequest.rows.length) return null;
+        await tx.query(
+          `UPDATE ops_platform_totp_factors
+              SET state = 'revoked', revoked_at = $2
+            WHERE auth_uid = $1 AND state IN ('active', 'pending')`,
+          [input.authUid, input.now]
+        );
+        await tx.query(
+          `UPDATE ops_platform_grants SET revoked_at = $2
+            WHERE auth_uid = $1 AND revoked_at IS NULL`,
+          [input.authUid, input.now]
+        );
       } else {
         await tx.query(
           `UPDATE ops_platform_totp_factors
@@ -65,6 +98,8 @@ export class PostgresPlatformTotpRepository implements PlatformTotpRepository {
       );
       return { factorGeneration };
     });
+    if (!result) throw new Error('ROTATE_REQUEST_REQUIRED');
+    return result;
   }
 
   async findPendingFactor(input: {

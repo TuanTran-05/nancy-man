@@ -23,7 +23,7 @@ const AUTH_UID = /^[A-Za-z0-9:_-]{1,256}$/u;
 const PLATFORM_TOTP_DATABASE_URL_REFERENCE = 'ops-platform-totp-enroller-database-url';
 
 type PlatformTotpCliInput = {
-  mode: 'enroll' | 'reset';
+  mode: 'enroll' | 'reset' | 'rotate';
   authUid: string;
   io: TotpTerminalIo;
   directory: PlatformStaffDirectory;
@@ -56,7 +56,7 @@ export async function runPlatformTotpCli(input: PlatformTotpCliInput): Promise<n
       input.io.writeStatus('TOTP_ENROLLMENT_FAILED');
       return 1;
     }
-    input.io.writeStatus('TOTP_ENROLLED');
+    input.io.writeStatus(input.mode === 'rotate' ? 'TOTP_ROTATED' : 'TOTP_ENROLLED');
     return 0;
   } catch {
     // Deliberately discard errors: repository/driver errors can contain a DSN or secret material.
@@ -155,7 +155,7 @@ async function buildDefaultPlatformTotpCliDependencies(): Promise<{
   };
 }
 
-function defaultHandler(mode: 'enroll' | 'reset'): OpsCommandHandler {
+function defaultHandler(mode: 'enroll' | 'reset' | 'rotate'): OpsCommandHandler {
   return async (args: readonly string[], cliIo: CliIo) => {
     if (!stdin.isTTY || !stdout.isTTY) {
       cliIo.stderr('TOTP_TTY_REQUIRED');
@@ -195,4 +195,5 @@ export function registerDefaultPlatformTotpCommands(
 ): void {
   register('totp-enroll', defaultHandler('enroll'));
   register('totp-reset', defaultHandler('reset'));
+  register('totp-rotate', defaultHandler('rotate'));
 }

@@ -188,7 +188,7 @@ const expectedTrustRoot = [
     '0035_ops_alert_sender.sql',
     '69b8e5513de8669e01eaef934cc11ec8b7b45978ac5125b3377f04abb42c9cda'
   ],
-  ['0037_ops_platform_totp', '0037_ops_platform_totp.sql', '144e086d416e8cb4697abda556717e274e5597fc31e9ec8dc9009fef978935b4'],
+  ['0037_ops_platform_totp', '0037_ops_platform_totp.sql', '6c8822a64ed461399b7832768fa7b77eb5f66dc2344b59f4cc9075416b7940d7'],
   ['0038_ops_platform_grants', '0038_ops_platform_grants.sql', '2bd7617d8ed11f23455327f92ecde4c50de87b8777ff2057e319376084504530']
 ] as const;
 
@@ -293,6 +293,13 @@ describe('Ops migration manifest', () => {
     const grants = opsMigrationManifest.find(({ id }) => id === '0038_ops_platform_grants')!.sql;
     expect(totp).toContain('ops_platform_totp_factors');
     expect(totp).toContain('ops_totp_timestep_use');
+    expect(totp).toContain('ops_platform_totp_rotate_requests');
+    expect(totp).toContain("status IN ('pending', 'consumed', 'expired')");
+    const rotateRequests = totp.slice(
+      totp.indexOf('CREATE TABLE IF NOT EXISTS ops_platform_totp_rotate_requests'),
+      totp.indexOf('CREATE UNIQUE INDEX IF NOT EXISTS ops_platform_totp_one_pending_rotate_per_uid')
+    );
+    expect(rotateRequests).not.toMatch(/\b(?:encrypted_secret|otpauth_uri)\b/iu);
     expect(totp).toContain('PRIMARY KEY (factor_id, factor_generation, time_step)');
     expect(grants).toContain('ops_platform_grants');
     expect(grants).toContain('ops_totp_rate_limits');

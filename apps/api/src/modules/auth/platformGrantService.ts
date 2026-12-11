@@ -62,7 +62,7 @@ type RateLimitBucket = {
   maximum: number;
 };
 type GrantWriteResult = 'issued' | 'rate_limited' | 'replayed' | 'factor_changed';
-type StepWriteResult = 'consumed' | 'rate_limited' | 'replayed' | 'factor_changed';
+type RotateRequestWriteResult = 'requested' | 'rate_limited' | 'replayed' | 'factor_changed';
 
 type GrantDatabase = Pick<TransactionalQueryDatabase, 'query' | 'transaction'>;
 type GrantTransaction = Parameters<Parameters<TransactionalQueryDatabase['transaction']>[0]>[0];
@@ -84,14 +84,16 @@ export type PlatformGrantRepository = {
     buckets: readonly RateLimitBucket[];
     now: Date;
   }): Promise<GrantWriteResult>;
-  consumeTimeStep(input: {
+  createRotateRequest(input: {
+    requestId: string;
     authUid: string;
     factorId: string;
     factorGeneration: number;
     timeStep: number;
     buckets: readonly RateLimitBucket[];
-    now: Date;
-  }): Promise<StepWriteResult>;
+    requestedAt: Date;
+    expiresAt: Date;
+  }): Promise<RotateRequestWriteResult>;
 };
 
 const grantPolicies: Readonly<Record<GrantCapability, { lifetimeMs: number; reusable: boolean }>> = {
@@ -103,6 +105,7 @@ const grantPolicies: Readonly<Record<GrantCapability, { lifetimeMs: number; reus
 };
 
 const CHALLENGE_TTL_MS = 2 * 60_000;
+const ROTATE_REQUEST_TTL_MS = 10 * 60_000;
 const MAX_CHALLENGES = 10_000;
 const MAX_CHALLENGES_PER_ADMIN = 8;
 const AUTH_UID_RE = /^[A-Za-z0-9:_-]{1,256}$/u;
@@ -197,9 +200,11 @@ export class PostgresPlatformGrantRepository implements PlatformGrantRepository 
               ) AS enrolled,
               (SELECT max(generation) FROM ops_platform_totp_factors WHERE auth_uid = $1) AS generation,
               EXISTS (
-                SELECT 1 FROM ops_platform_totp_factors
-                 WHERE auth_uid = $1 AND state = 'pending' AND generation > 1
-                   AND expires_at > $2
+                SELECT 1 FROM ops_platform_totp_rotate_requests r
+                JOIN ops_platform_totp_factors f
+                  ON f.factor_id = r.factor_id AND f.generation = r.factor_generation
+                 WHERE r.auth_uid = $1 AND r.status = 'pending' AND r.expires_at > $2
+                   AND f.auth_uid = r.auth_uid AND f.state = 'active'
               ) AS "rotatePending"`,
       [authUid, now]
     );
@@ -267,16 +272,18 @@ export class PostgresPlatformGrantRepository implements PlatformGrantRepository 
     });
   }
 
-  async consumeTimeStep(input: {
+  async createRotateRequest(input: {
+    requestId: string;
     authUid: string;
     factorId: string;
     factorGeneration: number;
     timeStep: number;
     buckets: readonly RateLimitBucket[];
-    now: Date;
-  }): Promise<StepWriteResult> {
+    requestedAt: Date;
+    expiresAt: Date;
+  }): Promise<RotateRequestWriteResult> {
     return this.database.transaction(async (transaction) => {
-      if (!(await consumeRateLimitBuckets(transaction, input.buckets, input.now))) return 'rate_limited';
+      if (!(await consumeRateLimitBuckets(transaction, input.buckets, input.requestedAt))) return 'rate_limited';
       const active = await transaction.query<{ factor_id: string }>(
         `SELECT factor_id FROM ops_platform_totp_factors
           WHERE factor_id = $1 AND auth_uid = $2 AND generation = $3 AND state = 'active'
@@ -287,9 +294,37 @@ export class PostgresPlatformGrantRepository implements PlatformGrantRepository 
       const replay = await transaction.query<{ factor_id: string }>(
         `INSERT INTO ops_totp_timestep_use (factor_id, factor_generation, time_step, used_at)
          VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING factor_id`,
-        [input.factorId, input.factorGeneration, input.timeStep, input.now]
+        [input.factorId, input.factorGeneration, input.timeStep, input.requestedAt]
       );
-      return replay.rows.length ? 'consumed' : 'replayed';
+      if (!replay.rows.length) return 'replayed';
+      await transaction.query(
+        `UPDATE ops_platform_totp_rotate_requests
+            SET status = 'expired'
+          WHERE status = 'pending' AND expires_at <= $1`,
+        [input.requestedAt]
+      );
+      await transaction.query(
+        `DELETE FROM ops_platform_totp_rotate_requests
+          WHERE status = 'expired'`
+      );
+      await transaction.query(
+        `UPDATE ops_platform_totp_rotate_requests
+            SET status = 'expired'
+          WHERE auth_uid = $1 AND status = 'pending'`,
+        [input.authUid]
+      );
+      await transaction.query(
+        `DELETE FROM ops_platform_totp_rotate_requests
+          WHERE auth_uid = $1 AND status = 'expired'`,
+        [input.authUid]
+      );
+      await transaction.query(
+        `INSERT INTO ops_platform_totp_rotate_requests
+          (request_id, auth_uid, factor_id, factor_generation, status, requested_at, expires_at)
+         VALUES ($1, $2, $3, $4, 'pending', $5, $6)`,
+        [input.requestId, input.authUid, input.factorId, input.factorGeneration, input.requestedAt, input.expiresAt]
+      );
+      return 'requested';
     });
   }
 }
@@ -583,20 +618,23 @@ export function createPlatformGrantService(input: {
     async requestRotate(context, code, requestInfo = { clientIp: 'unknown' }) {
       const at = now();
       const { factor, timeStep, buckets } = await verifyCode(context, code, requestInfo.clientIp);
-      const result = await input.repository.consumeTimeStep({
+      const expiresAt = new Date(at.getTime() + ROTATE_REQUEST_TTL_MS);
+      const result = await input.repository.createRotateRequest({
+        requestId: issueId(),
         authUid: context.principal.authUid,
         factorId: factor.factorId,
         factorGeneration: factor.generation,
         timeStep,
         buckets,
-        now: at
+        requestedAt: at,
+        expiresAt
       });
       if (result === 'rate_limited') throw new PlatformGrantError('RATE_LIMITED');
       if (result === 'replayed') throw new PlatformGrantError('TOTP_REPLAYED');
       if (result === 'factor_changed') throw new PlatformGrantError('FACTOR_CHANGED');
       return {
         requested: true,
-        expiresAt: new Date(Math.min(at.getTime() + CHALLENGE_TTL_MS, context.deadline.getTime())).toISOString()
+        expiresAt: expiresAt.toISOString()
       };
     },
 
