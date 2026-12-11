@@ -2,7 +2,7 @@ import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createBrokerApi, type BrokerDependencies } from '../../broker/brokerApp.js';
-import type { OpsAuditListItem } from './privilegedAuditRoutes.js';
+import { createPrivilegedAuditRoutes, type OpsAuditListItem } from './privilegedAuditRoutes.js';
 
 const principal = {
   ref: { kind: 'platform_staff' as const, authUid: 'auth-user-1', sessionRef: 'a'.repeat(64) },
@@ -56,7 +56,42 @@ function makeDeps(overrides: Partial<BrokerDependencies> = {}) {
   return { deps, listOpsAudit };
 }
 
+async function invokeAuditRoute(query: Record<string, string>, currentTime: Date) {
+  const { deps, listOpsAudit } = makeDeps();
+  const route = createPrivilegedAuditRoutes({
+    flags: deps.flags,
+    privilegedAudit: deps.privilegedAudit
+  }, () => new Date(currentTime))['GET audit'];
+  const response = { status: vi.fn().mockReturnThis(), json: vi.fn() };
+
+  await route(
+    { principal, gate, requestId: 'audit-test', entry: {}, params: [] } as never,
+    { query } as never,
+    response as never
+  );
+
+  return { listOpsAudit, response };
+}
+
 describe('GET /broker/v1/audit', () => {
+  it.each([
+    { label: 'defaults from to the six-calendar-month cutoff', query: {}, expectedFrom: '2026-02-28T15:45:12.345Z' },
+    {
+      label: 'clamps an older requested from to the six-calendar-month cutoff',
+      query: { from: '2025-01-01T00:00:00.000Z' },
+      expectedFrom: '2026-02-28T15:45:12.345Z'
+    }
+  ])('$label at a month end', async ({ query, expectedFrom }) => {
+    const currentTime = new Date('2026-08-31T15:45:12.345Z');
+    const { listOpsAudit, response } = await invokeAuditRoute(query, currentTime);
+
+    expect(response.status).toHaveBeenCalledWith(200);
+    expect(listOpsAudit).toHaveBeenCalledWith(expect.objectContaining({
+      from: expectedFrom,
+      to: '2026-08-31T15:45:12.345Z'
+    }));
+  });
+
   it('returns only the safe, bounded projection from the privileged read model', async () => {
     const unsafeRow = {
       ...safeRow,
