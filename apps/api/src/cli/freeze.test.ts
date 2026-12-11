@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { createInMemoryReservationStore } from '../runtime/freezeGate.testing.js';
 import { createFreezeCommand, createReservationCloser, type FreezeCliDeps } from './freeze.js';
 import { withFlock } from './fileLock.js';
+import type { OpsFreezeControl } from './opsFreezeCli.js';
 
 type Drain = { state: 'on' | 'off' | 'unknown'; since: string | null; inflight: number };
 
@@ -24,6 +25,17 @@ function harness(overrides: Partial<FreezeCliDeps> = {}) {
   const store = createInMemoryReservationStore({ now: () => new Date(clock) });
   const out: string[] = [];
   const err: string[] = [];
+  const control: OpsFreezeControl = {
+    set: async (enabled, reason) => {
+      state.setCalls.push({ enabled, reason });
+      state.live = enabled;
+    },
+    read: async () => {
+      if (state.liveError) throw new Error('verifier down');
+      return { enabled: state.live, activeReservations: await store.countActive(), fenceVerified: true };
+    },
+    preflight: async () => ({ allowed: true })
+  };
   const deps: FreezeCliDeps = {
     store,
     lockPath: join(dir, 'activate.lock'),
@@ -36,10 +48,8 @@ function harness(overrides: Partial<FreezeCliDeps> = {}) {
       if (state.liveError) throw new Error('verifier down');
       return state.live;
     },
-    setFreeze: async (input) => {
-      state.setCalls.push({ enabled: input.enabled, reason: input.reason });
-      state.live = input.enabled;
-    },
+    control,
+    operatorId: 'test-operator',
     readDrain: async () => {
       if (state.drain instanceof Error) throw state.drain;
       return state.drain;

@@ -111,25 +111,41 @@ export function attachZaloRoutes(
         response.status(403).json({ error: 'csrf_required' });
         return;
       }
-      const createdAt = now();
-      const expiresAt = new Date(createdAt.getTime() + deps.config.linkTtlSeconds * 1000);
-      const code = createOpsZaloLinkCode();
-      deps.store.createZaloLinkCode({
-        codeHash: hashZaloLinkCode(code, deps.config.linkCodePepper),
-        accountId: request.opsSession!.accountId,
-        expiresAt: expiresAt.toISOString(),
-        createdAt: createdAt.toISOString()
+      const createCode = () => {
+        const createdAt = now();
+        const expiresAt = new Date(createdAt.getTime() + deps.config.linkTtlSeconds * 1000);
+        const code = createOpsZaloLinkCode();
+        deps.store.createZaloLinkCode({
+          codeHash: hashZaloLinkCode(code, deps.config.linkCodePepper),
+          accountId: request.opsSession!.accountId,
+          expiresAt: expiresAt.toISOString(),
+          createdAt: createdAt.toISOString()
+        });
+        deps.store.recordAuditEvent({
+          actorId: request.opsSession!.accountId,
+          action: 'zalo_link_code_created',
+          target: request.opsSession!.accountId,
+          details: { expiresAt: expiresAt.toISOString() },
+          occurredAt: createdAt.toISOString()
+        });
+        return { code, expiresAt: expiresAt.toISOString(), command: `/link ${code}` };
+      };
+      void (async () => {
+        const result = deps.freeze ? await deps.freeze.run(createCode) : createCode();
+        if (result === 'frozen') {
+          response.setHeader('Retry-After', '300');
+          response.status(503).json({ error: 'System maintenance is in progress', code: 'GLOBAL_WRITE_FREEZE' });
+          return;
+        }
+        response.status(201).json(result);
+      })().catch((error: unknown) => {
+        captureOpsException(error, {
+          code: 'UNHANDLED_OPS_EXCEPTION',
+          source: 'api',
+          status: 500
+        });
+        if (!response.headersSent) response.status(500).json({ error: 'internal_error' });
       });
-      deps.store.recordAuditEvent({
-        actorId: request.opsSession!.accountId,
-        action: 'zalo_link_code_created',
-        target: request.opsSession!.accountId,
-        details: { expiresAt: expiresAt.toISOString() },
-        occurredAt: createdAt.toISOString()
-      });
-      response
-        .status(201)
-        .json({ code, expiresAt: expiresAt.toISOString(), command: `/link ${code}` });
     });
 
   if (options.legacyBrowserApi !== false)
@@ -140,16 +156,34 @@ export function attachZaloRoutes(
         response.status(403).json({ error: 'csrf_required' });
         return;
       }
-      const at = now().toISOString();
-      deps.store.disableZaloLink(request.opsSession!.accountId, at);
-      deps.store.recordAuditEvent({
-        actorId: request.opsSession!.accountId,
-        action: 'zalo_link_disabled',
-        target: request.opsSession!.accountId,
-        details: {},
-        occurredAt: at
+      const disable = () => {
+        const at = now().toISOString();
+        deps.store.disableZaloLink(request.opsSession!.accountId, at);
+        deps.store.recordAuditEvent({
+          actorId: request.opsSession!.accountId,
+          action: 'zalo_link_disabled',
+          target: request.opsSession!.accountId,
+          details: {},
+          occurredAt: at
+        });
+        return true;
+      };
+      void (async () => {
+        const result = deps.freeze ? await deps.freeze.run(disable) : disable();
+        if (result === 'frozen') {
+          response.setHeader('Retry-After', '300');
+          response.status(503).json({ error: 'System maintenance is in progress', code: 'GLOBAL_WRITE_FREEZE' });
+          return;
+        }
+        response.status(204).end();
+      })().catch((error: unknown) => {
+        captureOpsException(error, {
+          code: 'UNHANDLED_OPS_EXCEPTION',
+          source: 'api',
+          status: 500
+        });
+        if (!response.headersSent) response.status(500).json({ error: 'internal_error' });
       });
-      response.status(204).end();
     });
 
   router.post('/api/zalo-bot/webhook', async (request, response) => {

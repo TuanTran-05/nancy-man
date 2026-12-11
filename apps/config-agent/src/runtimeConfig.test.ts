@@ -46,6 +46,7 @@ describe('readConfigAgentRuntimeConfig', () => {
   test('loads bounded paths, separate keys, peer identity, and fixed frame limit', () => {
     expect(readConfigAgentRuntimeConfig(environment)).toEqual({
       socketPath: '/run/edutrack-config-agent/agent.sock',
+      freezeVerifierSocketPath: '/run/edutrack-ops-api/config-agent-freeze.sock',
       catalogPath: '/etc/edutrack-config-agent/catalog.yaml',
       manifestPath: '/etc/edutrack-config-agent/manifest.yaml',
       protocolKeyPath: '/etc/edutrack-config-agent/credentials/protocol-hmac',

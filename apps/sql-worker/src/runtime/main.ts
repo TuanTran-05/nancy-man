@@ -30,6 +30,7 @@ import { readRelatedRows } from '../explorer/relatedRowReader.js';
 import type { DatabasePolicyApproval } from '../explorer/policyApproval.js';
 import { startWorkerProtocolServer } from '../protocol/server.js';
 import { createSqlWorkerCommandHandler } from './commandHandler.js';
+import { createSqlMutationReservationVerifier } from './reservationVerifierClient.js';
 import { createExpiringNonceStore } from './nonceStore.js';
 import type { DatabaseTargetId } from '../../../../packages/contracts/src/databaseExplorer.js';
 import type { DatabaseExplorerSchemaSnapshot } from '../../../../packages/contracts/src/databaseExplorer.js';
@@ -315,7 +316,11 @@ export async function startOpsSqlWorker(
   try {
     const workerInput: Parameters<typeof createSqlWorkerCommandHandler>[0] = {
       read: { enabled: false },
-      mutation: { enabled: false }
+      mutation: { enabled: false },
+      verifyReservation: createSqlMutationReservationVerifier({
+        socketPath: config.freezeVerifierSocketPath,
+        secret: credentials.hmacSecret
+      })
     };
     if (credentials.read.enabled) {
       const readCredentials = credentials.read;

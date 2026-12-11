@@ -12,6 +12,7 @@ export type Environment = Readonly<Record<string, string | undefined>>;
 
 export type ConfigAgentRuntimeConfig = Readonly<{
   socketPath: string;
+  freezeVerifierSocketPath: string;
   catalogPath: string;
   manifestPath: string;
   protocolKeyPath: string;
@@ -225,6 +226,16 @@ export function readConfigAgentRuntimeConfig(
     ['OPS_CONFIG_AGENT_SOCKET_PATH', 'CONFIG_AGENT_SOCKET_PATH'],
     '.sock'
   );
+  const freezeVerifierSocketPath = pathValue(
+    {
+      ...environment,
+      OPS_CONFIG_AGENT_FREEZE_VERIFIER_SOCKET_PATH:
+        environment.OPS_CONFIG_AGENT_FREEZE_VERIFIER_SOCKET_PATH ??
+        '/run/edutrack-ops-api/config-agent-freeze.sock'
+    },
+    ['OPS_CONFIG_AGENT_FREEZE_VERIFIER_SOCKET_PATH'],
+    '.sock'
+  );
   const catalogPath = pathValue(
     environment,
     ['OPS_CONFIG_AGENT_CATALOG_PATH', 'CONFIG_AGENT_CATALOG_PATH'],
@@ -322,6 +333,7 @@ export function readConfigAgentRuntimeConfig(
 
   const result: ConfigAgentRuntimeConfig = {
     socketPath,
+    freezeVerifierSocketPath,
     catalogPath,
     manifestPath,
     protocolKeyPath,

@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import type { ReservationStore } from '../runtime/freezeGate.js';
+import { runOpsFreezeCli, type OpsFreezeControl } from './opsFreezeCli.js';
 import { LockBusyError } from './fileLock.js';
 import type { CliIo, OpsCommandHandler } from './ops.js';
 
@@ -15,8 +16,9 @@ export type FreezeCliDeps = {
   sleep(ms: number): Promise<void>;
   /** `ops_bridge.read_freeze()` through the verifier DSN. Throws when unreadable. */
   readLive(): Promise<boolean>;
-  /** Writes `system_write_freeze` with the administrative DSN (`--database-url-file`). */
-  setFreeze(input: { enabled: boolean; reason: string; actor: string; databaseUrlFile?: string }): Promise<void>;
+  /** PM-C write capability and the shared nginx edge-fence verification. */
+  control: OpsFreezeControl;
+  operatorId: string;
   /** ops-web `GET /internal/v1/monitoring/freeze-drain`. Throws when unreachable. */
   readDrain(): Promise<DrainSnapshot>;
   /** Closes a reservation as `operator_reconciled` and writes the audit entry (one transaction). */
@@ -61,7 +63,7 @@ function validReason(value: string | undefined): value is string {
 
 export function createFreezeCommand(deps: FreezeCliDeps): OpsCommandHandler {
   const usage = (io: CliIo) => {
-    io.stderr('usage: edutrack-ops freeze on|off --reason <text> [--database-url-file <f>] [--lock-timeout <s>]');
+    io.stderr('usage: edutrack-ops freeze on|off --reason <text> [--lock-timeout <s>]');
     io.stderr('       edutrack-ops freeze status [--live] | wait-drain [--timeout <s>] | reconcile --id <uuid> --reason <text>');
     return 2;
   };
@@ -105,7 +107,6 @@ export function createFreezeCommand(deps: FreezeCliDeps): OpsCommandHandler {
     if (!validReason(reason)) return usage(io);
     const lockSeconds = Number(option(args, '--lock-timeout') ?? '30');
     if (!Number.isFinite(lockSeconds) || lockSeconds < 0) return usage(io);
-    const databaseUrlFile = option(args, '--database-url-file');
     try {
       return await deps.withLock(deps.lockPath, lockSeconds * 1000, async () => {
         const mark = deps.now().toISOString(); // BEFORE the update: observation can never precede it
@@ -113,14 +114,18 @@ export function createFreezeCommand(deps: FreezeCliDeps): OpsCommandHandler {
           await mkdir(dirname(deps.lastOnPath), { recursive: true });
           await writeFile(deps.lastOnPath, `${mark}\n`, { mode: 0o644 });
         }
-        await deps.setFreeze({
-          enabled,
-          reason,
-          actor: 'edutrack-ops-cli',
-          ...(databaseUrlFile ? { databaseUrlFile } : {})
-        });
-        io.stdout(enabled ? `freeze on T=${mark}` : 'freeze off');
-        return 0;
+        const code = await runOpsFreezeCli(
+          {
+            mode: enabled ? 'on' : 'off',
+            reason,
+            operatorId: deps.operatorId,
+            control: deps.control,
+            signal: AbortSignal.timeout(30_000)
+          },
+          io
+        );
+        if (code === 0 && enabled) io.stdout(`freeze on T=${mark}`);
+        return code;
       });
     } catch (error) {
       if (error instanceof LockBusyError) {

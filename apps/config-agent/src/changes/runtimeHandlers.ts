@@ -47,6 +47,7 @@ import {
 import { createHealthCheckRunner } from './healthCheckRunner.js';
 import {
   createApplyCoordinator,
+  type ApplyCoordinatorDependencies,
   type ApplyEvent,
   type SnapshotPayload,
   type StagedChangePayload
@@ -95,6 +96,7 @@ export type RuntimeMutationHandlerOptions = Readonly<{
   stagingKeys?: readonly ConstructorParameters<typeof DraftStore>[0]['stagingKey'][];
   snapshotKey: ConstructorParameters<typeof SnapshotStore>[0]['snapshotKey'];
   snapshotKeys?: readonly ConstructorParameters<typeof SnapshotStore>[0]['snapshotKey'][];
+  verifyReservation?: ApplyCoordinatorDependencies['verifyReservation'];
   executor?: ProcessExecutor;
   buildRedeploy?: (
     input: Readonly<{ runId: string; identity: BuildIdentity }>
@@ -829,6 +831,7 @@ export function createRuntimeMutationHandlers(
   };
 
   const coordinator = createApplyCoordinator({
+    ...(options.verifyReservation ? { verifyReservation: options.verifyReservation } : {}),
     readStaged: async (changeId) => {
       const staged = await draftStore.readStaged<ValidatedChangeDraft>(changeId);
       return staged ? asStaged(staged) : null;

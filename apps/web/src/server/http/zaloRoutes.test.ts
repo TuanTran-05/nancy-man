@@ -15,10 +15,16 @@ const config = {
   linkTtlSeconds: 600
 };
 
-function app(state: () => Promise<FreezeStateSnapshot>, withBarrier = true) {
+function app(
+  state: () => Promise<FreezeStateSnapshot>,
+  withBarrier = true,
+  legacyBrowserApi = false
+) {
   const store = {
     consumeZaloLink: vi.fn(() => ({ outcome: 'linked' as const, accountId: 'acc-1' })),
-    recordAuditEvent: vi.fn()
+    recordAuditEvent: vi.fn(),
+    createZaloLinkCode: vi.fn(),
+    disableZaloLink: vi.fn()
   };
   const confirmationSender = vi.fn<(config: unknown, text: string) => Promise<{ messageId: string }>>(
     async () => ({ messageId: 'm' })
@@ -28,12 +34,15 @@ function app(state: () => Promise<FreezeStateSnapshot>, withBarrier = true) {
     router,
     {
       store: store as never,
-      auth: {} as never,
+      auth: {
+        requireSession: () => ({ accountId: 'acc-1', csrfToken: 'csrf-1' }),
+        verifySessionCsrf: () => true
+      } as never,
       config,
       confirmationSender,
       ...(withBarrier ? { freeze: createLinkWriteBarrier({ readState: state }) } : {})
     },
-    { legacyBrowserApi: false }
+    { legacyBrowserApi }
   );
   const server = express();
   server.use(express.json());
@@ -79,6 +88,28 @@ describe('zalo webhook link completion and the write freeze', () => {
     const value = app(async () => ({ state: 'unknown', since: null }));
     await webhook(value.server).expect(200);
     expect(value.store.consumeZaloLink).not.toHaveBeenCalled();
+  });
+
+  it('frozenWebhookNeverMutatesLink', async () => {
+    const value = app(async () => ({ state: 'on', since: '2026-12-09T10:00:00.000Z' }), true, true);
+    const cookie = ['Cookie', '__Host-ops_session=test-session'] as const;
+
+    const create = await request(value.server)
+      .post('/api/zalo/link-code')
+      .set(...cookie)
+      .set('X-CSRF-Token', 'csrf-1');
+    expect(create.status).toBe(503);
+    expect(create.body).toMatchObject({ code: 'GLOBAL_WRITE_FREEZE' });
+    expect(value.store.createZaloLinkCode).not.toHaveBeenCalled();
+
+    const disable = await request(value.server)
+      .delete('/api/zalo/link')
+      .set(...cookie)
+      .set('X-CSRF-Token', 'csrf-1');
+    expect(disable.status).toBe(503);
+    expect(disable.body).toMatchObject({ code: 'GLOBAL_WRITE_FREEZE' });
+    expect(value.store.disableZaloLink).not.toHaveBeenCalled();
+    expect(value.store.recordAuditEvent).not.toHaveBeenCalled();
   });
 
   it('non-link messages are unaffected by freeze', async () => {

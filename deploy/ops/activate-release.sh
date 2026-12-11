@@ -340,11 +340,58 @@ for (const name of required) {
 }
 ' ${names}
 }
+validate_restored_fence_snapshot() {
+  local topology="$1" line file name_list
+  local -a names=()
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    file="$(cut -f3 <<< "$line")"
+    name_list="$(cut -f5 <<< "$line")"
+    IFS=',' read -r -a names <<< "$name_list"
+    local restored="$NGINX_DIRECTORY/$file"
+    [[ -f "$restored" && ! -L "$restored" ]] || return 1
+    node -e '
+const fs = require("node:fs");
+const source = fs.readFileSync(process.argv[1], "utf8").replace(/#[^\n]*/g, "");
+const required = process.argv.slice(2);
+const include = /include\s+\/etc\/nginx\/edutrack-freeze\.d\/\*\.conf\s*;/;
+const blocks = [];
+const re = /\bserver\s*\{/g;
+let match;
+while ((match = re.exec(source))) {
+  let depth = 1, i = re.lastIndex;
+  while (i < source.length && depth > 0) { const c = source[i++]; if (c === "{") depth++; else if (c === "}") depth--; }
+  if (depth !== 0) process.exit(1);
+  const body = source.slice(re.lastIndex, i);
+  const serverNames = [...body.matchAll(/server_name\s+([^;]+);/g)].flatMap((m) => m[1].trim().split(/\s+/));
+  if (/\bproxy_pass\b/.test(body) && serverNames.some((name) => required.includes(name))) {
+    blocks.push({ serverNames, hasInclude: include.test(body) });
+  }
+  re.lastIndex = i;
+}
+if (required.some((name) => !blocks.some((block) => block.serverNames.includes(name))) || blocks.some((block) => !block.hasInclude)) process.exit(1);
+' "$restored" "${names[@]}" || return 1
+  done < <(topology_active_vhosts "$topology")
+}
+invalidate_freeze_fence_verification() {
+  local path="$LOCK_DIRECTORY/freeze-fence-verified"
+  if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then return 1; fi
+  rm -f -- "$path"
+}
+write_freeze_fence_verification() {
+  local sha="$1" path="$LOCK_DIRECTORY/freeze-fence-verified" temporary
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  temporary="$(mktemp "$LOCK_DIRECTORY/.freeze-fence-verified.XXXXXX")" || return 1
+  chmod 0644 -- "$temporary" || { rm -f -- "$temporary"; return 1; }
+  printf 'freeze-fence-v1 %s\n' "$sha" > "$temporary" || { rm -f -- "$temporary"; return 1; }
+  mv -f -- "$temporary" "$path"
+}
 if [[ "$FLOOR_ACTIVE" == 1 ]]; then
   if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then ensure_test_directory "$LOCK_DIRECTORY"; else mkdir -p -- "$LOCK_DIRECTORY"; fi
   exec 9>"$LOCK_DIRECTORY/activate.lock"
   flock -w 60 9 || fail ACTIVATE_LOCK_BUSY
   if ! freeze_gate; then printf '%s\n' "$GATE_MESSAGE" >&2; exit "$GATE_CODE"; fi
+  invalidate_freeze_fence_verification || fail FREEZE_FENCE_STATE_INVALID
 fi
 
 readonly SERVICES=(
@@ -468,12 +515,19 @@ rollback() {
       esac
     fi
   done
+  if [[ "$skip_reload" != 1 && "$FLOOR_ACTIVE" == 1 ]]; then
+    if ! validate_restored_fence_snapshot "$CURRENT_TOPOLOGY" || ! validate_fence_include "$CURRENT_TOPOLOGY" || ! "$NGINX" -t >/dev/null 2>&1; then
+      printf 'RELEASE_ROLLBACK_FREEZE_INCLUDE_MISSING\n' >&2
+      skip_reload=1
+    fi
+  fi
   if [[ "$skip_reload" != 1 ]]; then
+    if [[ "$FLOOR_ACTIVE" == 1 ]]; then invalidate_freeze_fence_verification || rollback_failed=1; fi
     "$NGINX" -s reload >/dev/null 2>&1 || rollback_failed=1
-    # The restored configuration is live again: re-check the freeze include against the previous
-    # topology. Warn only (own marker); the primary exit code and message are unchanged.
     if [[ "$FLOOR_ACTIVE" == 1 ]] && ! validate_fence_include "$CURRENT_TOPOLOGY"; then
       printf 'RELEASE_ROLLBACK_FREEZE_INCLUDE_MISSING\n' >&2
+    elif [[ "$FLOOR_ACTIVE" == 1 && "$CURRENT_FLOOR" == 1 && -n "$previous" ]]; then
+      write_freeze_fence_verification "${previous##*/}" || rollback_failed=1
     fi
   fi
   cleanup_transaction || rollback_failed=1
@@ -565,6 +619,9 @@ fi
 "$NGINX" -s reload || rollback RELEASE_NGINX_RELOAD_FAILED
 if [[ "$FLOOR_ACTIVE" == 1 ]]; then
   validate_fence_include "$TARGET_TOPOLOGY" || rollback FREEZE_INCLUDE_MISSING 4
+  if [[ "$TARGET_FLOOR" == 1 ]]; then
+    write_freeze_fence_verification "$SHA" || rollback FREEZE_FENCE_STATE_WRITE_FAILED 4
+  fi
 fi
 if ! cleanup_transaction 2>/dev/null; then
   artifact_basename="${transaction_directory##*/}"

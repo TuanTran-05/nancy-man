@@ -7,6 +7,7 @@ import { createInventoryService } from './inventory/inventoryService.js';
 import { loadCatalogAndManifest } from './manifestLoader.js';
 import { loadEnvelopeKeys, type EnvelopeKey } from './crypto/encryptedEnvelope.js';
 import { createRuntimeMutationHandlers } from './changes/runtimeHandlers.js';
+import { createConfigApplyReservationVerifier } from './changes/reservationVerifierClient.js';
 import {
   readConfigAgentRuntimeConfig,
   type ConfigAgentRuntimeConfig,
@@ -238,7 +239,11 @@ export async function startConfigAgent(
             stagingKey: stagingKeys[0]!,
             snapshotKey: snapshotKeys[0]!,
             stagingKeys,
-            snapshotKeys
+            snapshotKeys,
+            verifyReservation: createConfigApplyReservationVerifier({
+              socketPath: config.freezeVerifierSocketPath,
+              secret: protocolKey
+            })
           })
         : undefined);
     const changeHandlers = enabledChangeHandlers(config, configuredHandlers);
