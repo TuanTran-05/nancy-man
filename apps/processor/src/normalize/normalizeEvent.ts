@@ -3,6 +3,8 @@ import type {
   TelemetrySource
 } from '../../../../packages/contracts/src/telemetry.js';
 
+export type SymbolicationStatus = 'symbolicated' | 'unavailable' | 'checksum_mismatch';
+
 export type NormalizedEvent = {
   eventId: `EVT_${string}`;
   occurredAt: Date;
@@ -25,6 +27,7 @@ export type NormalizedEvent = {
   tags: Record<string, string>;
   breadcrumbs: Array<{ at: string; category: string; message: string }>;
   stackFrames: string[];
+  symbolication: SymbolicationStatus;
   stackTrace?: string;
   componentStack?: string;
 };
@@ -105,6 +108,7 @@ export function normalizeEvent(input: {
     tags: envelope.context.tags ?? {},
     breadcrumbs: envelope.context.breadcrumbs ?? [],
     stackFrames: stackFrames(envelope.error.stack),
+    symbolication: 'unavailable',
     ...(envelope.error.stack ? { stackTrace: envelope.error.stack } : {}),
     ...(envelope.error.componentStack ? { componentStack: envelope.error.componentStack } : {})
   };

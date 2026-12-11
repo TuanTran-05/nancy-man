@@ -10,7 +10,6 @@ import type { TelemetryEnvelopeV1 } from '../../../../packages/contracts/src/tel
 import { FileObjectStore } from '../../../api/src/modules/releases/fileObjectStore.js';
 import type { NormalizedEvent } from '../normalize/normalizeEvent.js';
 import { processEnvelope, type IssueProcessorRepository } from '../issues/processEnvelope.js';
-import { readReleaseSymbolicationEnabled } from '../runtime/processorConfig.js';
 
 import { PostgresSourceMapStorage } from './postgresSourceMapStorage.js';
 import { createProcessorSymbolicator } from './releaseSymbolication.js';
@@ -77,7 +76,7 @@ async function objectStoreWith(content: string | null, declaredSha?: string) {
   if (content !== null) await store.putIfAbsent(key, content, sha(content));
   const storage = new PostgresSourceMapStorage(
     {
-      query: async <T>() => ({
+      queryWithSignal: async <T>() => ({
         rows: [{ objectKey: key, sha256: declaredSha ?? sha(content ?? 'x') }] as T[]
       })
     },
@@ -95,7 +94,10 @@ afterEach(async () => {
 describe('release symbolication from the private object store', () => {
   it('publishThenResolveReleaseFrame: resolves the original frame through metadata + private object', async () => {
     const { storage } = await objectStoreWith(sourceMap());
-    const symbolicator = createProcessorSymbolicator({ readMap: (query) => storage.find(query) });
+    const symbolicator = createProcessorSymbolicator({
+      readMap: (query, signal) => storage.find(query, signal),
+      isEnabled: async () => true
+    });
     const repository = capturingRepository();
 
     await processEnvelope(
@@ -106,6 +108,7 @@ describe('release symbolication from the private object store', () => {
 
     expect(repository.events).toHaveLength(1);
     expect(repository.events[0]?.stackFrames.some((frame) => frame.includes('src/handler.ts:12:5'))).toBe(true);
+    expect(repository.events[0]?.symbolication).toBe('symbolicated');
   });
 
   it('missing map: occurrence still recorded with the filtered generated frame', async () => {
@@ -115,22 +118,56 @@ describe('release symbolication from the private object store', () => {
     await processEnvelope(
       { envelopeId: 'env-1', receivedAt: new Date('2026-08-22T08:00:01.000Z'), envelope: envelope() },
       repository,
-      createProcessorSymbolicator({ readMap: (query) => storage.find(query) })
+      createProcessorSymbolicator({
+        readMap: (query, signal) => storage.find(query, signal),
+        isEnabled: async () => true
+      })
     );
 
     expect(repository.events).toHaveLength(1);
     expect(repository.events[0]?.stackFrames.join('\n')).toContain('app-abc123.js:1:10');
     expect(repository.events[0]?.stackFrames.join('\n')).not.toContain('src/handler.ts');
+    expect(repository.events[0]?.symbolication).toBe('unavailable');
+  });
+
+  it('release_metadata off returns safe fallback frames without reading map metadata or objects', async () => {
+    const readMap = vi.fn(async () => ({ content: sourceMap(), sha256: sha(sourceMap()) }));
+    const symbolicator = createProcessorSymbolicator({
+      readMap,
+      isEnabled: async () => false
+    });
+
+    await expect(symbolicator.symbolicate({ serviceName: 'edutrack-web', release, stack })).resolves.toEqual({
+      status: 'unavailable',
+      stackFrames: [generatedFrame]
+    });
+    expect(readMap).not.toHaveBeenCalled();
+  });
+
+  it('checks the current release_metadata flag for every occurrence so OFF stops later reads', async () => {
+    const isEnabled = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const readMap = vi.fn(async () => ({ content: sourceMap(), sha256: sha(sourceMap()) }));
+    const symbolicator = createProcessorSymbolicator({ readMap, isEnabled });
+
+    await symbolicator.symbolicate({ serviceName: 'edutrack-web', release, stack });
+    await symbolicator.symbolicate({ serviceName: 'edutrack-web', release, stack });
+
+    expect(isEnabled).toHaveBeenCalledTimes(2);
+    expect(readMap).toHaveBeenCalledTimes(1);
   });
 
   it.each([
-    ['corrupt map with matching checksum', async () => (await objectStoreWith('not json')).storage],
-    ['checksum mismatch', async () => (await objectStoreWith(sourceMap(), 'f'.repeat(64))).storage]
-  ])('%s: falls back to the generated frame without throwing', async (_name, build) => {
+    ['corrupt map with matching checksum', async () => (await objectStoreWith('not json')).storage, 'unavailable'],
+    ['checksum mismatch', async () => (await objectStoreWith(sourceMap(), 'f'.repeat(64))).storage, 'checksum_mismatch']
+  ])('%s: falls back to the generated frame without throwing', async (_name, build, status) => {
     const storage = await build();
-    const symbolicator = createProcessorSymbolicator({ readMap: (query) => storage.find(query) });
+    const symbolicator = createProcessorSymbolicator({
+      readMap: (query, signal) => storage.find(query, signal),
+      isEnabled: async () => true
+    });
 
     await expect(symbolicator.symbolicate({ serviceName: 'edutrack-web', release, stack })).resolves.toEqual({
+      status,
       stackFrames: [generatedFrame]
     });
   });
@@ -139,22 +176,43 @@ describe('release symbolication from the private object store', () => {
     const failing = createProcessorSymbolicator({
       readMap: async () => {
         throw new Error('EACCES: /var/lib/edutrack-ops/object-store secret-path');
-      }
+      },
+      isEnabled: async () => true
     });
     const huge = 'x'.repeat(10 * 1024 * 1024 + 1);
-    const oversize = createProcessorSymbolicator({ readMap: async () => ({ content: huge, sha256: sha(huge) }) });
-    const hung = createProcessorSymbolicator({ readMap: () => new Promise(() => undefined), timeoutMs: 20 });
+    const oversize = createProcessorSymbolicator({
+      readMap: async () => ({ content: huge, sha256: sha(huge) }),
+      isEnabled: async () => true
+    });
+    let aborted = false;
+    const hung = createProcessorSymbolicator({
+      readMap: (_query, signal) =>
+        new Promise((resolve) => {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              aborted = true;
+              resolve(null);
+            },
+            { once: true }
+          );
+        }),
+      isEnabled: async () => true,
+      timeoutMs: 20
+    });
 
     for (const symbolicator of [failing, oversize, hung]) {
       await expect(symbolicator.symbolicate({ serviceName: 'edutrack-web', release, stack })).resolves.toEqual({
+        status: 'unavailable',
         stackFrames: [generatedFrame]
       });
     }
+    expect(aborted).toBe(true);
   });
 
   it('rejects unsafe service/release/file names before touching the store', async () => {
     const readMap = vi.fn(async () => null);
-    const symbolicator = createProcessorSymbolicator({ readMap });
+    const symbolicator = createProcessorSymbolicator({ readMap, isEnabled: async () => true });
 
     await symbolicator.symbolicate({ serviceName: '../etc', release, stack });
     await symbolicator.symbolicate({ serviceName: 'edutrack-web', release: 'not-a-sha', stack });
@@ -167,9 +225,4 @@ describe('release symbolication from the private object store', () => {
     expect(readMap).not.toHaveBeenCalled();
   });
 
-  it('is gated by OPS_RELEASE_SYMBOLICATION, default off', () => {
-    expect(readReleaseSymbolicationEnabled({})).toBe(false);
-    expect(readReleaseSymbolicationEnabled({ OPS_RELEASE_SYMBOLICATION: 'true' })).toBe(true);
-    expect(() => readReleaseSymbolicationEnabled({ OPS_RELEASE_SYMBOLICATION: 'yes' })).toThrow(/OPS_RELEASE_SYMBOLICATION/);
-  });
 });

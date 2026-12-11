@@ -1,6 +1,7 @@
 import { captureOpsException } from '../../telemetry/runtimeTelemetry.js';
 
 import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, readFile, unlink } from 'node:fs/promises';
 import { dirname, resolve, sep } from 'node:path';
 
@@ -110,14 +111,50 @@ export class FileObjectStore {
     return result;
   }
 
-  async get(key: string): Promise<string | null> {
+  async get(
+    key: string,
+    options: { maxBytes?: number; signal?: AbortSignal } = {}
+  ): Promise<string | null> {
+    const maxBytes = options.maxBytes ?? 10 * 1024 * 1024;
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+      throw new Error('Object read byte limit must be a non-negative safe integer');
+    }
+    const signal = options.signal;
+    const abortError = () => {
+      const error = new Error('Object read was aborted');
+      error.name = 'AbortError';
+      return error;
+    };
+    if (signal?.aborted) throw abortError();
+
     const objectPath = this.objectPath(key);
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    let stream: ReturnType<Awaited<ReturnType<typeof open>>['createReadStream']> | undefined;
     try {
-      const details = await lstat(objectPath);
-      if (!details.isFile() || details.isSymbolicLink())
+      // O_NOFOLLOW closes the lstat/open race and keeps the private object read on a regular file.
+      handle = await open(objectPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const details = await handle.stat();
+      if (!details.isFile())
         throw new Error('Stored object is not a regular file');
-      return await readFile(objectPath, 'utf8');
+      if (details.size > maxBytes) return null;
+      if (signal?.aborted) throw abortError();
+
+      stream = handle.createReadStream({ autoClose: false, ...(signal ? { signal } : {}) });
+      const chunks: Buffer[] = [];
+      let byteLength = 0;
+      for await (const value of stream) {
+        const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value as Uint8Array);
+        byteLength += chunk.byteLength;
+        if (byteLength > maxBytes) {
+          stream.destroy();
+          return null;
+        }
+        chunks.push(chunk);
+      }
+      if (signal?.aborted) throw abortError();
+      return Buffer.concat(chunks, byteLength).toString('utf8');
     } catch (error) {
+      if ((error as { name?: string }).name === 'AbortError' || signal?.aborted) throw abortError();
       captureOpsException(error, {
         code: 'UNHANDLED_OPS_EXCEPTION',
         source: 'document_store',
@@ -125,6 +162,9 @@ export class FileObjectStore {
       });
       if ((error as { code?: string }).code === 'ENOENT') return null;
       throw error;
+    } finally {
+      stream?.destroy();
+      await handle?.close().catch(() => undefined);
     }
   }
 }

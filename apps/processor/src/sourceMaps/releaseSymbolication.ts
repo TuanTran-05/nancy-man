@@ -4,6 +4,7 @@ import { SourceMapService } from './sourceMapService.js';
 
 type MapQuery = { serviceName: string; release: string; generatedFile: string };
 type StoredMap = { content: string; sha256: string };
+type SymbolicationStatus = 'symbolicated' | 'unavailable' | 'checksum_mismatch';
 
 const maximumMapBytes = 10 * 1024 * 1024;
 const defaultReadTimeoutMs = 2_000;
@@ -20,26 +21,27 @@ function reportUnavailable(reason: string): void {
   });
 }
 
-function withDeadline<T>(operation: Promise<T>, timeoutMs: number): Promise<T | 'timeout'> {
-  let timer: NodeJS.Timeout | undefined;
-  const deadline = new Promise<'timeout'>((resolve) => {
-    timer = setTimeout(() => resolve('timeout'), timeoutMs);
-  });
-  return Promise.race([operation, deadline]).finally(() => clearTimeout(timer));
+function isAbort(error: unknown): boolean {
+  return (error as { name?: string } | null)?.name === 'AbortError';
 }
 
 /**
- * Symbolicates stacks using maps held only in the private object store (read via `readMap`).
- * Every failure (missing/corrupt/oversize map, read error, timeout, unsafe names) falls back to
- * the already-filtered generated frames; it never throws and never exposes map content.
+ * Symbolicates from the private object store only while the live release_metadata flag is on.
+ * One deadline signal covers flag lookup, PostgreSQL metadata reads, and file reads.
  */
 export function createProcessorSymbolicator(input: {
-  readMap: (query: MapQuery) => Promise<StoredMap | null>;
+  readMap: (query: MapQuery, signal: AbortSignal) => Promise<StoredMap | null>;
+  isEnabled: (signal: AbortSignal) => Promise<boolean>;
   timeoutMs?: number;
-}): { symbolicate: (query: { serviceName: string; release: string; stack?: string }) => Promise<{ stackFrames: string[] }> } {
+}): {
+  symbolicate: (query: { serviceName: string; release: string; stack?: string }) => Promise<{
+    status: SymbolicationStatus;
+    stackFrames: string[];
+  }>;
+} {
   const timeoutMs = input.timeoutMs ?? defaultReadTimeoutMs;
 
-  async function safeRead(query: MapQuery): Promise<StoredMap | null> {
+  async function safeRead(query: MapQuery, signal: AbortSignal): Promise<StoredMap | null> {
     if (
       !servicePattern.test(query.serviceName) ||
       !releasePattern.test(query.release) ||
@@ -48,11 +50,7 @@ export function createProcessorSymbolicator(input: {
       return null;
     }
     try {
-      const result = await withDeadline(input.readMap(query), timeoutMs);
-      if (result === 'timeout') {
-        reportUnavailable('read timed out');
-        return null;
-      }
+      const result = await input.readMap(query, signal);
       if (!result) return null;
       if (Buffer.byteLength(result.content, 'utf8') > maximumMapBytes) {
         reportUnavailable('map exceeds size limit');
@@ -66,21 +64,44 @@ export function createProcessorSymbolicator(input: {
         return null;
       }
       return result;
-    } catch {
-      reportUnavailable('read failed');
+    } catch (error) {
+      if (!isAbort(error)) reportUnavailable('read failed');
       return null;
     }
   }
 
-  const service = new SourceMapService({ find: safeRead });
+  const fallback = new SourceMapService({ find: async () => null });
   return {
     async symbolicate(query) {
+      const controller = new AbortController();
+      let resolveTimeout!: () => void;
+      const timeout = new Promise<'timeout'>((resolve) => {
+        resolveTimeout = () => resolve('timeout');
+      });
+      const timer = setTimeout(() => {
+        controller.abort();
+        resolveTimeout();
+      }, timeoutMs);
+
+      const operation = (async () => {
+        if (!(await input.isEnabled(controller.signal))) return fallback.symbolicate(query);
+        return new SourceMapService({
+          find: (mapQuery) => safeRead(mapQuery, controller.signal)
+        }).symbolicate(query);
+      })();
+
       try {
-        const { stackFrames } = await service.symbolicate(query);
-        return { stackFrames };
-      } catch {
-        reportUnavailable('symbolication failed');
-        return { stackFrames: [] };
+        const result = await Promise.race([operation, timeout]);
+        if (result === 'timeout') {
+          reportUnavailable('read timed out');
+          return fallback.symbolicate(query);
+        }
+        return result;
+      } catch (error) {
+        if (!isAbort(error)) reportUnavailable('symbolication failed');
+        return fallback.symbolicate(query);
+      } finally {
+        clearTimeout(timer);
       }
     }
   };

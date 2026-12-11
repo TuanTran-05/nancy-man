@@ -5,7 +5,8 @@ export default defineConfig({
     include: [
       'apps/sql-worker/src/security/databaseExplorerPostgres.integration.test.ts',
       'apps/api/src/modules/database/databaseAudit.integration.test.ts',
-      'apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts'
+      'apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts',
+      'apps/api/src/modules/issues/postgresIssueInbox.postgres.test.ts'
     ],
     fileParallelism: false,
     testTimeout: 60_000,

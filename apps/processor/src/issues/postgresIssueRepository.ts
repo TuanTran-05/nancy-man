@@ -154,7 +154,13 @@ class PostgresIssueOperations implements IssueProcessorOperations {
         event.safeMessage,
         event.stackTrace ?? null,
         event.componentStack ?? null,
-        JSON.stringify({ service: event.service, release: event.release, tags: event.tags }),
+        JSON.stringify({
+          service: event.service,
+          release: event.release,
+          tags: event.tags,
+          frames: event.stackFrames,
+          symbolication: event.symbolication
+        }),
         JSON.stringify(event.breadcrumbs)
       ]
     );

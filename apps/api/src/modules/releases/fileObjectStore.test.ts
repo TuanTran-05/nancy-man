@@ -57,4 +57,22 @@ describe('FileObjectStore', () => {
       )
     ).rejects.toThrow(/object key/i);
   });
+
+  it('returns no object over the byte cap and honors an already-aborted read signal', async () => {
+    const { store } = await createStore();
+    const key = 'source-maps/edutrack-web/0123456789abcdef0123456789abcdef01234567/map.map';
+    const content = '{"version":3,"sources":[]}';
+    await store.putIfAbsent(
+      key,
+      content,
+      'b5691f8a847392ee794040463cee258770a825b5f15b9eceb1699c55f5fbbc5d'
+    );
+
+    await expect(store.get(key, { maxBytes: 8 })).resolves.toBeNull();
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      store.get(key, { maxBytes: 1024, signal: controller.signal })
+    ).rejects.toMatchObject({ name: 'AbortError' });
+  });
 });

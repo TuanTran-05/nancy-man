@@ -5,6 +5,9 @@ import { Client } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { migrateOpsDatabase } from '../../../../../packages/db/src/migrate.js';
+import type { TelemetryEnvelopeV1 } from '../../../../../packages/contracts/src/telemetry.js';
+import { PostgresIssueRepository } from '../../../../processor/src/issues/postgresIssueRepository.js';
+import { processEnvelope } from '../../../../processor/src/issues/processEnvelope.js';
 import { PostgresIssueInbox } from './postgresIssueInbox.js';
 
 // Real PostgreSQL, OM-16. Only the shared test cluster and a private orch_om16_* DB are accepted.
@@ -75,6 +78,48 @@ describe.skipIf(!adminUrl)('OM-16 issue inbox (real PostgreSQL)', () => {
   }
 
   const ids = (page: { issues: Array<{ id: string }> }) => page.issues.map((i) => i.id);
+
+  function processorRepository(): PostgresIssueRepository {
+    const query = async <T>(sql: string, parameters: readonly unknown[] = []) => ({
+      rows: (await client.query(sql, [...parameters] as never[])).rows as T[]
+    });
+    return new PostgresIssueRepository({
+      query,
+      transaction: async <T>(operation: (database: { query: typeof query }) => Promise<T>) => {
+        await client.query('BEGIN');
+        try {
+          const result = await operation({ query });
+          await client.query('COMMIT');
+          return result;
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        }
+      }
+    });
+  }
+
+  function telemetryEnvelope(input: { eventId: string; safeMessage: string }): TelemetryEnvelopeV1 {
+    return {
+      schemaVersion: 1,
+      eventId: input.eventId as `EVT_${string}`,
+      idempotencyKey: `idem-${randomUUID()}`,
+      capturedAt: new Date().toISOString(),
+      source: 'api',
+      level: 'error',
+      error: {
+        name: 'TypeError',
+        code: 'OM26_SYMBOLICATION',
+        safeMessage: input.safeMessage,
+        stack: 'TypeError: failed\n    at handle (https://vps.thienuy.edu.vn/assets/app.js:1:10)'
+      },
+      context: {
+        release: 'a'.repeat(40),
+        service: 'edutrack-web',
+        environment: 'production'
+      }
+    };
+  }
 
   beforeAll(async () => {
     admin = new Client({ connectionString: adminUrl });
@@ -271,6 +316,59 @@ describe.skipIf(!adminUrl)('OM-16 issue inbox (real PostgreSQL)', () => {
     ).rejects.toMatchObject({
       code: 'INVALID_ISSUE_CURSOR'
     });
+  });
+
+  it('persists symbolicated frames and unavailable status through the production repository into issue detail', async () => {
+    const repository = processorRepository();
+    const receivedAt = new Date();
+    const symbolicated = await processEnvelope(
+      {
+        envelopeId: randomUUID(),
+        receivedAt,
+        ingestClientId: clientId,
+        envelope: telemetryEnvelope({
+          eventId: `EVT_${randomUUID()}`,
+          safeMessage: 'symbolicated occurrence'
+        })
+      },
+      repository,
+      {
+        symbolicate: async () => ({
+          status: 'symbolicated',
+          stackFrames: ['handle (src/handler.ts:12:5)']
+        })
+      }
+    );
+    const symbolicatedDetail = await inbox.detail(symbolicated.issueId);
+    expect(symbolicatedDetail?.events[0]).toMatchObject({
+      frames: ['handle (src/handler.ts:12:5)'],
+      symbolication: 'symbolicated'
+    });
+
+    const unavailable = await processEnvelope(
+      {
+        envelopeId: randomUUID(),
+        receivedAt,
+        ingestClientId: clientId,
+        envelope: telemetryEnvelope({
+          eventId: `EVT_${randomUUID()}`,
+          safeMessage: 'map unavailable occurrence'
+        })
+      },
+      repository,
+      {
+        symbolicate: async () => ({
+          status: 'unavailable',
+          stackFrames: ['handle (https://vps.thienuy.edu.vn/assets/app.js:1:10)']
+        })
+      }
+    );
+    const unavailableDetail = await inbox.detail(unavailable.issueId);
+    expect(unavailableDetail?.events[0]).toMatchObject({
+      frames: ['handle (https://vps.thienuy.edu.vn/assets/app.js:1:10)'],
+      symbolication: 'unavailable'
+    });
+    expect(unavailableDetail?.events).toHaveLength(1);
   });
 
   it('uses the (last_seen_at DESC, id DESC) index for an unfiltered page (EXPLAIN evidence)', async () => {

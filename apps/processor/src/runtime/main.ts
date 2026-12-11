@@ -19,6 +19,8 @@ import { PostgresIssueRepository } from '../issues/postgresIssueRepository.js';
 import { PostgresProcessorQueue } from '../queue/postgresProcessorQueue.js';
 import { PostgresSourceMapStorage } from '../sourceMaps/postgresSourceMapStorage.js';
 import { createProcessorSymbolicator } from '../sourceMaps/releaseSymbolication.js';
+import { createAbortablePoolQuery } from '../sourceMaps/abortablePoolQuery.js';
+import { createReleaseMetadataFlagReader } from '../sourceMaps/releaseMetadataFlag.js';
 import {
   captureOpsException,
   createProcessorRuntimeTelemetry,
@@ -31,8 +33,7 @@ import { processLogRecord } from '../issues/processLogRecord.js';
 import {
   readLogPromotionEnabled,
   readProcessorMaxAttempts,
-  readProcessorPollInterval,
-  readReleaseSymbolicationEnabled
+  readProcessorPollInterval
 } from './processorConfig.js';
 import { runProcessorDaemon } from './runProcessorDaemon.js';
 
@@ -52,7 +53,6 @@ export async function startOpsProcessor(
   const pollIntervalMs = readProcessorPollInterval(environment);
   const maxAttempts = readProcessorMaxAttempts(environment);
   const logPromotionEnabled = readLogPromotionEnabled(environment);
-  const releaseSymbolicationEnabled = readReleaseSymbolicationEnabled(environment);
   const resolver = new FileSecretResolver(config.secretDirectory);
   const telemetryHmacSecret = config.telemetry.enabled
     ? await resolver.resolve(config.telemetry.hmacSecretReference)
@@ -105,12 +105,15 @@ export async function startOpsProcessor(
     await database.query('SELECT 1');
     const queue = new PostgresProcessorQueue(database);
     const repository = new PostgresIssueRepository(database);
-    const sourceMapStorage = releaseSymbolicationEnabled
-      ? new PostgresSourceMapStorage(database, new FileObjectStore(config.objectStoreDirectory))
-      : undefined;
-    const sourceMaps = sourceMapStorage
-      ? createProcessorSymbolicator({ readMap: (query) => sourceMapStorage.find(query) })
-      : undefined;
+    const queryWithSignal = createAbortablePoolQuery(runtimePool);
+    const sourceMapStorage = new PostgresSourceMapStorage(
+      { queryWithSignal },
+      new FileObjectStore(config.objectStoreDirectory)
+    );
+    const sourceMaps = createProcessorSymbolicator({
+      readMap: (query, signal) => sourceMapStorage.find(query, signal),
+      isEnabled: createReleaseMetadataFlagReader({ queryWithSignal })
+    });
     const workerId = `ops-processor:${hostname()}:${process.pid}`;
     let stopping = false;
     const finished = runProcessorDaemon({
@@ -122,7 +125,7 @@ export async function startOpsProcessor(
           repository,
           telemetry,
           maxAttempts,
-          ...(sourceMaps ? { sourceMaps } : {})
+          sourceMaps
         }),
       wait,
       shouldStop: () => stopping

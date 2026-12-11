@@ -3,7 +3,7 @@ import { captureOpsException } from '../telemetry/runtimeTelemetry.js';
 import type { TelemetryEnvelopeV1 } from '../../../../packages/contracts/src/telemetry.js';
 
 import { fingerprintEvent } from './fingerprint.js';
-import { normalizeEvent, type NormalizedEvent } from '../normalize/normalizeEvent.js';
+import { normalizeEvent, type NormalizedEvent, type SymbolicationStatus } from '../normalize/normalizeEvent.js';
 
 type IssueStatus = 'new' | 'acknowledged' | 'investigating' | 'resolved' | 'ignored' | 'regressed';
 
@@ -66,7 +66,7 @@ export async function processEnvelope(
       serviceName: string;
       release: string;
       stack?: string;
-    }) => Promise<{ stackFrames: string[] }>;
+    }) => Promise<{ status: SymbolicationStatus; stackFrames: string[] }>;
   }
 ): Promise<{
   issueId: string;
@@ -89,13 +89,18 @@ export async function processEnvelope(
         stack: event.stackTrace
       });
       // An empty result means "unavailable": keep the already-filtered generated frames.
-      if (symbolicated.stackFrames.length > 0) event = { ...event, stackFrames: symbolicated.stackFrames };
+      event = {
+        ...event,
+        symbolication: symbolicated.status,
+        ...(symbolicated.stackFrames.length > 0 ? { stackFrames: symbolicated.stackFrames } : {})
+      };
     } catch (error) {
       captureOpsException(error, {
         code: 'UNHANDLED_OPS_EXCEPTION',
         source: 'job',
         status: 500
       });
+      event = { ...event, symbolication: 'unavailable' };
       // Persist the sanitized generated stack; source-map failures must not drop an error occurrence.
     }
   }

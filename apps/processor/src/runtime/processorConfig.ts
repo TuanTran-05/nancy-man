@@ -15,7 +15,6 @@ export function readProcessorPollInterval(environment: Environment): number {
   }
   return pollIntervalMs;
 }
-
 export function readProcessorMaxAttempts(environment: Environment): number {
   const configured = environment.OPS_PROCESSOR_MAX_ATTEMPTS;
   if (configured === undefined) return defaultMaxAttempts;
@@ -35,12 +34,4 @@ export function readLogPromotionEnabled(environment: Environment): boolean {
   if (configured === undefined || configured === 'false') return false;
   if (configured === 'true') return true;
   throw new Error('OPS_LOG_PROMOTE_ISSUES must be true or false');
-}
-
-/** OPS_RELEASE_SYMBOLICATION: default false = processor keeps filtered generated stacks (flag release_metadata gates the private-store reader). */
-export function readReleaseSymbolicationEnabled(environment: Environment): boolean {
-  const configured = environment.OPS_RELEASE_SYMBOLICATION;
-  if (configured === undefined || configured === 'false') return false;
-  if (configured === 'true') return true;
-  throw new Error('OPS_RELEASE_SYMBOLICATION must be true or false');
 }
