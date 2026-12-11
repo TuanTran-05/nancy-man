@@ -1,3 +1,5 @@
+import { performance } from 'node:perf_hooks';
+
 import type {
   OpsRuntimeDatabase,
   OpsTransaction
@@ -105,6 +107,28 @@ function targetPartitionTs(stream: StreamName, direction: BackfillDirection): st
 const count = async (tx: OpsTransaction, sql: string, parameters: unknown[]): Promise<number> =>
   Number((await tx.query<{ n: string }>(sql, parameters)).rows[0]?.n ?? '0');
 
+function parityTimeoutError(): Error & { code: string } {
+  const error = new Error('OPS_PARITY_TIMEOUT') as Error & { code: string };
+  error.code = '57014';
+  return error;
+}
+
+function remainingTimeoutMs(deadlineAt: number): number {
+  return Math.ceil(deadlineAt - performance.now());
+}
+
+function withDeadline(tx: OpsTransaction, deadlineAt: number): OpsTransaction {
+  return {
+    query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+      const remainingMs = remainingTimeoutMs(deadlineAt);
+      if (remainingMs <= 0) throw parityTimeoutError();
+      await tx.query(`SET LOCAL statement_timeout = '${remainingMs}ms'`);
+      if (remainingTimeoutMs(deadlineAt) <= 0) throw parityTimeoutError();
+      return tx.query<T>(sql, parameters);
+    }
+  };
+}
+
 async function compareStream(
   tx: OpsTransaction,
   input: {
@@ -126,8 +150,10 @@ async function compareStream(
   const params = [input.from, input.through];
   // V2 also accepts sources the legacy CHECK forbids; the backfill skips those, so parity ignores them.
   const sourceFilter = direction === 'daily-to-legacy' ? `AND s.source IN ${legacySources}` : '';
-  const sourceWindow = `s.${source.ts} >= $1::timestamptz AND s.${source.ts} <= $2::timestamptz ${sourceFilter}`;
-  const targetWindow = `t.${target.ts} >= $1::timestamptz AND t.${target.ts} <= $2::timestamptz`;
+  const sourceWindowTs = stream === 'events' ? 's.occurred_at' : `s.${source.ts}`;
+  const targetWindowTs = stream === 'events' ? 't.occurred_at' : `t.${target.ts}`;
+  const sourceWindow = `${sourceWindowTs} >= $1::timestamptz AND ${sourceWindowTs} <= $2::timestamptz ${sourceFilter}`;
+  const targetWindow = `${targetWindowTs} >= $1::timestamptz AND ${targetWindowTs} <= $2::timestamptz`;
 
   const partitionsMissing = await count(
     tx,
@@ -173,21 +199,28 @@ export async function compareErrorParity(input: ParityInput): Promise<ParityResu
   const { from, timeoutMs } = validate(input);
   const { watermark, direction } = input;
   const legacyEnvelopes = 'ingest_envelopes';
+  const deadlineAt = performance.now() + timeoutMs;
 
   try {
     return await input.database.transaction(async (tx: OpsTransaction) => {
       // One snapshot for every query, and no way to write.
+      if (remainingTimeoutMs(deadlineAt) <= 0) throw parityTimeoutError();
       await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
-      await tx.query(`SET LOCAL statement_timeout = '${timeoutMs}ms'`);
-      await tx.query(`SET LOCAL lock_timeout = '${timeoutMs}ms'`);
+      const statementTimeoutMs = remainingTimeoutMs(deadlineAt);
+      if (statementTimeoutMs <= 0) throw parityTimeoutError();
+      await tx.query(`SET LOCAL statement_timeout = '${statementTimeoutMs}ms'`);
+      const lockTimeoutMs = remainingTimeoutMs(deadlineAt);
+      if (lockTimeoutMs <= 0) throw parityTimeoutError();
+      await tx.query(`SET LOCAL lock_timeout = '${lockTimeoutMs}ms'`);
+      const boundedTx = withDeadline(tx, deadlineAt);
 
-      const envelopes = await compareStream(tx, {
+      const envelopes = await compareStream(boundedTx, {
         stream: 'envelopes',
         direction,
         from,
         through: watermark.envelopesThrough
       });
-      const events = await compareStream(tx, {
+      const events = await compareStream(boundedTx, {
         stream: 'events',
         direction,
         from,
@@ -211,7 +244,7 @@ export async function compareErrorParity(input: ParityInput): Promise<ParityResu
 
       // Claim/processing state of every matched envelope; a processing row on one side only counts.
       let stateMismatch = await count(
-        tx,
+        boundedTx,
         `SELECT count(*)::text AS n
            FROM ${envSides.source.table} s
            JOIN ${envSides.target.table} t ON ${envMatch}
@@ -222,7 +255,7 @@ export async function compareErrorParity(input: ParityInput): Promise<ParityResu
               OR md5(${processingRow('sp')}) <> md5(${processingRow('tp')}))`,
         envParams
       );
-      const generation = await tx.query<{ epoch: string }>(
+      const generation = await boundedTx.query<{ epoch: string }>(
         'SELECT epoch::text AS epoch FROM ops_schema_generation WHERE singleton = true'
       );
       if (generation.rows.length !== 1 || generation.rows[0]?.epoch !== watermark.epoch) {
@@ -230,7 +263,7 @@ export async function compareErrorParity(input: ParityInput): Promise<ParityResu
       }
       // Dead letters pointing at an envelope that exists in neither store.
       stateMismatch += await count(
-        tx,
+        boundedTx,
         `SELECT count(*)::text AS n FROM ingest_dead_letters dl
           WHERE dl.envelope_id IS NOT NULL
             AND dl.received_at >= $1::timestamptz AND dl.received_at <= $2::timestamptz
@@ -243,17 +276,17 @@ export async function compareErrorParity(input: ParityInput): Promise<ParityResu
       const eventSourceFilter =
         direction === 'daily-to-legacy' ? `AND s.source IN ${legacySources}` : '';
       stateMismatch += await count(
-        tx,
+        boundedTx,
         `WITH side_counts AS (
            SELECT s.issue_id, count(*) AS n, max(s.occurred_at) AS latest
              FROM ${evtSides.source.table} s
-            WHERE s.${evtSides.source.ts} >= $1::timestamptz AND s.${evtSides.source.ts} <= $2::timestamptz
+            WHERE s.occurred_at >= $1::timestamptz AND s.occurred_at <= $2::timestamptz
               ${eventSourceFilter}
             GROUP BY s.issue_id
            UNION ALL
            SELECT t.issue_id, count(*) AS n, max(t.occurred_at) AS latest
              FROM ${evtSides.target.table} t
-            WHERE t.${evtSides.target.ts} >= $1::timestamptz AND t.${evtSides.target.ts} <= $2::timestamptz
+            WHERE t.occurred_at >= $1::timestamptz AND t.occurred_at <= $2::timestamptz
             GROUP BY t.issue_id
          ), grouped AS (
            SELECT issue_id, max(n) AS n, max(latest) AS latest FROM side_counts GROUP BY issue_id
@@ -266,14 +299,14 @@ export async function compareErrorParity(input: ParityInput): Promise<ParityResu
       // alert_deliveries is shared by both schema generations; reject contradictory terminal state
       // for issues in this checked window rather than pretending it has a second copy to compare.
       stateMismatch += await count(
-        tx,
+        boundedTx,
         `WITH checked_issues AS (
            SELECT DISTINCT s.issue_id FROM ${evtSides.source.table} s
-            WHERE s.${evtSides.source.ts} >= $1::timestamptz AND s.${evtSides.source.ts} <= $2::timestamptz
+            WHERE s.occurred_at >= $1::timestamptz AND s.occurred_at <= $2::timestamptz
               ${eventSourceFilter}
            UNION
            SELECT DISTINCT t.issue_id FROM ${evtSides.target.table} t
-            WHERE t.${evtSides.target.ts} >= $1::timestamptz AND t.${evtSides.target.ts} <= $2::timestamptz
+            WHERE t.occurred_at >= $1::timestamptz AND t.occurred_at <= $2::timestamptz
          )
          SELECT count(*)::text AS n FROM alert_deliveries d
           JOIN checked_issues i ON i.issue_id = d.issue_id
@@ -282,7 +315,7 @@ export async function compareErrorParity(input: ParityInput): Promise<ParityResu
       );
       // A dedup key that was ACKed must have its payload somewhere; with none the ACK is a lie.
       const orphanAcks = await count(
-        tx,
+        boundedTx,
         `SELECT count(*)::text AS n FROM ingest_idempotency a
           WHERE a.accepted_at >= $1::timestamptz AND a.accepted_at <= $2::timestamptz
             AND NOT EXISTS (SELECT 1 FROM ${legacyEnvelopes} e

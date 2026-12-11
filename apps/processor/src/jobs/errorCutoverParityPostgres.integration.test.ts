@@ -147,6 +147,15 @@ describe.skipIf(!adminUrl)('OM-27c error-store parity (real PostgreSQL)', () => 
     }
   }
 
+  async function tamperLegacy(table: string, trigger: string, sql: string, parameters: unknown[]) {
+    await q(`ALTER TABLE ${table} DISABLE TRIGGER ${trigger}`);
+    try {
+      await q(sql, parameters);
+    } finally {
+      await q(`ALTER TABLE ${table} ENABLE TRIGGER ${trigger}`);
+    }
+  }
+
   beforeAll(async () => {
     admin = new Client({ connectionString: adminUrl });
     await admin.connect();
@@ -399,5 +408,63 @@ describe.skipIf(!adminUrl)('OM-27c error-store parity (real PostgreSQL)', () => 
 
     await backfill(11, 'legacy-to-daily', `${day(11)}T12:00:00.000Z`);
     expect(await compare(11)).toEqual(zeros);
+  });
+
+  it('daily-to-legacy includes an occurrence before the watermark even when indexed after it', async () => {
+    const { eventId } = await seedLegacy(`${day(15)}T11:00:00.000Z`);
+    await backfill(15);
+    await tamperV2(
+      'error_events_v2',
+      'error_events_v2_append_only',
+      'UPDATE error_events_v2 SET first_indexed_at = $2 WHERE id = $1',
+      [eventId, `${day(15)}T20:00:00.000Z`]
+    );
+    await tamperLegacy(
+      'error_events',
+      'error_events_append_only',
+      'DELETE FROM error_events WHERE id = $1',
+      [eventId]
+    );
+
+    const result = await compareErrorParity({
+      database: database(),
+      watermark: {
+        ...watermark(15),
+        occurrencesThrough: `${day(15)}T12:00:00.000Z`
+      },
+      direction: 'daily-to-legacy',
+      from: window(15).from
+    });
+    expect(result).toMatchObject({ ok: false, missing: 1, unexpected: 0 });
+  });
+
+  it('bounds the whole multi-query comparison by timeoutMs', async () => {
+    const base = database();
+    const delayedDatabase = {
+      query: base.query,
+      transaction: async (operation: (tx: { query: typeof base.query }) => Promise<unknown>) =>
+        base.transaction((tx) =>
+          operation({
+            query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+              if (sql !== 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY') {
+                await tx.query('SELECT pg_sleep(0.15)');
+              }
+              return tx.query<T>(sql, [...parameters]);
+            }
+          } as never)
+        )
+    } as unknown as OpsRuntimeDatabase;
+    const started = performance.now();
+
+    const result = await compareErrorParity({
+      database: delayedDatabase,
+      watermark: watermark(16),
+      direction: 'legacy-to-daily',
+      from: window(16).from,
+      timeoutMs: 200
+    });
+
+    expect(result).toMatchObject({ ok: false });
+    expect(performance.now() - started).toBeLessThan(1_500);
   });
 });
