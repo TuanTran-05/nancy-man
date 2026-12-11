@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { createEmailChannel } from './email.js';
 import { createZaloChannel } from './zalo.js';
+import { KnownNotDeliveredError } from '../outbox/dispatchPending.js';
 
 const alert = {
   severity: 'critical' as const,
@@ -57,5 +58,18 @@ describe('alert channels', () => {
         text: expect.stringContaining(alert.issueUrl)
       }
     ]);
+  });
+
+  it('classifies provider 429 as known not delivered and preserves bounded Retry-After input', async () => {
+    const zalo = createZaloChannel({
+      endpoint: 'https://zalo.example/messages',
+      resolveAccessToken: async () => 'provider-token',
+      fetch: async () => new Response('{}', { status: 429, headers: { 'retry-after': '7' } })
+    });
+
+    await expect(zalo.send({ recipientReference: 'recipient-ref', alert })).rejects.toMatchObject({
+      name: 'KnownNotDeliveredError',
+      retryAfterMilliseconds: 7_000
+    } satisfies Partial<KnownNotDeliveredError>);
   });
 });

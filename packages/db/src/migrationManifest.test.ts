@@ -172,6 +172,11 @@ const expectedTrustRoot = [
     '0032_ops_log_issue_links',
     '0032_ops_log_issue_links.sql',
     '81cf94a6a0d4918f888c9a5f1476b7f6485d0825b8e27a84fcd3b696a1743259'
+  ],
+  [
+    '0035_ops_alert_sender',
+    '0035_ops_alert_sender.sql',
+    'bdeff74d0ccd1e6dbf4d3d9f61a3154773ea254bc9d01da3fd6608198f482598'
   ]
 ] as const;
 
@@ -226,10 +231,11 @@ describe('Ops migration manifest', () => {
   });
 
   it('registers the OM-21 log store and quota migrations and the OM-25B relation migration after 0029', () => {
-    expect(opsMigrationTrustRoot.slice(-3).map(({ id }) => id)).toEqual([
+    expect(opsMigrationTrustRoot.slice(-4).map(({ id }) => id)).toEqual([
       '0030_ops_log_store',
       '0031_ops_log_quota',
-      '0032_ops_log_issue_links'
+      '0032_ops_log_issue_links',
+      '0035_ops_alert_sender'
     ]);
     const sqlOf = (id: string) =>
       opsMigrationManifest.find((migration) => migration.id === id)!.sql;
@@ -251,6 +257,15 @@ describe('Ops migration manifest', () => {
     const linksCode = links.replace(/--.*$/gmu, '');
     expect(linksCode).not.toMatch(/\bDROP\b|\bTRIGGER\b/iu);
     expect(linksCode).not.toMatch(/\bmessage\b/iu); // the relation row never stores log text
+  });
+
+  it('adds transition attribution, durable sender leases, and a post-cutover alert watermark in 0035', () => {
+    const sender = opsMigrationManifest.find((migration) => migration.id === '0035_ops_alert_sender');
+    expect(sender?.sql).toContain('transition_id');
+    expect(sender?.sql).toContain('recipient_generation');
+    expect(sender?.sql).toContain('CREATE TABLE IF NOT EXISTS alert_sender_lease');
+    expect(sender?.sql).toContain('CREATE TABLE IF NOT EXISTS alert_sender_watermark');
+    expect(sender?.sql).toContain("'PRE_CUTOVER_UNVERIFIED'");
   });
 
   it('attests every canonical SQL byte sequence against the pinned trust root', () => {

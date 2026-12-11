@@ -10,8 +10,34 @@ import { encryptSecret } from '../security/crypto.js';
 const recipientKey = Buffer.alloc(32, 12);
 const recipient = (recipientId: string) => ({
   recipientHash: `hash-${recipientId}`,
-  recipientCiphertext: encryptSecret(recipientId, recipientKey)
+  recipientCiphertext: encryptSecret(recipientId, recipientKey),
+  principalId: recipientId,
+  principalNs: 'ops_user' as const,
+  linkGeneration: 1
 });
+
+function linkRecipient(store: ReturnType<typeof createOpsStore>, recipientId: string): void {
+  store.createAccount({
+    id: recipientId,
+    username: recipientId,
+    passwordHash: 'hash',
+    totpSecretEnc: 'enc',
+    createdAt: '2026-08-23T00:00:00.000Z'
+  });
+  store.createZaloLinkCode({
+    codeHash: `code-${recipientId}`,
+    principalId: recipientId,
+    expiresAt: '2026-08-23T01:00:00.000Z',
+    createdAt: '2026-08-23T00:00:00.000Z'
+  });
+  store.consumeZaloLink({
+    codeHash: `code-${recipientId}`,
+    chatIdHash: `hash-${recipientId}`,
+    chatIdCiphertext: encryptSecret(recipientId, recipientKey),
+    eventId: `event-${recipientId}`,
+    now: '2026-08-23T00:00:00.000Z'
+  });
+}
 
 const transition = (overrides: Partial<CollectorTransition> = {}): CollectorTransition => ({
   monitor: 'app_liveness',
@@ -38,6 +64,7 @@ describe('alert outbox', () => {
       join(directory, 'ops.sqlite'),
       () => new Date('2026-08-23T00:00:00Z')
     );
+    linkRecipient(store, 'ops-a');
     const sender = vi.fn(async () => ({ messageId: '1' }));
     const service = createAlertService({
       store,
@@ -66,12 +93,43 @@ describe('alert outbox', () => {
     }
   });
 
+  it('quarantines a delivery when the linked recipient is revoked after enqueue', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'ops-alert-revoked-'));
+    const store = createOpsStore(join(directory, 'ops.sqlite'));
+    linkRecipient(store, 'ops-a');
+    const sender = vi.fn(async () => ({ messageId: 'should-not-send' }));
+    const service = createAlertService({
+      store,
+      botToken: 'secret',
+      recipients: [recipient('ops-a')],
+      recipientKey,
+      timeoutMs: 5000,
+      now: () => new Date('2026-08-23T00:00:00Z'),
+      sender
+    });
+    try {
+      await service.queueTransitionDelivery(transition());
+      store.disableZaloLink('ops-a', '2026-08-23T00:00:00.500Z');
+      await service.deliverDueAlerts(new Date('2026-08-23T00:00:01Z'));
+
+      expect(sender).not.toHaveBeenCalled();
+      expect(store.readDashboardOverview().recentDeliveries[0]).toMatchObject({
+        state: 'quarantined',
+        lastErrorCode: 'RECIPIENT_REVOKED'
+      });
+    } finally {
+      store.getDatabaseForBackup().close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('never places a redacted excerpt in a Zalo message', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'ops-alert-'));
     const store = createOpsStore(
       join(directory, 'ops.sqlite'),
       () => new Date('2026-08-23T00:00:00Z')
     );
+    linkRecipient(store, 'ops-a');
     const sender = vi.fn(async (_config, text: string) => {
       expect(text).not.toContain('Bearer');
       return { messageId: '1' };
@@ -96,6 +154,7 @@ describe('alert outbox', () => {
   it('retries bounded provider failures and records ambiguous delivery', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'ops-alert-'));
     const store = createOpsStore(join(directory, 'ops.sqlite'));
+    linkRecipient(store, 'ops-a');
     const sender = vi.fn(async () => {
       throw new Error('network timeout');
     });

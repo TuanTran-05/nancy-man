@@ -50,13 +50,14 @@ describe('PostgresAlertOutbox', () => {
         occurrenceCount: 1
       },
       event: 'created',
+      transitionId: 'activity-1',
       occurredAt: new Date('2026-08-22T08:00:00.000Z')
     });
 
     expect(inserts).toHaveLength(2);
     expect(inserts.map((parameters) => parameters.at(-1))).toEqual([
-      'ISS_01K3ZABCDEF0123456789ABCDE:new:rule-zalo',
-      'ISS_01K3ZABCDEF0123456789ABCDE:new:rule-email'
+      'activity-1:ISS_01K3ZABCDEF0123456789ABCDE:new:rule-zalo:on-call-zalo',
+      'activity-1:ISS_01K3ZABCDEF0123456789ABCDE:new:rule-email:on-call@thienuy.edu.vn'
     ]);
   });
 });

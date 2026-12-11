@@ -5,7 +5,10 @@ import { NotificationWorker } from './worker.js';
 const delivery = {
   id: 'delivery-1',
   channel: 'zalo' as const,
+  recipientId: 'platform_staff:staff-1',
+  recipientGeneration: 3,
   recipientReference: 'oncall-ref',
+  signal: new AbortController().signal,
   alert: {
     severity: 'critical' as const,
     issueId: 'ISS_01K3ZABCDEF0123456789ABCDE',
@@ -27,11 +30,14 @@ describe('NotificationWorker', () => {
         zalo: { send: async () => ({ providerMessageId: 'zalo-1' }) },
         email: { send: async () => ({}) }
       },
+      recipientCheck: async () => 'allowed',
       repository: {
+        beginAttempt: async () => true,
         markDelivered: async (input) => {
           completed.push(input);
         },
-        markFailed: async () => undefined,
+        markAmbiguous: async () => undefined,
+        quarantine: async () => undefined,
         reportProviderFailure: async () => undefined
       }
     });
@@ -52,11 +58,14 @@ describe('NotificationWorker', () => {
         },
         email: { send: async () => ({}) }
       },
+      recipientCheck: async () => 'allowed',
       repository: {
+        beginAttempt: async () => true,
         markDelivered: async () => undefined,
-        markFailed: async (input) => {
+        markAmbiguous: async (input) => {
           failures.push(input);
         },
+        quarantine: async () => undefined,
         reportProviderFailure: async (input) => {
           providerIssues.push(input);
         }
@@ -64,9 +73,32 @@ describe('NotificationWorker', () => {
     });
 
     await expect(worker.deliver(delivery)).resolves.toEqual({ delivered: false });
-    expect(failures).toEqual([
-      { deliveryId: 'delivery-1', failureCode: 'CHANNEL_DELIVERY_FAILED' }
-    ]);
+    expect(failures).toEqual([{ deliveryId: 'delivery-1', failureCode: 'DELIVERY_AMBIGUOUS' }]);
     expect(providerIssues).toEqual([{ channel: 'zalo', internal: true }]);
+  });
+
+  it('quarantines an unavailable recipient without invoking a channel', async () => {
+    const sends: string[] = [];
+    const quarantined: unknown[] = [];
+    const worker = new NotificationWorker({
+      channels: {
+        zalo: { send: async () => { sends.push('zalo'); return {}; } },
+        email: { send: async () => { sends.push('email'); return {}; } }
+      },
+      recipientCheck: async () => 'unavailable',
+      repository: {
+        beginAttempt: async () => true,
+        markDelivered: async () => undefined,
+        markAmbiguous: async () => undefined,
+        quarantine: async (input) => { quarantined.push(input); },
+        reportProviderFailure: async () => undefined
+      }
+    });
+
+    await expect(worker.deliver(delivery)).resolves.toEqual({ delivered: false });
+    expect(sends).toEqual([]);
+    expect(quarantined).toEqual([
+      { deliveryId: 'delivery-1', reason: 'RECIPIENT_UNAVAILABLE' }
+    ]);
   });
 });

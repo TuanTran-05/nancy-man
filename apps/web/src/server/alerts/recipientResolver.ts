@@ -32,7 +32,6 @@ export function resolveZaloRecipients(
     ])
   );
   for (const recipient of store.listActiveZaloRecipients())
-    if (!recipients.has(recipient.recipientHash))
-      recipients.set(recipient.recipientHash, recipient);
+    recipients.set(recipient.recipientHash, recipient);
   return [...recipients.values()];
 }

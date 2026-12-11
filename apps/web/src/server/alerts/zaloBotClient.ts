@@ -26,6 +26,7 @@ export interface ZaloSendConfig {
   botToken: string;
   recipientId: string;
   timeoutMs: number;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }
 
@@ -37,7 +38,10 @@ export async function sendZaloText(
     throw new ZaloDeliveryError('invalid_configuration', false);
   if (text.length < 1 || text.length > 2000)
     throw new ZaloDeliveryError('message_length_invalid', false);
+  if (config.signal?.aborted) throw new ZaloDeliveryError('delivery_cancelled_before_send', false);
   const controller = new AbortController();
+  const abortFromCaller = () => controller.abort();
+  config.signal?.addEventListener('abort', abortFromCaller, { once: true });
   const timeout = setTimeout(() => controller.abort(), config.timeoutMs);
   try {
     let response: Response;
@@ -91,5 +95,6 @@ export async function sendZaloText(
     return { messageId: String(parsed.data.result.message_id) };
   } finally {
     clearTimeout(timeout);
+    config.signal?.removeEventListener('abort', abortFromCaller);
   }
 }

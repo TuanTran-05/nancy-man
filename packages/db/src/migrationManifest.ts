@@ -175,6 +175,11 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     id: '0032_ops_log_issue_links',
     fileName: '0032_ops_log_issue_links.sql',
     checksum: '81cf94a6a0d4918f888c9a5f1476b7f6485d0825b8e27a84fcd3b696a1743259'
+  },
+  {
+    id: '0035_ops_alert_sender',
+    fileName: '0035_ops_alert_sender.sql',
+    checksum: 'bdeff74d0ccd1e6dbf4d3d9f61a3154773ea254bc9d01da3fd6608198f482598'
   }
 ];
 

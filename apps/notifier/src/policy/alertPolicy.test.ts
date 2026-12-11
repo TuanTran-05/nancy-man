@@ -28,7 +28,7 @@ describe('alert policy', () => {
     ]);
   });
 
-  it('aggregates a new High issue for five minutes and gives resolved/regressed distinct idempotency keys', () => {
+  it('places a new High issue in a 15-minute digest window and gives resolved/regressed distinct idempotency keys', () => {
     const issue = {
       id: 'ISS_01K3ZABCDEF0123456789ABCDE',
       severity: 'high' as const,
@@ -41,8 +41,8 @@ describe('alert policy', () => {
     expect(planIssueAlerts({ issue, now, event: 'created' })).toEqual([
       expect.objectContaining({
         kind: 'digest',
-        deliverAt: new Date('2026-08-22T08:05:00.000Z'),
-        dedupKey: `${issue.id}:digest:2026-08-22T08:05`
+        deliverAt: new Date('2026-08-22T08:15:00.000Z'),
+        dedupKey: `${issue.id}:digest:2026-08-22T08:00`
       })
     ]);
     expect(planIssueAlerts({ issue, now, event: 'resolved' })).toEqual([
@@ -59,7 +59,7 @@ describe('alert policy', () => {
     ]);
   });
 
-  it('aggregates a new Medium issue for five minutes', () => {
+  it('places a new Medium issue in a 15-minute digest window', () => {
     const issue = {
       id: 'ISS_01K3ZABCDEF0123456789ABCDE',
       severity: 'medium' as const,
@@ -72,13 +72,13 @@ describe('alert policy', () => {
     expect(planIssueAlerts({ issue, now, event: 'created' })).toEqual([
       expect.objectContaining({
         kind: 'digest',
-        deliverAt: new Date('2026-08-22T08:05:00.000Z'),
-        dedupKey: `${issue.id}:digest:2026-08-22T08:05`
+        deliverAt: new Date('2026-08-22T08:15:00.000Z'),
+        dedupKey: `${issue.id}:digest:2026-08-22T08:00`
       })
     ]);
   });
 
-  it('aggregates a new Low severity issue for five minutes', () => {
+  it('places a new Low severity issue in a 15-minute digest window', () => {
     const issue = {
       id: 'ISS_01K3ZLOW000000000000000000',
       severity: 'low' as const,
@@ -91,8 +91,8 @@ describe('alert policy', () => {
     expect(planIssueAlerts({ issue, now, event: 'created' })).toEqual([
       expect.objectContaining({
         kind: 'digest',
-        deliverAt: new Date('2026-08-22T08:05:00.000Z'),
-        dedupKey: `${issue.id}:digest:2026-08-22T08:05`
+        deliverAt: new Date('2026-08-22T08:15:00.000Z'),
+        dedupKey: `${issue.id}:digest:2026-08-22T08:00`
       })
     ]);
   });
