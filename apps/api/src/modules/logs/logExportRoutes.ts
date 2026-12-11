@@ -65,7 +65,13 @@ type AuditAppender = {
 export type OpsCsvExportDependencies = {
   flags: { read(): Promise<Record<string, boolean>> };
   queryIndexed(query: LogQuery, signal: AbortSignal): Promise<LogQueryPage>;
-  listIssues(input: { limit: number; cursor?: string; filter?: IssueInboxFilter }): Promise<{ issues: readonly unknown[]; nextCursor: string | null }>;
+  listIssues(input: {
+    limit: number;
+    cursor?: string;
+    filter?: IssueInboxFilter;
+    signal: AbortSignal;
+    timeoutMs: number;
+  }): Promise<{ issues: readonly unknown[]; nextCursor: string | null }>;
   audit: AuditAppender;
   now?: () => Date;
   exportId?: () => string;
@@ -77,6 +83,8 @@ export type ExportOpsCsvInput = {
   filter: OpsExportFilter;
   signal: AbortSignal;
   requestId?: string;
+  /** Monotonic deadline supplied by the route; direct callers default to the export maximum. */
+  deadlineAt?: number;
 };
 
 export type ExportOpsCsvResult = {
@@ -234,44 +242,10 @@ export function createExportOpsCsv(deps: OpsCsvExportDependencies): (input: Expo
       rowCount += 1;
     };
 
-    if (filter.kind === 'logs') {
-      let after: string | undefined;
-      const seenCursors = new Set<string>();
-      for (;;) {
-        input.signal.throwIfAborted();
-        const page = await deps.queryIndexed({ ...filter.query, limit: 500, ...(after ? { after } : {}) }, input.signal);
-        const rows: Array<{ at: string; values: readonly unknown[] }> = [
-          ...page.records.map((record) => ({ at: record.occurredAt, values: logValues(record) })),
-          ...page.gaps.map((gap) => ({ at: gap.observedAt, values: gapValues(gap) }))
-        ].sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
-        for (const row of rows) addRow(row.values);
-        if (!page.nextCursor) {
-          if (page.partial) throw new OpsCsvExportError(503, 'LOG_EXPORT_INCOMPLETE');
-          break;
-        }
-        if (seenCursors.has(page.nextCursor)) throw new OpsCsvExportError(503, 'LOG_EXPORT_INCOMPLETE');
-        seenCursors.add(page.nextCursor);
-        if (rowCount >= OPS_EXPORT_MAX_ROWS) throw new OpsCsvExportError(413, 'EXPORT_ROW_LIMIT');
-        after = page.nextCursor;
-      }
-    } else {
-      let cursor: string | undefined;
-      const seenCursors = new Set<string>();
-      for (;;) {
-        input.signal.throwIfAborted();
-        const page = await deps.listIssues({ limit: 100, ...(cursor ? { cursor } : {}), filter: issueFilter(filter.query) });
-        for (const issue of page.issues) addRow(issueValues(issue));
-        if (!page.nextCursor) break;
-        if (seenCursors.has(page.nextCursor)) throw new OpsCsvExportError(503, 'ISSUE_EXPORT_INCOMPLETE');
-        seenCursors.add(page.nextCursor);
-        if (rowCount >= OPS_EXPORT_MAX_ROWS) throw new OpsCsvExportError(413, 'EXPORT_ROW_LIMIT');
-        cursor = page.nextCursor;
-      }
-    }
-
     const exportId = (deps.exportId ?? randomUUID)();
     const filterDigest = digest(filter);
-    // Start audit is fail-closed and precedes response headers and the first stream byte.
+    const deadlineAt = input.deadlineAt ?? performance.now() + MAX_EXPORT_MS;
+    // Start audit precedes data preparation so even a query cancelled by the deadline has an audit chain.
     await deps.audit.append({
       actor: input.principal,
       action: input.kind === 'logs' ? 'logs.export' : 'issues.export',
@@ -280,6 +254,68 @@ export function createExportOpsCsv(deps: OpsCsvExportDependencies): (input: Expo
       ...(input.requestId ? { requestId: input.requestId } : {}),
       metadata: { kind: input.kind, filterDigest, rowCount, byteCount, result: 'started' }
     });
+
+    try {
+      if (filter.kind === 'logs') {
+        let after: string | undefined;
+        const seenCursors = new Set<string>();
+        for (;;) {
+          input.signal.throwIfAborted();
+          const page = await deps.queryIndexed({ ...filter.query, limit: 500, ...(after ? { after } : {}) }, input.signal);
+          const rows: Array<{ at: string; values: readonly unknown[] }> = [
+            ...page.records.map((record) => ({ at: record.occurredAt, values: logValues(record) })),
+            ...page.gaps.map((gap) => ({ at: gap.observedAt, values: gapValues(gap) }))
+          ].sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
+          for (const row of rows) addRow(row.values);
+          if (!page.nextCursor) {
+            if (page.partial) throw new OpsCsvExportError(503, 'LOG_EXPORT_INCOMPLETE');
+            break;
+          }
+          if (seenCursors.has(page.nextCursor)) throw new OpsCsvExportError(503, 'LOG_EXPORT_INCOMPLETE');
+          seenCursors.add(page.nextCursor);
+          if (rowCount >= OPS_EXPORT_MAX_ROWS) throw new OpsCsvExportError(413, 'EXPORT_ROW_LIMIT');
+          after = page.nextCursor;
+        }
+      } else {
+        let cursor: string | undefined;
+        const seenCursors = new Set<string>();
+        for (;;) {
+          input.signal.throwIfAborted();
+          const remainingMs = deadlineAt - performance.now();
+          if (remainingMs <= 0) throw new OpsCsvExportError(503, 'EXPORT_TIMEOUT');
+          const page = await deps.listIssues({
+            limit: 100,
+            ...(cursor ? { cursor } : {}),
+            filter: issueFilter(filter.query),
+            signal: input.signal,
+            timeoutMs: Math.max(1, Math.floor(remainingMs))
+          });
+          for (const issue of page.issues) addRow(issueValues(issue));
+          if (!page.nextCursor) break;
+          if (seenCursors.has(page.nextCursor)) throw new OpsCsvExportError(503, 'ISSUE_EXPORT_INCOMPLETE');
+          seenCursors.add(page.nextCursor);
+          if (rowCount >= OPS_EXPORT_MAX_ROWS) throw new OpsCsvExportError(413, 'EXPORT_ROW_LIMIT');
+          cursor = page.nextCursor;
+        }
+      }
+    } catch (error) {
+      await deps.audit.append({
+        actor: input.principal,
+        action: input.kind === 'logs' ? 'logs.export.result' : 'issues.export.result',
+        subjectType: 'log_export',
+        subjectId: exportId,
+        ...(input.requestId ? { requestId: input.requestId } : {}),
+        metadata: {
+          kind: input.kind,
+          filterDigest,
+          rowCount,
+          byteCount,
+          result: input.signal.aborted ? 'cancelled' : 'failed',
+          completedAt: now().toISOString()
+        }
+      });
+      throw error;
+    }
 
     const body = Buffer.concat(chunks, byteCount);
     const chunkSize = 16 * 1024;
@@ -318,6 +354,8 @@ type LogExportRouterInput = {
   exportCsv: ReturnType<typeof createExportOpsCsv>;
   now?: () => Date;
   recheckIntervalMs?: number;
+  /** Test seam may shorten the deadline; production always remains capped at 60 seconds. */
+  exportTimeoutMs?: number;
 };
 
 function sendError(response: Response, status: number, code: string, requestId: string): void {
@@ -383,6 +421,7 @@ async function writeCsv(response: Response, content: AsyncIterable<Buffer>, sign
 
 export function createOpsCsvExportRouter(input: LogExportRouterInput): { logs: Router; issues: Router } {
   const recheckIntervalMs = Math.max(10, Math.min(input.recheckIntervalMs ?? MAX_RECHECK_INTERVAL_MS, MAX_RECHECK_INTERVAL_MS));
+  const exportTimeoutMs = Math.max(1, Math.min(input.exportTimeoutMs ?? MAX_EXPORT_MS, MAX_EXPORT_MS));
   const now = input.now ?? (() => new Date());
   const buildRouter = (kind: 'logs' | 'issues') => {
     const router = express.Router();
@@ -418,12 +457,46 @@ export function createOpsCsvExportRouter(input: LogExportRouterInput): { logs: R
           sendError(response, 400, 'INVALID_REQUEST', requestId);
           return;
         }
-        deadlineTimer = setTimeout(() => { timedOut = true; controller.abort(); }, MAX_EXPORT_MS);
-        const result = await input.exportCsv({ kind, principal: auth.principal.ref, filter, signal: controller.signal, requestId });
+        const deadlineAt = performance.now() + exportTimeoutMs;
+        deadlineTimer = setTimeout(() => { timedOut = true; controller.abort(); }, exportTimeoutMs);
+        const result = await input.exportCsv({ kind, principal: auth.principal.ref, filter, signal: controller.signal, requestId, deadlineAt });
+        const recordCancelled = async () => {
+          controller.abort();
+          await result.content[Symbol.asyncIterator]().next();
+        };
         if (controller.signal.aborted) {
           // Start audit has already been written; open the iterator once so it records the cancelled result.
-          await result.content[Symbol.asyncIterator]().next();
+          await recordCancelled();
           if (timedOut) sendError(response, 504, 'EXPORT_TIMEOUT', requestId);
+          return;
+        }
+        let check: Awaited<ReturnType<BrokerSessionRecheck>>;
+        try { check = await input.recheckSession(auth.principal); } catch {
+          check = { ok: false, status: 503, code: 'SESSION_CHECK_UNAVAILABLE' };
+        }
+        if (!check.ok) {
+          await recordCancelled();
+          sendError(response, check.status, check.code, requestId);
+          return;
+        }
+        if (check.principal.deadline.getTime() <= now().getTime()) {
+          await recordCancelled();
+          sendError(response, 401, 'SESSION_INACTIVE', requestId);
+          return;
+        }
+        try { flags = await input.flags.read(); } catch {
+          await recordCancelled();
+          sendError(response, 503, 'FLAGS_UNAVAILABLE', requestId);
+          return;
+        }
+        if (controller.signal.aborted) {
+          await recordCancelled();
+          if (timedOut) sendError(response, 504, 'EXPORT_TIMEOUT', requestId);
+          return;
+        }
+        if (flags.console_read !== true || flags.log_export !== true) {
+          await recordCancelled();
+          sendError(response, 404, 'FEATURE_DISABLED', requestId);
           return;
         }
         response.status(200);

@@ -1,9 +1,12 @@
+import express from 'express';
+import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { LogQuery, LogQueryPage } from '../../../../../packages/contracts/src/opsLogs.js';
 import type { OpsPrincipalRef } from '../../../../../packages/contracts/src/opsPrincipal.js';
 import {
   createExportOpsCsv,
+  createOpsCsvExportRouter,
   escapeCsvCell,
   OPS_EXPORT_MAX_BYTES,
   type OpsExportFilter
@@ -102,7 +105,7 @@ describe('Ops CSV exports', () => {
       actor: principal,
       action: 'logs.export',
       subjectType: 'log_export',
-      metadata: { rowCount: 2, result: 'started', filterDigest: expect.stringMatching(/^[a-f0-9]{64}$/u) }
+      metadata: { rowCount: 0, result: 'started', filterDigest: expect.stringMatching(/^[a-f0-9]{64}$/u) }
     });
     const csv = Buffer.concat(await Array.fromAsync(result.content)).toString('utf8');
     expect(csv).toContain('safe, ""quoted"" message');
@@ -153,11 +156,11 @@ describe('Ops CSV exports', () => {
         pageNumber < 9 ? String(pageNumber + 1) : 'more');
     }) });
     await expect(rows.exporter({ kind: 'logs', principal, filter: logsFilter, signal: new AbortController().signal })).rejects.toMatchObject({ status: 413, code: 'EXPORT_ROW_LIMIT' });
-    expect(rows.append).not.toHaveBeenCalled();
+    expect(rows.append.mock.calls.map(([entry]) => entry.metadata.result)).toEqual(['started', 'failed']);
 
     const oversized = dependencies({ queryIndexed: vi.fn(async () => logPage([{ ...row, message: 'x'.repeat(OPS_EXPORT_MAX_BYTES) }], null)) });
     await expect(oversized.exporter({ kind: 'logs', principal, filter: logsFilter, signal: new AbortController().signal })).rejects.toMatchObject({ status: 413, code: 'EXPORT_BYTE_LIMIT' });
-    expect(oversized.append).not.toHaveBeenCalled();
+    expect(oversized.append.mock.calls.map(([entry]) => entry.metadata.result)).toEqual(['started', 'failed']);
   });
 
   it('records cancellation when the client aborts before the stream completes', async () => {
@@ -169,5 +172,102 @@ describe('Ops CSV exports', () => {
     controller.abort();
     await iterator.return?.();
     expect(deps.append.mock.calls.at(-1)?.[0]).toMatchObject({ metadata: { result: 'cancelled', rowCount: 2 } });
+  });
+
+  it('rechecks the session and export flags after preparation and before returning CSV bytes', async () => {
+    const brokerPrincipal = {
+      ref: principal,
+      sid: 'session-1',
+      deadline: new Date('2026-12-11T11:00:00.000Z')
+    };
+    const gate = { freeze: false, maintenance_on: false, maintenance_generation: 0n, session_pass_valid: false };
+    let resolveIssues!: (value: { issues: readonly unknown[]; nextCursor: string | null }) => void;
+    let exportEnabled = true;
+    const flags = { read: vi.fn(async () => ({ console_read: true, log_export: exportEnabled })) };
+    const append = vi.fn(async () => ({ id: 'audit-1', entryHash: 'h'.repeat(64) }));
+    const listIssues = vi.fn(() => new Promise<{ issues: readonly unknown[]; nextCursor: string | null }>((resolve) => {
+      resolveIssues = resolve;
+    }));
+    const exportCsv = createExportOpsCsv({
+      flags,
+      queryIndexed: async () => logPage([], null),
+      listIssues: listIssues as never,
+      audit: { append },
+      now: () => new Date('2026-12-11T10:00:00.000Z')
+    });
+    const recheckSession = vi.fn(async (value) => ({ ok: true as const, principal: value }));
+    const routers = createOpsCsvExportRouter({
+      authorize: vi.fn(async () => ({ ok: true as const, principal: brokerPrincipal, gate })),
+      recheckSession,
+      flags,
+      exportCsv,
+      now: () => new Date('2026-12-11T10:00:00.000Z'),
+      recheckIntervalMs: 10_000
+    });
+    const app = express().use('/broker/v1/issues', routers.issues);
+    const responsePromise = request(app)
+      .post('/broker/v1/issues/export')
+      .send({ kind: 'issues', query: { from: '2026-12-10T00:00:00.000Z', to: '2026-12-11T00:00:00.000Z' } })
+      .then((response) => response);
+
+    await vi.waitFor(() => expect(listIssues).toHaveBeenCalledTimes(1));
+    exportEnabled = false;
+    resolveIssues({ issues: [], nextCursor: null });
+    const response = await responsePromise;
+
+    expect(response.status).toBe(404);
+    expect(response.text).not.toContain('row_type,id,fingerprint');
+    expect(recheckSession).toHaveBeenCalledTimes(1);
+    expect(append.mock.calls.at(-1)?.[0]).toMatchObject({
+      action: 'issues.export.result',
+      metadata: { result: 'cancelled' }
+    });
+  });
+
+  it('cancels issue preparation on its deadline and audits the interrupted export', async () => {
+    const brokerPrincipal = {
+      ref: principal,
+      sid: 'session-1',
+      deadline: new Date('2026-12-11T11:00:00.000Z')
+    };
+    const gate = { freeze: false, maintenance_on: false, maintenance_generation: 0n, session_pass_valid: false };
+    const flags = { read: vi.fn(async () => ({ console_read: true, log_export: true })) };
+    const append = vi.fn(async () => ({ id: 'audit-1', entryHash: 'h'.repeat(64) }));
+    const listIssues = vi.fn(async (input: { signal?: AbortSignal; timeoutMs?: number }) => {
+      await new Promise<never>((_resolve, reject) => {
+        input.signal?.addEventListener('abort', () => reject(new Error('query cancelled')), { once: true });
+      });
+      return { issues: [], nextCursor: null };
+    });
+    const exportCsv = createExportOpsCsv({
+      flags,
+      queryIndexed: async () => logPage([], null),
+      listIssues: listIssues as never,
+      audit: { append },
+      now: () => new Date('2026-12-11T10:00:00.000Z')
+    });
+    const recheckSession = vi.fn(async (value) => ({ ok: true as const, principal: value }));
+    const routers = createOpsCsvExportRouter({
+      authorize: vi.fn(async () => ({ ok: true as const, principal: brokerPrincipal, gate })),
+      recheckSession,
+      flags,
+      exportCsv,
+      now: () => new Date('2026-12-11T10:00:00.000Z'),
+      exportTimeoutMs: 50
+    });
+    const app = express().use('/broker/v1/issues', routers.issues);
+    const startedAt = Date.now();
+    const response = await request(app)
+      .post('/broker/v1/issues/export')
+      .send({ kind: 'issues', query: { from: '2026-12-10T00:00:00.000Z', to: '2026-12-11T00:00:00.000Z' } });
+
+    expect(response.status).toBe(504);
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(listIssues.mock.calls[0]?.[0]).toMatchObject({
+      signal: expect.any(AbortSignal),
+      timeoutMs: expect.any(Number)
+    });
+    expect(append.mock.calls.map(([entry]) => entry.metadata.result)).toEqual(['started', 'cancelled']);
+    expect(recheckSession).not.toHaveBeenCalled();
   });
 });

@@ -21,6 +21,8 @@ export type BrokerIssuesService = {
     limit: number;
     cursor?: string;
     filter?: IssueInboxFilter;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<{ issues: unknown[]; nextCursor: string | null }>;
   detail(issueId: string): Promise<unknown | null>;
 };

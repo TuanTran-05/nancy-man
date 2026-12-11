@@ -36,6 +36,27 @@ describe('PostgresIssueInbox', () => {
     expect(calls[0]?.parameters).toEqual([21]);
   });
 
+  it('uses the deadline-aware database path for export pages', async () => {
+    const controller = new AbortController();
+    let observed: { sql: string; parameters: readonly unknown[]; signal: AbortSignal; timeoutMs: number } | undefined;
+    const inbox = new PostgresIssueInbox({
+      query: async <T>() => ({ rows: [] as T[] }),
+      queryWithSignal: async <T>(sql, parameters, options) => {
+        observed = { sql, parameters, ...options };
+        return { rows: [] as T[] };
+      }
+    });
+
+    await inbox.list({ limit: 10, signal: controller.signal, timeoutMs: 4321 });
+
+    expect(observed).toMatchObject({
+      sql: expect.stringContaining('FROM error_issues'),
+      parameters: [11],
+      signal: controller.signal,
+      timeoutMs: 4321
+    });
+  });
+
   it('loads a bounded sanitized event timeline for a single issue', async () => {
     const calls: string[] = [];
     const inbox = new PostgresIssueInbox({

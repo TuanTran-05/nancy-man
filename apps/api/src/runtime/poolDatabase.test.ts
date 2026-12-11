@@ -48,4 +48,37 @@ describe('createPoolDatabase', () => {
     ).rejects.toThrow('write failed');
     expect(calls).toEqual(['BEGIN', 'ROLLBACK', 'release']);
   });
+
+  it('sets a server statement timeout and destroys the checked-out client when an export is aborted', async () => {
+    const calls: string[] = [];
+    const valuesByStatement: Array<unknown[] | undefined> = [];
+    const controller = new AbortController();
+    const client = {
+      query(statement: unknown) {
+        const query = statement as {
+          text: string;
+          values?: unknown[];
+          callback?: (error: Error | undefined, result: { rows: unknown[] }) => void;
+        };
+        calls.push(query.text);
+        valuesByStatement.push(query.values);
+        if (query.text === 'SELECT 1') controller.abort(new Error('deadline reached'));
+        else query.callback?.(undefined, { rows: [] });
+        return query;
+      },
+      release(destroy?: boolean) { calls.push(`release:${Boolean(destroy)}`); }
+    };
+    const pool = { query: async () => ({ rows: [] }), connect: async () => client };
+    const database = createPoolDatabase(pool as never);
+
+    await expect(database.queryWithSignal?.('SELECT 1', [], { signal: controller.signal, timeoutMs: 900 })).rejects.toThrow('deadline reached');
+
+    expect(calls).toEqual([
+      'BEGIN',
+      "SELECT set_config('statement_timeout', $1, true)",
+      'SELECT 1',
+      'release:true'
+    ]);
+    expect(valuesByStatement[1]).toEqual(['900ms']);
+  });
 });

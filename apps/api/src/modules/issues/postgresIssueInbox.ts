@@ -1,5 +1,10 @@
 type Database = {
   query: <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
+  queryWithSignal?: <T>(
+    sql: string,
+    parameters: readonly unknown[],
+    options: { signal: AbortSignal; timeoutMs: number }
+  ) => Promise<{ rows: T[] }>;
 };
 
 type IssueRow = {
@@ -99,6 +104,8 @@ export class PostgresIssueInbox {
     limit: number;
     cursor?: string;
     filter?: IssueInboxFilter;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<{ issues: InboxIssue[]; nextCursor: string | null }> {
     const limit = clampLimit(input.limit);
     const parameters: unknown[] = [];
@@ -138,16 +145,25 @@ export class PostgresIssueInbox {
     const q = filter.q?.trim().slice(0, MAX_QUERY_LENGTH);
     if (q) where.push(`title ILIKE ${bind(`%${escapeLike(q)}%`)} ESCAPE '\\'`);
 
-    const { rows } = await this.database.query<IssueRow & { cursorTs: string }>(
-      `SELECT id, fingerprint, title, error_code AS "errorCode", source, severity, status,
+    const sql = `SELECT id, fingerprint, title, error_code AS "errorCode", source, severity, status,
         first_seen_at AS "firstSeenAt", last_seen_at AS "lastSeenAt",
         occurrence_count AS "occurrenceCount", affected_user_count AS "affectedUserCount",
         last_seen_at::text AS "cursorTs"
        FROM error_issues
        ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-       ORDER BY last_seen_at DESC, id DESC LIMIT ${bind(limit + 1)}`,
-      parameters
-    );
+       ORDER BY last_seen_at DESC, id DESC LIMIT ${bind(limit + 1)}`;
+    let rows: (IssueRow & { cursorTs: string })[];
+    if (input.signal) {
+      if (!this.database.queryWithSignal || !Number.isFinite(input.timeoutMs) || (input.timeoutMs ?? 0) < 1) {
+        throw new Error('Deadline-bounded issue queries are unavailable');
+      }
+      ({ rows } = await this.database.queryWithSignal<IssueRow & { cursorTs: string }>(sql, parameters, {
+        signal: input.signal,
+        timeoutMs: input.timeoutMs!
+      }));
+    } else {
+      ({ rows } = await this.database.query<IssueRow & { cursorTs: string }>(sql, parameters));
+    }
     const page = rows.slice(0, limit);
     const last = page.at(-1);
     return {
