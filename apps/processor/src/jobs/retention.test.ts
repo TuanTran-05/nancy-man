@@ -1,9 +1,15 @@
 import { describe, expect, it } from 'vitest';
 
-import { planEventPartitionRetention } from './retention.js';
+import { errorReadCutoff, planEventPartitionRetention } from './retention.js';
+
+describe('error retention cutoff', () => {
+  it('uses a fixed thirty-day UTC window regardless of low-warning retention policy', () => {
+    expect(errorReadCutoff(new Date('2026-12-31T04:30:00.000Z'))).toBe('2026-12-01T04:30:00.000Z');
+  });
+});
 
 describe('event partition retention', () => {
-  it('drops only monthly raw/occurrence partitions older than 90 days', () => {
+  it('drops monthly raw/occurrence partitions whose exact end is beyond the thirty-day window', () => {
     const plan = planEventPartitionRetention({
       now: new Date('2026-08-22T08:00:00.000Z'),
       partitions: [
@@ -17,15 +23,14 @@ describe('event partition retention', () => {
       ]
     });
 
-    expect(plan.drop).toEqual(['error_events_202604', 'ingest_envelopes_202604']);
+    expect(plan.drop).toEqual([
+      'error_events_202604',
+      'error_events_202605',
+      'ingest_envelopes_202604',
+      'ingest_envelopes_202605'
+    ]);
     expect(plan.keep).toEqual(
-      expect.arrayContaining([
-        'error_events_202605',
-        'ingest_envelopes_202605',
-        'error_issues',
-        'incidents',
-        'error_issue_activity'
-      ])
+      expect.arrayContaining(['error_issues', 'incidents', 'error_issue_activity'])
     );
   });
 

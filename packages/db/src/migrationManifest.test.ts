@@ -181,7 +181,7 @@ const expectedTrustRoot = [
   [
     '0034_ops_error_daily_dependencies',
     '0034_ops_error_daily_dependencies.sql',
-    '8d2c914e7dc73159dbb0c9c3106c28cf68fdb0d351845284fb4a4ea360e243aa'
+    '7a992b5c8489524c0a2b1811beddab0e2a2444e8de751fd6c1358705e0bddab0'
   ],
   [
     '0035_ops_alert_sender',
@@ -286,6 +286,17 @@ describe('Ops migration manifest', () => {
     expect(sender?.sql).toContain('CREATE TABLE IF NOT EXISTS alert_sender_lease');
     expect(sender?.sql).toContain('CREATE TABLE IF NOT EXISTS alert_sender_watermark');
     expect(sender?.sql).toContain("'PRE_CUTOVER_UNVERIFIED'");
+  });
+
+  it('folds bounded OM-27E retention into the planned 0034 migration without allocating a duplicate id', () => {
+    const retention = opsMigrationManifest.find(
+      (migration) => migration.id === '0034_ops_error_daily_dependencies'
+    );
+    expect(retention?.sql).toContain('CREATE OR REPLACE FUNCTION run_daily_error_retention');
+    expect(retention?.sql).toContain("RAISE EXCEPTION 'OPS_RETENTION_ROLE_REQUIRED'");
+    expect(retention?.sql).toContain("RAISE EXCEPTION 'OPS_RETENTION_ROLE_UNSAFE'");
+    expect(retention?.sql).toContain('LIMIT 1000');
+    expect(retention?.sql).toContain('FOR UPDATE SKIP LOCKED');
   });
 
   it('attests every canonical SQL byte sequence against the pinned trust root', () => {

@@ -1264,6 +1264,11 @@ export function createOpsStore(
       const eventCutoff = state.event_cutoff;
       if (!rawCutoff || !rollupCutoff || !eventCutoff)
         throw new Error('Retention run cutoffs are incomplete');
+      // Incidents follow the fixed error-detail window. Keep the existing 90-day event cutoff for
+      // audit, login and delivery history so lowering log-warning days cannot shorten either.
+      const incidentCutoff = new Date(
+        Date.parse(eventCutoff) + 60 * 24 * 60 * 60 * 1_000
+      ).toISOString();
 
       if (!knownRetentionMonitors) {
         const monitors = db.prepare('SELECT DISTINCT monitor FROM monitor_samples').all() as Array<{
@@ -1423,7 +1428,7 @@ export function createOpsStore(
           table: 'incidents',
           where: "state = 'recovered' AND last_seen_at < ?",
           orderBy: 'last_seen_at ASC',
-          cutoff: eventCutoff
+          cutoff: incidentCutoff
         },
         {
           table: 'alert_deliveries',

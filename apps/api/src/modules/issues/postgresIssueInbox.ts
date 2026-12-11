@@ -74,6 +74,7 @@ const MAX_QUERY_LENGTH = 100;
 const CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?([+-]\d{2}(:\d{2})?)?$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const LIKE_SPECIAL = /[\\%_]/gu;
+const ERROR_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 
 function clampLimit(limit: number): number {
   if (!Number.isFinite(limit)) return DEFAULT_LIMIT;
@@ -113,7 +114,18 @@ function validDate(value: Date | undefined, name: string): Date | null {
 }
 
 export class PostgresIssueInbox {
-  constructor(private readonly database: Database) {}
+  constructor(
+    private readonly database: Database,
+    private readonly now: () => Date = () => new Date()
+  ) {}
+
+  private errorReadCutoff(): Date {
+    const now = this.now();
+    if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+      throw new IssueInboxInputError('INVALID_ISSUE_FILTER', 'Invalid retention timestamp');
+    }
+    return new Date(now.getTime() - ERROR_RETENTION_MS);
+  }
 
   async list(input: {
     limit: number;
@@ -152,15 +164,33 @@ export class PostgresIssueInbox {
     const occurrence: string[] = [];
     if (filter.route) occurrence.push(`e.route = ${bind(filter.route)}`);
     if (filter.requestId) occurrence.push(`e.request_id = ${bind(filter.requestId)}`);
+    const cutoff = bind(this.errorReadCutoff());
     if (occurrence.length) {
       where.push(
-        `EXISTS (SELECT 1 FROM error_events e WHERE e.issue_id = error_issues.id AND ${occurrence.join(' AND ')})`
+        `EXISTS (
+          SELECT 1 FROM (
+            SELECT issue_id, route, request_id FROM error_events
+             WHERE (SELECT schema_version FROM ops_schema_generation WHERE singleton = true) = 1
+               AND received_at >= ${cutoff}
+            UNION ALL
+            SELECT issue_id, route, request_id FROM error_events_v2
+             WHERE (SELECT schema_version FROM ops_schema_generation WHERE singleton = true) = 2
+               AND first_indexed_at >= ${cutoff}
+          ) AS e
+          WHERE e.issue_id = error_issues.id AND ${occurrence.join(' AND ')})`
       );
     }
     const q = filter.q?.trim().slice(0, MAX_QUERY_LENGTH);
-    if (q) where.push(`title ILIKE ${bind(`%${escapeLike(q)}%`)} ESCAPE '\\'`);
+    if (q)
+      where.push(
+        `last_seen_at >= ${cutoff} AND tombstoned_at IS NULL AND title ILIKE ${bind(`%${escapeLike(q)}%`)} ESCAPE '\\'`
+      );
 
-    const sql = `SELECT id, fingerprint, title, error_code AS "errorCode", source, severity, status,
+    const sql = `SELECT id, fingerprint,
+        CASE WHEN (last_seen_at < ${cutoff} OR tombstoned_at IS NOT NULL) THEN 'Expired issue' ELSE title END AS title,
+        error_code AS "errorCode", source,
+        CASE WHEN (last_seen_at < ${cutoff} OR tombstoned_at IS NOT NULL) THEN 'low' ELSE severity END AS severity,
+        status,
         first_seen_at AS "firstSeenAt", last_seen_at AS "lastSeenAt",
         occurrence_count AS "occurrenceCount", affected_user_count AS "affectedUserCount",
         last_seen_at::text AS "cursorTs"
@@ -201,7 +231,8 @@ export class PostgresIssueInbox {
     activities: unknown[];
     relatedLogs: IssueLogRelation[];
   } | null> {
-    const issueRows = await this.listById(issueId);
+    const cutoff = this.errorReadCutoff();
+    const issueRows = await this.listById(issueId, cutoff);
     const issue = issueRows[0];
     if (!issue) return null;
     const { rows: events } = await this.database.query(
@@ -211,8 +242,25 @@ export class PostgresIssueInbox {
         stack_trace AS "stackTrace", component_stack AS "componentStack", request_id AS "requestId",
         COALESCE(context->'frames', '[]'::jsonb) AS frames,
         COALESCE(context->>'symbolication', 'unavailable') AS symbolication
-       FROM error_events WHERE issue_id = $1 ORDER BY occurred_at DESC LIMIT 50`,
-      [issueId]
+       FROM (
+         SELECT event_id, occurred_at, source, severity, user_reference, route, method,
+                http_status, error_code, exception_type, safe_message, stack_trace,
+                component_stack, request_id, context
+           FROM error_events
+          WHERE issue_id = $1
+            AND received_at >= $2
+            AND (SELECT schema_version FROM ops_schema_generation WHERE singleton = true) = 1
+         UNION ALL
+         SELECT event_id, occurred_at, source, severity, user_reference, route, method,
+                http_status, error_code, exception_type, safe_message, stack_trace,
+                component_stack, request_id, context
+           FROM error_events_v2
+          WHERE issue_id = $1
+            AND first_indexed_at >= $2
+            AND (SELECT schema_version FROM ops_schema_generation WHERE singleton = true) = 2
+       ) AS retained_events
+       ORDER BY occurred_at DESC LIMIT 50`,
+      [issueId, cutoff]
     );
     const { rows: activities } = await this.database.query(
       `SELECT activity.id, activity.activity_type AS "activityType",
@@ -220,9 +268,9 @@ export class PostgresIssueInbox {
         activity.actor_user_id AS "actorUserId", actor.display_name AS "actorDisplayName"
        FROM error_issue_activity AS activity
        LEFT JOIN ops_users AS actor ON actor.id = activity.actor_user_id
-       WHERE activity.issue_id = $1
+       WHERE activity.issue_id = $1 AND activity.occurred_at >= $2
        ORDER BY activity.occurred_at DESC, activity.id DESC LIMIT 100`,
-      [issueId]
+      [issueId, cutoff]
     );
     const { rows: relatedLogs } = await this.database.query<IssueLogRelation>(
       `SELECT log_id AS "logId", relation, event_id AS "eventId", source_id AS "sourceId",
@@ -252,12 +300,16 @@ export class PostgresIssueInbox {
     return rows;
   }
 
-  private async listById(issueId: string): Promise<InboxIssue[]> {
+  private async listById(issueId: string, cutoff: Date): Promise<InboxIssue[]> {
     const { rows } = await this.database.query<IssueRow>(
-      `SELECT id, fingerprint, title, error_code AS "errorCode", source, severity, status,
+      `SELECT id, fingerprint,
+        CASE WHEN (last_seen_at < $2 OR tombstoned_at IS NOT NULL) THEN 'Expired issue' ELSE title END AS title,
+        error_code AS "errorCode", source,
+        CASE WHEN (last_seen_at < $2 OR tombstoned_at IS NOT NULL) THEN 'low' ELSE severity END AS severity,
+        status,
         first_seen_at AS "firstSeenAt", last_seen_at AS "lastSeenAt", occurrence_count AS "occurrenceCount", affected_user_count AS "affectedUserCount"
        FROM error_issues WHERE id = $1 LIMIT 1`,
-      [issueId]
+      [issueId, cutoff]
     );
     return rows.map((row) => ({
       ...row,

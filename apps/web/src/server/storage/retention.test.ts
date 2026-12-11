@@ -206,6 +206,49 @@ describe('batched Ops retention', () => {
     ).toEqual(before);
   });
 
+  it('prunes recovered incidents at 30 days while keeping 90-day delivery and audit records', () => {
+    const store = makeStore();
+    const db = store.getDatabaseForBackup();
+    const insertIncident = db.prepare(
+      `INSERT INTO incidents
+       (id, dedupe_key, monitor, level, state, occurrence_count, opened_at, last_seen_at,
+        recovered_at, acknowledged_at, acknowledged_by, note, safe_summary)
+       VALUES (?, ?, 'backup', 'warning', 'recovered', 1, ?, ?, ?, NULL, NULL, NULL, 'summary')`
+    );
+    insertIncident.run(
+      'incident-over-30-days',
+      'dedupe-over-30-days',
+      '2026-06-30T00:00:00.000Z',
+      '2026-06-30T00:00:00.000Z',
+      '2026-06-30T00:00:00.000Z'
+    );
+    insertIncident.run(
+      'incident-at-cutoff',
+      'dedupe-at-cutoff',
+      rawCutoff,
+      rawCutoff,
+      rawCutoff
+    );
+    db.prepare(
+      `INSERT INTO alert_deliveries
+       (id, incident_id, recipient_ciphertext, kind, state, attempt_count, next_attempt_at,
+        last_error_code, created_at)
+       VALUES ('delivery-within-90-days', NULL, 'ciphertext', 'new', 'sent', 1, ?, NULL, ?)`
+    ).run('2026-06-30T00:00:00.000Z', '2026-06-30T00:00:00.000Z');
+    db.prepare(
+      `INSERT INTO audit_events (actor_id, action, target, details_json, occurred_at)
+       VALUES ('ops-a', 'incident_closed', 'incident-over-30-days', '{}', '2026-06-30T00:00:00.000Z')`
+    ).run();
+
+    drainRetention(store);
+
+    expect(db.prepare('SELECT id FROM incidents ORDER BY id').all()).toEqual([
+      { id: 'incident-at-cutoff' }
+    ]);
+    expect(db.prepare('SELECT id FROM alert_deliveries').all()).toHaveLength(1);
+    expect(db.prepare('SELECT id FROM audit_events').all()).toHaveLength(1);
+  });
+
   it.each([
     {
       table: 'incidents',
@@ -223,13 +266,13 @@ describe('batched Ops retention', () => {
         insert.run(
           'new-incident',
           'dedupe-new',
-          '2026-06-01T00:00:00.000Z',
-          '2026-06-01T00:00:00.000Z',
-          '2026-06-01T00:00:00.000Z'
+          '2026-08-01T00:00:00.000Z',
+          '2026-08-01T00:00:00.000Z',
+          '2026-08-01T00:00:00.000Z'
         );
       },
       remainingQuery: 'SELECT last_seen_at AS timestamp FROM incidents ORDER BY last_seen_at',
-      newerTimestamp: '2026-06-01T00:00:00.000Z'
+      newerTimestamp: '2026-08-01T00:00:00.000Z'
     },
     {
       table: 'alert_deliveries',

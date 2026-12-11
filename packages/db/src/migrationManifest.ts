@@ -184,7 +184,7 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
   {
     id: '0034_ops_error_daily_dependencies',
     fileName: '0034_ops_error_daily_dependencies.sql',
-    checksum: '8d2c914e7dc73159dbb0c9c3106c28cf68fdb0d351845284fb4a4ea360e243aa'
+    checksum: '7a992b5c8489524c0a2b1811beddab0e2a2444e8de751fd6c1358705e0bddab0'
   },
   {
     id: '0035_ops_alert_sender',

@@ -103,6 +103,8 @@ function sourceRepository(): { directory: string; sha: string; tree: string } {
     'deploy/ops/systemd/edutrack-ops-collector.service',
     'deploy/ops/systemd/edutrack-ops-collector-failed@.service',
     'deploy/ops/systemd/edutrack-ops-processor.service',
+    'deploy/ops/systemd/edutrack-ops-retention.service',
+    'deploy/ops/systemd/edutrack-ops-retention.timer',
     'deploy/ops/systemd/edutrack-ops-notifier.service',
     'deploy/ops/systemd/edutrack-ops-logagent-writer.service',
     'deploy/ops/systemd/edutrack-ops-logagent-reader.service',
@@ -190,6 +192,28 @@ function refreshManifest(release: string): void {
 }
 
 describe('immutable Ops prepare and activate assets', () => {
+  it('packages a read-only retention service behind the nightly backup and a daily 04:30 timer', () => {
+    const service = readFileSync(
+      join(repo, 'deploy/ops/systemd/edutrack-ops-retention.service'),
+      'utf8'
+    );
+    const timer = readFileSync(
+      join(repo, 'deploy/ops/systemd/edutrack-ops-retention.timer'),
+      'utf8'
+    );
+    expect(service).toContain('Requires=edutrack-ops-backup.service');
+    expect(service).toContain('After=network-online.target edutrack-ops-backup.service');
+    expect(service).toContain('User=edutrack-ops-retention');
+    expect(service).toContain('Group=edutrack-ops-retention');
+    expect(service).toContain(
+      'LoadCredential=ops-retention-database-url:/etc/edutrack-ops/credentials/ops-retention-database-url'
+    );
+    expect(service).toContain('ReadOnlyPaths=/var/lib/edutrack-ops/backup/last-success');
+    expect(service).not.toMatch(/postgres(?:ql)?:\/\//iu);
+    expect(timer).toContain('OnCalendar=*-*-* 04:30:00');
+    expect(timer).toContain('Unit=edutrack-ops-retention.service');
+  });
+
   it('rejects invalid, unreachable, source-mismatched, unsafe, existing, and incomplete release inputs without mutating current', () => {
     const directory = root();
     const old = join(directory, 'releases', 'previous');

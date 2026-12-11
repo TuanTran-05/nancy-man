@@ -1,5 +1,14 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -168,5 +177,78 @@ describe('backup-set-manifest', () => {
     expect(written.pg.ledger).toEqual([{ migration_id: '0001_a', checksum: 'aa' }]);
     expect(written.keys).toEqual(['OPS_TOTP_KEY']);
     await expect(runBackupSetManifest(argv)).rejects.toThrow('OPS_BACKUP_SET_OUTPUT_EXISTS');
+  });
+
+  it('writes a read-only success marker with verified artifact hashes and mtimes', async () => {
+    const f = fixture();
+    chmodSync(f.root, 0o2710);
+    const ledgerPath = join(f.root, 'ledger.json');
+    writeFileSync(ledgerPath, JSON.stringify([{ migration_id: '0001_a', checksum: 'aa' }]));
+    const out = join(f.root, 'P0-backup-set.json');
+    const marker = join(f.root, 'last-success');
+    const argv = [
+      '--current',
+      f.current,
+      '--pg',
+      f.pg,
+      '--sqlite',
+      f.sqlite,
+      '--object-store',
+      f.objectStore,
+      '--ledger-json',
+      ledgerPath,
+      '--out',
+      out,
+      '--set-id',
+      'set-1',
+      '--success-marker',
+      marker,
+      '--verified'
+    ];
+
+    await runBackupSetManifest(argv, { now: () => new Date('2026-12-09T10:05:00Z') });
+
+    expect(JSON.parse(readFileSync(marker, 'utf8'))).toEqual({
+      version: 1,
+      setId: 'set-1',
+      completedAt: '2026-12-09T10:05:00.000Z',
+      completedMtimeMs: Date.parse('2026-12-09T10:05:00.000Z'),
+      ownerUid: process.getuid?.() ?? 0,
+      verified: true,
+      pg: { sha256: sha('pg-dump-bytes'), mtimeMs: statSync(f.pg).mtimeMs },
+      sqlite: { sha256: sha('sqlite-bytes'), mtimeMs: statSync(f.sqlite).mtimeMs }
+    });
+    expect(statSync(marker).mode & 0o777).toBe(0o440);
+    expect(statSync(marker).uid).toBe(process.getuid?.() ?? 0);
+    expect(statSync(marker).gid).toBe(statSync(f.root).gid);
+    expect(statSync(out).mode & 0o777).toBe(0o600);
+  });
+
+  it('refuses to create the retention marker without the private setgid reader directory', async () => {
+    const f = fixture();
+    const ledgerPath = join(f.root, 'ledger.json');
+    writeFileSync(ledgerPath, JSON.stringify([{ migration_id: '0001_a', checksum: 'aa' }]));
+    const out = join(f.root, 'P0-backup-set.json');
+    const argv = [
+      '--current',
+      f.current,
+      '--pg',
+      f.pg,
+      '--sqlite',
+      f.sqlite,
+      '--object-store',
+      f.objectStore,
+      '--ledger-json',
+      ledgerPath,
+      '--out',
+      out,
+      '--success-marker',
+      join(f.root, 'last-success'),
+      '--verified'
+    ];
+
+    await expect(
+      runBackupSetManifest(argv, { now: () => new Date('2026-12-09T10:05:00Z') })
+    ).rejects.toThrow('OPS_BACKUP_SET_MARKER_DIRECTORY_UNSAFE');
   });
 });

@@ -5,35 +5,38 @@ import { PostgresIssueInbox } from './postgresIssueInbox.js';
 describe('PostgresIssueInbox', () => {
   it('returns redacted, cursor-paginated issue summaries without event payloads', async () => {
     const calls: Array<{ sql: string; parameters: readonly unknown[] }> = [];
-    const inbox = new PostgresIssueInbox({
-      query: async <T>(sql, parameters: readonly unknown[] = []) => {
-        calls.push({ sql, parameters });
-        return {
-          rows: [
-            {
-              id: 'issue-id',
-              fingerprint: 'fp',
-              title: 'API failed',
-              errorCode: 'API_FAILURE',
-              source: 'api',
-              severity: 'high',
-              status: 'new',
-              firstSeenAt: '2026-08-22T03:00:00.000Z',
-              lastSeenAt: '2026-08-22T03:01:00.000Z',
-              occurrenceCount: '2',
-              affectedUserCount: '1'
-            }
-          ] as T[]
-        };
-      }
-    });
+    const inbox = new PostgresIssueInbox(
+      {
+        query: async <T>(sql, parameters: readonly unknown[] = []) => {
+          calls.push({ sql, parameters });
+          return {
+            rows: [
+              {
+                id: 'issue-id',
+                fingerprint: 'fp',
+                title: 'API failed',
+                errorCode: 'API_FAILURE',
+                source: 'api',
+                severity: 'high',
+                status: 'new',
+                firstSeenAt: '2026-08-22T03:00:00.000Z',
+                lastSeenAt: '2026-08-22T03:01:00.000Z',
+                occurrenceCount: '2',
+                affectedUserCount: '1'
+              }
+            ] as T[]
+          };
+        }
+      },
+      () => new Date('2026-08-22T03:02:00.000Z')
+    );
     await expect(inbox.list({ limit: 20 })).resolves.toEqual({
       issues: [expect.objectContaining({ severity: 'high', occurrenceCount: 2 })],
       nextCursor: null
     });
     expect(calls[0]?.sql).toContain('FROM error_issues');
     expect(calls[0]?.sql).not.toContain('stack_trace');
-    expect(calls[0]?.parameters).toEqual([21]);
+    expect(calls[0]?.parameters).toEqual([new Date('2026-07-23T03:02:00.000Z'), 21]);
   });
 
   it('uses the deadline-aware database path for export pages', async () => {
@@ -58,45 +61,49 @@ describe('PostgresIssueInbox', () => {
   });
 
   it('loads a bounded sanitized event timeline for a single issue', async () => {
-    const calls: string[] = [];
-    const inbox = new PostgresIssueInbox({
-      query: async <T>(sql: string) => {
-        calls.push(sql);
-        if (sql.includes('WHERE id = $1'))
-          return {
-            rows: [
-              {
-                id: 'issue-id',
-                fingerprint: 'fp',
-                title: 'failed',
-                errorCode: 'FAIL',
-                source: 'api',
-                severity: 'high',
-                status: 'new',
-                firstSeenAt: '2026-08-22T03:00:00.000Z',
-                lastSeenAt: '2026-08-22T03:01:00.000Z',
-                occurrenceCount: '1',
-                affectedUserCount: '1'
-              }
-            ] as T[]
-          };
-        if (sql.includes('FROM error_issue_activity'))
-          return {
-            rows: [
-              {
-                id: 'activity-id',
-                activityType: 'commented',
-                occurredAt: '2026-08-22T03:02:00.000Z',
-                comment: 'Investigating the timeout.',
-                metadata: {},
-                actorUserId: 'maintainer-id',
-                actorDisplayName: 'Maintainer'
-              }
-            ] as T[]
-          };
-        return { rows: [{ eventId: 'EVT_1', safeMessage: 'failed' }] as T[] };
-      }
-    });
+    const calls: Array<{ sql: string; parameters: readonly unknown[] }> = [];
+    const now = new Date('2026-08-22T03:03:00.000Z');
+    const inbox = new PostgresIssueInbox(
+      {
+        query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+          calls.push({ sql, parameters });
+          if (sql.includes('WHERE id = $1'))
+            return {
+              rows: [
+                {
+                  id: 'issue-id',
+                  fingerprint: 'fp',
+                  title: 'failed',
+                  errorCode: 'FAIL',
+                  source: 'api',
+                  severity: 'high',
+                  status: 'new',
+                  firstSeenAt: '2026-08-22T03:00:00.000Z',
+                  lastSeenAt: '2026-08-22T03:01:00.000Z',
+                  occurrenceCount: '1',
+                  affectedUserCount: '1'
+                }
+              ] as T[]
+            };
+          if (sql.includes('FROM error_issue_activity'))
+            return {
+              rows: [
+                {
+                  id: 'activity-id',
+                  activityType: 'commented',
+                  occurredAt: '2026-08-22T03:02:00.000Z',
+                  comment: 'Investigating the timeout.',
+                  metadata: {},
+                  actorUserId: 'maintainer-id',
+                  actorDisplayName: 'Maintainer'
+                }
+              ] as T[]
+            };
+          return { rows: [{ eventId: 'EVT_1', safeMessage: 'failed' }] as T[] };
+        }
+      },
+      () => now
+    );
     await expect(inbox.detail('issue-id')).resolves.toMatchObject({
       events: [{ eventId: 'EVT_1' }],
       activities: [
@@ -107,12 +114,55 @@ describe('PostgresIssueInbox', () => {
         }
       ]
     });
-    const eventQuery = calls.find((sql) => sql.includes('FROM error_events'));
-    expect(eventQuery).toContain('LIMIT 50');
-    expect(eventQuery).not.toContain(' context');
-    const activityQuery = calls.find((sql) => sql.includes('FROM error_issue_activity'));
-    expect(activityQuery).toContain('LEFT JOIN ops_users AS actor');
-    expect(activityQuery).toContain('LIMIT 100');
+    const eventQuery = calls.find(({ sql }) => sql.includes('FROM error_events'));
+    expect(eventQuery?.sql).toContain('LIMIT 50');
+    expect(eventQuery?.sql).toContain('first_indexed_at >= $2');
+    expect(eventQuery?.sql).not.toContain(' context');
+    expect(eventQuery?.parameters).toEqual(['issue-id', new Date('2026-07-23T03:03:00.000Z')]);
+    const activityQuery = calls.find(({ sql }) => sql.includes('FROM error_issue_activity'));
+    expect(activityQuery?.sql).toContain('LEFT JOIN ops_users AS actor');
+    expect(activityQuery?.sql).toContain('occurred_at >= $2');
+    expect(activityQuery?.sql).toContain('LIMIT 100');
+    expect(activityQuery?.parameters).toEqual(['issue-id', new Date('2026-07-23T03:03:00.000Z')]);
+  });
+
+  it('uses a tombstone projection for stale summaries in list and deep links', async () => {
+    const calls: Array<{ sql: string; parameters: readonly unknown[] }> = [];
+    const inbox = new PostgresIssueInbox(
+      {
+        query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+          calls.push({ sql, parameters });
+          return { rows: [] as T[] };
+        }
+      },
+      () => new Date('2026-12-11T04:30:00.000Z')
+    );
+
+    await inbox.list({ limit: 10 });
+    const listQuery = calls.at(-1)!;
+    expect(listQuery.sql).toContain(
+      "CASE WHEN (last_seen_at < $1 OR tombstoned_at IS NOT NULL) THEN 'Expired issue'"
+    );
+    expect(listQuery.sql).toContain(
+      "CASE WHEN (last_seen_at < $1 OR tombstoned_at IS NOT NULL) THEN 'low'"
+    );
+    expect(listQuery.parameters[0]).toEqual(new Date('2026-11-11T04:30:00.000Z'));
+
+    await inbox.list({ limit: 10, filter: { q: 'Old private title' } });
+    const searchQuery = calls.at(-1)!;
+    expect(searchQuery.sql).toContain(
+      'last_seen_at >= $1 AND tombstoned_at IS NULL AND title ILIKE'
+    );
+
+    await inbox.detail('issue-id');
+    const detailQuery = calls.find(({ sql }) => sql.includes('WHERE id = $1'));
+    expect(detailQuery?.sql).toContain(
+      "CASE WHEN (last_seen_at < $2 OR tombstoned_at IS NOT NULL) THEN 'Expired issue'"
+    );
+    expect(detailQuery?.sql).toContain(
+      "CASE WHEN (last_seen_at < $2 OR tombstoned_at IS NOT NULL) THEN 'low'"
+    );
+    expect(detailQuery?.parameters).toEqual(['issue-id', new Date('2026-11-11T04:30:00.000Z')]);
   });
 
   describe('filters and keyset paging (OM-16)', () => {
@@ -130,14 +180,20 @@ describe('PostgresIssueInbox', () => {
       affectedUserCount: '0',
       cursorTs: lastSeen
     });
-    const capture = (rows: unknown[] = []) => {
+    const capture = (
+      rows: unknown[] = [],
+      clock: () => Date = () => new Date('2026-12-11T04:30:00.000Z')
+    ) => {
       const calls: Array<{ sql: string; parameters: readonly unknown[] }> = [];
-      const inbox = new PostgresIssueInbox({
-        query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
-          calls.push({ sql, parameters });
-          return { rows: rows as T[] };
-        }
-      });
+      const inbox = new PostgresIssueInbox(
+        {
+          query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+            calls.push({ sql, parameters });
+            return { rows: rows as T[] };
+          }
+        },
+        clock
+      );
       return { inbox, calls };
     };
     const A = '11111111-1111-4111-8111-111111111111';
@@ -215,6 +271,7 @@ describe('PostgresIssueInbox', () => {
         'FROM releases',
         'e.route =',
         'e.request_id =',
+        'received_at >= $9',
         'title ILIKE'
       ]) {
         expect(sql, fragment).toContain(fragment);
@@ -231,7 +288,8 @@ describe('PostgresIssueInbox', () => {
           ['new', 'regressed'],
           'abc',
           '/api/x',
-          'req-1'
+          'req-1',
+          new Date('2026-11-11T04:30:00.000Z')
         ])
       );
     });

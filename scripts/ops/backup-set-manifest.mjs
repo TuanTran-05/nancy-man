@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, readFile, readdir, stat, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { lstat, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
@@ -109,7 +109,7 @@ export async function buildBackupSetManifest(options) {
   const sqlite = await describeArtifact(sqliteArtifact);
   if (Math.abs(pg.mtimeMs - sqlite.mtimeMs) > MAX_ARTIFACT_SKEW_MS)
     fail('OPS_BACKUP_SET_ARTIFACTS_TOO_FAR_APART');
-  return {
+  const manifest = {
     setId,
     createdAt: now().toISOString(),
     releaseId: await readReleaseId(currentDir),
@@ -118,10 +118,14 @@ export async function buildBackupSetManifest(options) {
     objectStore: await listObjectStore(objectStoreDir),
     keys: normalizedKeys
   };
+  // Keep the marker inputs alongside the in-memory manifest without changing the P0 JSON shape.
+  Object.defineProperty(manifest.pg, 'mtimeMs', { value: pg.mtimeMs });
+  Object.defineProperty(manifest.sqlite, 'mtimeMs', { value: sqlite.mtimeMs });
+  return manifest;
 }
 
 function parseArgs(argv) {
-  const values = { key: [] };
+  const values = { key: [], verified: false };
   const flags = new Set([
     'current',
     'pg',
@@ -129,19 +133,75 @@ function parseArgs(argv) {
     'object-store',
     'ledger-json',
     'out',
-    'set-id'
+    'set-id',
+    'success-marker'
   ]);
-  for (let index = 0; index < argv.length; index += 2) {
-    const name = argv[index]?.replace(/^--/u, '');
+  for (let index = 0; index < argv.length; ) {
+    const argument = argv[index];
+    if (argument === '--verified') {
+      if (values.verified) fail('OPS_BACKUP_SET_USAGE');
+      values.verified = true;
+      index += 1;
+      continue;
+    }
+    const name = argument?.replace(/^--/u, '');
     const value = argv[index + 1];
-    if (!argv[index]?.startsWith('--') || value === undefined) fail('OPS_BACKUP_SET_USAGE');
+    if (!argument?.startsWith('--') || value === undefined) fail('OPS_BACKUP_SET_USAGE');
     if (name === 'key') values.key.push(value);
     else if (flags.has(name)) values[name] = value;
     else fail('OPS_BACKUP_SET_USAGE');
+    index += 2;
   }
   for (const required of ['pg', 'sqlite', 'object-store', 'ledger-json'])
     if (!values[required]) fail('OPS_BACKUP_SET_USAGE');
+  if (values['success-marker'] && (!values.verified || !values.out))
+    fail('OPS_BACKUP_SET_MARKER_REQUIRES_VERIFIED_BACKUP');
   return values;
+}
+
+async function writeVerifiedSuccessMarker(path, manifest) {
+  const markerPath = resolve(path);
+  const directory = dirname(markerPath);
+  const directoryInfo = await lstat(directory).catch(() => null);
+  if (
+    !directoryInfo ||
+    !directoryInfo.isDirectory() ||
+    directoryInfo.isSymbolicLink() ||
+    directoryInfo.uid !== (typeof process.getuid === 'function' ? process.getuid() : 0) ||
+    (directoryInfo.mode & 0o7777) !== 0o2710
+  )
+    fail('OPS_BACKUP_SET_MARKER_DIRECTORY_UNSAFE');
+  const marker = {
+    version: 1,
+    setId: manifest.setId,
+    completedAt: manifest.createdAt,
+    completedMtimeMs: Date.parse(manifest.createdAt),
+    ownerUid: typeof process.getuid === 'function' ? process.getuid() : 0,
+    verified: true,
+    pg: { sha256: manifest.pg.sha256, mtimeMs: manifest.pg.mtimeMs },
+    sqlite: { sha256: manifest.sqlite.sha256, mtimeMs: manifest.sqlite.mtimeMs }
+  };
+  const temporaryPath = join(directory, `.${basename(markerPath)}.${randomUUID()}.tmp`);
+  let handle;
+  try {
+    handle = await open(temporaryPath, 'wx', 0o440);
+    await handle.writeFile(`${JSON.stringify(marker, null, 2)}\n`, 'utf8');
+    await handle.chmod(0o440);
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    await rename(temporaryPath, markerPath);
+    const directoryHandle = await open(directory, 'r');
+    try {
+      await directoryHandle.sync();
+    } finally {
+      await directoryHandle.close();
+    }
+  } catch (error) {
+    await handle?.close().catch(() => undefined);
+    await unlink(temporaryPath).catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function runBackupSetManifest(argv, overrides = {}) {
@@ -162,10 +222,11 @@ export async function runBackupSetManifest(argv, overrides = {}) {
     process.stdout.write(text);
     return manifest;
   }
-  await writeFile(resolve(args.out), text, { flag: 'wx', mode: 0o640 }).catch((error) => {
+  await writeFile(resolve(args.out), text, { flag: 'wx', mode: 0o600 }).catch((error) => {
     if (error?.code === 'EEXIST') fail('OPS_BACKUP_SET_OUTPUT_EXISTS');
     throw error;
   });
+  if (args['success-marker']) await writeVerifiedSuccessMarker(args['success-marker'], manifest);
   return manifest;
 }
 

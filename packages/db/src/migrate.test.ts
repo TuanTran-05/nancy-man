@@ -91,6 +91,8 @@ describe('Ops database migration runner', () => {
     expect(migrationSql).toContain('CREATE TABLE IF NOT EXISTS ops_error_backfill_checkpoint');
     expect(migrationSql).toContain('CREATE TABLE IF NOT EXISTS log_issue_links');
     expect(migrationSql).toContain('CREATE TABLE IF NOT EXISTS alert_sender_lease');
+    expect(migrationSql).toContain('CREATE OR REPLACE FUNCTION run_daily_error_retention');
+    expect(migrationSql).toContain("RAISE EXCEPTION 'OPS_RETENTION_ROLE_REQUIRED'");
   });
 
   it('upgrades a database with pinned 0022 applied through 0024', async () => {
