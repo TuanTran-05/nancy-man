@@ -70,7 +70,8 @@ describe('Ops database migration runner', () => {
       '0030_ops_schema_admission',
       '0031_ops_error_daily_expand',
       '0032_ops_error_daily_dependencies',
-      '0033_ops_error_backfill_checkpoint'
+      '0033_ops_error_backfill_checkpoint',
+      '0034_ops_daily_error_retention'
     ]);
     const migrationSql = executed.join('\n');
     for (const table of requiredTables) {
@@ -80,9 +81,7 @@ describe('Ops database migration runner', () => {
     expect(migrationSql).toContain('audit_completed_at');
     expect(migrationSql).toContain('ops_secret_elevations_database_pii_grants_binding_active_idx');
     expect(migrationSql).toContain('PARTITION BY RANGE (bucket_date)');
-    expect(migrationSql).toMatch(
-      /PRIMARY KEY \(bucket_date, ingest_client_id, idempotency_key\)/u
-    );
+    expect(migrationSql).toMatch(/PRIMARY KEY \(bucket_date, ingest_client_id, idempotency_key\)/u);
     expect(migrationSql).toContain('ensure_realtime_metric_dedup_partitions');
   });
 
@@ -120,7 +119,8 @@ describe('Ops database migration runner', () => {
       '0030_ops_schema_admission',
       '0031_ops_error_daily_expand',
       '0032_ops_error_daily_dependencies',
-      '0033_ops_error_backfill_checkpoint'
+      '0033_ops_error_backfill_checkpoint',
+      '0034_ops_daily_error_retention'
     ]);
     expect(executed.join('\n')).toContain('ops_secret_elevations');
     expect(executed.join('\n')).toContain('database_pii_grants_binding');
@@ -167,7 +167,8 @@ describe('Ops database migration runner', () => {
       '0030_ops_schema_admission',
       '0031_ops_error_daily_expand',
       '0032_ops_error_daily_dependencies',
-      '0033_ops_error_backfill_checkpoint'
+      '0033_ops_error_backfill_checkpoint',
+      '0034_ops_daily_error_retention'
     ]);
     expect(executed.join('\n')).toContain('realtime_metric_ingest_dedup');
     expect(executed.join('\n')).toContain('realtime_browser_metric_buckets');
@@ -208,7 +209,8 @@ describe('Ops database migration runner', () => {
       '0030_ops_schema_admission',
       '0031_ops_error_daily_expand',
       '0032_ops_error_daily_dependencies',
-      '0033_ops_error_backfill_checkpoint'
+      '0033_ops_error_backfill_checkpoint',
+      '0034_ops_daily_error_retention'
     ]);
     expect(executed.join('\n')).toContain('pg_advisory_xact_lock');
   });

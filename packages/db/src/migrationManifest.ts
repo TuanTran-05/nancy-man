@@ -180,6 +180,11 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     id: '0033_ops_error_backfill_checkpoint',
     fileName: '0033_ops_error_backfill_checkpoint.sql',
     checksum: '6e3b44b01ed756474a30e474eb585b816347f8c28f7621ecf2d48212257d46d9'
+  },
+  {
+    id: '0034_ops_daily_error_retention',
+    fileName: '0034_ops_daily_error_retention.sql',
+    checksum: '49b7067389f36991ba6cae8eaa070c7ffbc870270ad1463d543e665ae9806a4c'
   }
 ];
 

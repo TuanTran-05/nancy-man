@@ -8,6 +8,7 @@ export default defineConfig({
       'apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts',
       'packages/db/src/opsSchemaAdmissionPostgres.integration.test.ts',
       'apps/processor/src/jobs/errorBackfillPostgres.integration.test.ts',
+      'apps/processor/src/jobs/dailyErrorRetention.postgres.test.ts',
       'apps/processor/src/jobs/errorCutoverParityPostgres.integration.test.ts',
       'apps/processor/src/jobs/errorSchemaCutoverPostgres.integration.test.ts'
     ],

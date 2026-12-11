@@ -54,6 +54,7 @@ const MAX_QUERY_LENGTH = 100;
 const CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?([+-]\d{2}(:\d{2})?)?$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const LIKE_SPECIAL = /[\\%_]/gu;
+const ERROR_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 
 function clampLimit(limit: number): number {
   if (!Number.isFinite(limit)) return DEFAULT_LIMIT;
@@ -93,7 +94,18 @@ function validDate(value: Date | undefined, name: string): Date | null {
 }
 
 export class PostgresIssueInbox {
-  constructor(private readonly database: Database) {}
+  constructor(
+    private readonly database: Database,
+    private readonly now: () => Date = () => new Date()
+  ) {}
+
+  private errorReadCutoff(): Date {
+    const now = this.now();
+    if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+      throw new IssueInboxInputError('INVALID_ISSUE_FILTER', 'Invalid retention timestamp');
+    }
+    return new Date(now.getTime() - ERROR_RETENTION_MS);
+  }
 
   async list(input: {
     limit: number;
@@ -131,8 +143,19 @@ export class PostgresIssueInbox {
     if (filter.route) occurrence.push(`e.route = ${bind(filter.route)}`);
     if (filter.requestId) occurrence.push(`e.request_id = ${bind(filter.requestId)}`);
     if (occurrence.length) {
+      const cutoff = bind(this.errorReadCutoff());
       where.push(
-        `EXISTS (SELECT 1 FROM error_events e WHERE e.issue_id = error_issues.id AND ${occurrence.join(' AND ')})`
+        `EXISTS (
+          SELECT 1 FROM (
+            SELECT issue_id, route, request_id FROM error_events
+             WHERE (SELECT schema_version FROM ops_schema_generation WHERE singleton = true) = 1
+               AND received_at >= ${cutoff}
+            UNION ALL
+            SELECT issue_id, route, request_id FROM error_events_v2
+             WHERE (SELECT schema_version FROM ops_schema_generation WHERE singleton = true) = 2
+               AND first_indexed_at >= ${cutoff}
+          ) AS e
+          WHERE e.issue_id = error_issues.id AND ${occurrence.join(' AND ')})`
       );
     }
     const q = filter.q?.trim().slice(0, MAX_QUERY_LENGTH);
@@ -170,13 +193,31 @@ export class PostgresIssueInbox {
     const issueRows = await this.listById(issueId);
     const issue = issueRows[0];
     if (!issue) return null;
+    const cutoff = this.errorReadCutoff();
     const { rows: events } = await this.database.query(
       `SELECT event_id AS "eventId", occurred_at AS "occurredAt", source, severity,
         user_reference AS "userReference", route, method, http_status AS "httpStatus",
         error_code AS "errorCode", exception_type AS "exceptionType", safe_message AS "safeMessage",
         stack_trace AS "stackTrace", component_stack AS "componentStack", request_id AS "requestId"
-       FROM error_events WHERE issue_id = $1 ORDER BY occurred_at DESC LIMIT 50`,
-      [issueId]
+       FROM (
+         SELECT event_id, occurred_at, source, severity, user_reference, route, method,
+                http_status, error_code, exception_type, safe_message, stack_trace,
+                component_stack, request_id
+           FROM error_events
+          WHERE issue_id = $1
+            AND received_at >= $2
+            AND (SELECT schema_version FROM ops_schema_generation WHERE singleton = true) = 1
+         UNION ALL
+         SELECT event_id, occurred_at, source, severity, user_reference, route, method,
+                http_status, error_code, exception_type, safe_message, stack_trace,
+                component_stack, request_id
+           FROM error_events_v2
+          WHERE issue_id = $1
+            AND first_indexed_at >= $2
+            AND (SELECT schema_version FROM ops_schema_generation WHERE singleton = true) = 2
+       ) AS retained_events
+       ORDER BY occurred_at DESC LIMIT 50`,
+      [issueId, cutoff]
     );
     const { rows: activities } = await this.database.query(
       `SELECT activity.id, activity.activity_type AS "activityType",
@@ -184,9 +225,9 @@ export class PostgresIssueInbox {
         activity.actor_user_id AS "actorUserId", actor.display_name AS "actorDisplayName"
        FROM error_issue_activity AS activity
        LEFT JOIN ops_users AS actor ON actor.id = activity.actor_user_id
-       WHERE activity.issue_id = $1
+       WHERE activity.issue_id = $1 AND activity.occurred_at >= $2
        ORDER BY activity.occurred_at DESC, activity.id DESC LIMIT 100`,
-      [issueId]
+      [issueId, cutoff]
     );
     return { issue, events, activities };
   }

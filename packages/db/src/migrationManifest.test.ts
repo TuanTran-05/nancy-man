@@ -177,12 +177,17 @@ const expectedTrustRoot = [
     '0033_ops_error_backfill_checkpoint',
     '0033_ops_error_backfill_checkpoint.sql',
     '6e3b44b01ed756474a30e474eb585b816347f8c28f7621ecf2d48212257d46d9'
+  ],
+  [
+    '0034_ops_daily_error_retention',
+    '0034_ops_daily_error_retention.sql',
+    '49b7067389f36991ba6cae8eaa070c7ffbc870270ad1463d543e665ae9806a4c'
   ]
 ] as const;
 
 describe('Ops migration manifest', () => {
   it('keeps 0022 pinned and registers the additive database PII grant binding migration', () => {
-    expect(opsMigrationTrustRoot.at(-11)?.id).toBe('0023_database_pii_grant_binding');
+    expect(opsMigrationTrustRoot.at(-12)?.id).toBe('0023_database_pii_grant_binding');
     expect(opsMigrationTrustRoot.find(({ id }) => id === '0022_database_pii_reveal')).toEqual({
       id: '0022_database_pii_reveal',
       fileName: '0022_database_pii_reveal.sql',
@@ -200,7 +205,7 @@ describe('Ops migration manifest', () => {
   });
 
   it('registers R08-T1 with a daily partition key in the dedup primary key', () => {
-    expect(opsMigrationTrustRoot.at(-10)?.id).toBe('0024_realtime_browser_metrics');
+    expect(opsMigrationTrustRoot.at(-11)?.id).toBe('0024_realtime_browser_metrics');
     const metricsMigration = opsMigrationManifest.find(
       ({ id }) => id === '0024_realtime_browser_metrics'
     );
@@ -216,10 +221,8 @@ describe('Ops migration manifest', () => {
       ({ id }) => id === '0025_realtime_metric_dedup_partition_lock'
     );
 
-    expect(opsMigrationTrustRoot.at(-9)?.id).toBe('0025_realtime_metric_dedup_partition_lock');
-    expect(partitionLockMigration?.sql).toMatch(
-      /pg_advisory_xact_lock\(\s*hashtextextended\(/u
-    );
+    expect(opsMigrationTrustRoot.at(-10)?.id).toBe('0025_realtime_metric_dedup_partition_lock');
+    expect(partitionLockMigration?.sql).toMatch(/pg_advisory_xact_lock\(\s*hashtextextended\(/u);
     expect(partitionLockMigration?.sql).toContain(
       'ops:realtime_metric_ingest_dedup:partition-ensure'
     );

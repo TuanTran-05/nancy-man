@@ -9,6 +9,7 @@ export default defineConfig({
       'apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts',
       'packages/db/src/opsSchemaAdmissionPostgres.integration.test.ts',
       'apps/processor/src/jobs/errorBackfillPostgres.integration.test.ts',
+      'apps/processor/src/jobs/dailyErrorRetention.postgres.test.ts',
       '.worktrees/**'
     ],
     setupFiles: ['apps/web/src/web/test-setup.ts']
