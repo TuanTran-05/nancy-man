@@ -20,6 +20,7 @@ import { createZaloRoutes } from './routes/zaloRoutes.js';
 import { createOpsLogQueryRouter } from '../modules/logs/logQueryRoutes.js';
 import { createExportOpsCsv, createOpsCsvExportRouter } from '../modules/logs/logExportRoutes.js';
 import { createPlatformTotpRouter } from '../modules/auth/platformTotpRoutes.js';
+import { createPrivilegedAuditRoutes } from '../modules/audit/privilegedAuditRoutes.js';
 import { sendError, type BrokerHandlerMap } from './routes/context.js';
 import {
   BROKER_DEFAULT_MAX_BODY_BYTES,
@@ -45,6 +46,7 @@ export function createBrokerApi(input: BrokerDependencies): express.Express {
     ...createFlagsRoutes(input),
     ...createOverviewRoutes(input),
     ...createIssuesRoutes(input),
+    ...createPrivilegedAuditRoutes(input),
     ...createZaloRoutes(input)
   };
   if (input.platformTotp) {

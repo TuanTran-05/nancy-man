@@ -14,6 +14,7 @@ import type {
 import type { querySourceLogs } from '../logagent/reader.js';
 import type { BrokerAuthorizer, BrokerSessionRecheck } from './platformAuthorizer.js';
 import type { PlatformTotpRouteDependencies } from '../modules/auth/platformTotpRoutes.js';
+import type { BrokerPrivilegedAuditReader } from '../modules/audit/privilegedAuditRoutes.js';
 
 /** Reads ops_feature_flags; every key of the §F catalogue is present (missing rows read as false). */
 export type FlagReader = { read(): Promise<Record<string, boolean>> };
@@ -110,4 +111,6 @@ export type BrokerDependencies = {
   admission?: WriteAdmission;
   /** Direct staff-cookie routes for OM-32; never forwarded through the assertion/BFF path. */
   platformTotp?: PlatformTotpRouteDependencies;
+  /** OM-35 projection reader supplied when the OM-37 privileged audit model is integrated. */
+  privilegedAudit?: BrokerPrivilegedAuditReader;
 };
