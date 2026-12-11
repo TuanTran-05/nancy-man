@@ -4,11 +4,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import {
-  BROKER_DEFAULT_MAX_BODY_BYTES,
-  BROKER_ROUTES,
-  matchBrokerRoute
-} from './routeTable.js';
+import { BROKER_DEFAULT_MAX_BODY_BYTES, BROKER_ROUTES, matchBrokerRoute } from './routeTable.js';
 
 const FIXTURE_PATH = join(process.cwd(), 'packages/contracts/src/opsConsoleRoutes.json');
 type FixtureEntry = {
@@ -46,14 +42,16 @@ describe('BROKER_ROUTES', () => {
 
   it('the fixture is the byte-identical copy Platform pins (sha256)', () => {
     expect(createHash('sha256').update(readFileSync(FIXTURE_PATH)).digest('hex')).toBe(
-      'ced8aab0ff72e709c3b4791791c56cade083f2962efe1673ee4d32b142f892d8'
+      '0ed59efcb68cf89fc538b6029752bacef92ceb4688d3cb0a60a7b2bfa1a53913'
     );
   });
 
-  it('every mutation is a non-GET and every GET is not a mutation', () => {
+  it('marks every GET as read and allows explicit read-only POST routes', () => {
     for (const entry of BROKER_ROUTES) {
-      expect(entry.mutation, entry.suffix).toBe(entry.method !== 'GET');
+      if (entry.method === 'GET') expect(entry.mutation, entry.suffix).toBe(false);
+      if (entry.mutation) expect(entry.method, entry.suffix).not.toBe('GET');
     }
+    expect(BROKER_ROUTES.find((entry) => entry.suffix === 'logs/query')?.mutation).toBe(false);
   });
 
   it('matches by method and path, reports a method mismatch, refuses the rest', () => {
@@ -62,7 +60,10 @@ describe('BROKER_ROUTES', () => {
       entry: { suffix: 'issues/:issueId' }
     });
     expect(matchBrokerRoute('DELETE', 'zalo/link')).toMatchObject({ kind: 'match' });
-    expect(matchBrokerRoute('POST', 'zalo/link')).toEqual({ kind: 'method-not-allowed', allow: ['GET', 'DELETE'] });
+    expect(matchBrokerRoute('POST', 'zalo/link')).toEqual({
+      kind: 'method-not-allowed',
+      allow: ['GET', 'DELETE']
+    });
     expect(matchBrokerRoute('GET', 'issues/a/b')).toEqual({ kind: 'not-found' });
     expect(matchBrokerRoute('GET', '../issues')).toEqual({ kind: 'not-found' });
   });

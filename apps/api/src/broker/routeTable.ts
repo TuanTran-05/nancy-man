@@ -39,6 +39,8 @@ export const BROKER_ROUTES: ReadonlyArray<BrokerRouteEntry> = Object.freeze([
   entry('POST', `^issues/${ID}/comments$`, 'issues/:issueId/comments'),
   entry('POST', `^issues/${ID}/assign$`, 'issues/:issueId/assign'),
   entry('POST', `^incidents/${ID}/ack$`, 'incidents/:incidentId/ack'),
+  { ...entry('POST', '^logs/query$', 'logs/query'), mutation: false, stream: false },
+  { ...entry('GET', '^logs/tail$', 'logs/tail'), mutation: false, stream: true },
   entry('GET', '^zalo/link$', 'zalo/link'),
   entry('POST', '^zalo/link-code$', 'zalo/link-code'),
   entry('DELETE', '^zalo/link$', 'zalo/link')
@@ -63,5 +65,8 @@ export function matchBrokerRoute(
   if (onPath.length === 0) return { kind: 'not-found' };
   const hit = onPath.find((item) => item.candidate.method === upper);
   if (hit) return { kind: 'match', entry: hit.candidate, params: hit.params };
-  return { kind: 'method-not-allowed', allow: [...new Set(onPath.map((item) => item.candidate.method))] };
+  return {
+    kind: 'method-not-allowed',
+    allow: [...new Set(onPath.map((item) => item.candidate.method))]
+  };
 }

@@ -17,6 +17,7 @@ import { createFlagsRoutes } from './routes/flagsRoutes.js';
 import { createIssuesRoutes } from './routes/issuesRoutes.js';
 import { createOverviewRoutes } from './routes/overviewRoutes.js';
 import { createZaloRoutes } from './routes/zaloRoutes.js';
+import { createOpsLogQueryRouter } from '../modules/logs/logQueryRoutes.js';
 import { sendError, type BrokerHandlerMap } from './routes/context.js';
 import {
   BROKER_DEFAULT_MAX_BODY_BYTES,
@@ -44,6 +45,17 @@ export function createBrokerApi(input: BrokerDependencies): express.Express {
     ...createIssuesRoutes(input),
     ...createZaloRoutes(input)
   };
+  if (input.logQueries && input.recheckSession) {
+    app.use(
+      '/broker/v1/logs',
+      createOpsLogQueryRouter({
+        authorize: input.authorize,
+        recheckSession: input.recheckSession,
+        flags: input.flags,
+        ...input.logQueries
+      })
+    );
+  }
   const rawParsers = new Map<number, RequestHandler>();
   const rawParser = (limit: number): RequestHandler => {
     let parser = rawParsers.get(limit);
@@ -76,7 +88,8 @@ export function createBrokerApi(input: BrokerDependencies): express.Express {
     let result: Awaited<ReturnType<BrokerDependencies['authorize']>>;
     try {
       result = await input.authorize(request, {
-        mutation: match.kind === 'match' ? match.entry.mutation : method !== 'GET' && method !== 'HEAD',
+        mutation:
+          match.kind === 'match' ? match.entry.mutation : method !== 'GET' && method !== 'HEAD',
         maxBodyBytes:
           match.kind === 'match' ? match.entry.maxBodyBytes : BROKER_DEFAULT_MAX_BODY_BYTES
       });
@@ -128,7 +141,10 @@ export function createBrokerApi(input: BrokerDependencies): express.Express {
       return;
     }
     const requestId = locals(response).requestId ?? randomUUID();
-    const type = error && typeof error === 'object' && 'type' in error ? (error as { type?: unknown }).type : undefined;
+    const type =
+      error && typeof error === 'object' && 'type' in error
+        ? (error as { type?: unknown }).type
+        : undefined;
     if (type === 'entity.too.large') {
       sendError(response, requestId, 413, 'REQUEST_TOO_LARGE');
       return;
