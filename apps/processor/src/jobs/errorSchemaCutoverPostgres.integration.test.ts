@@ -244,6 +244,14 @@ describe.skipIf(!adminUrl)('OM-27d error schema cutover fence (real PostgreSQL)'
         watermark: watermark(2n)
       })
     ).resolves.toEqual({ epoch: 3n });
+    await expect(
+      issueRepository2.withTransaction(v2Claim!.claimToken, (transaction) =>
+        transaction.markProcessed(v2Claim!.claimToken)
+      )
+    ).rejects.toMatchObject({ code: 'OPS_SCHEMA_GENERATION_MISMATCH' });
+    await expect(queue2.claimNext('om27d-worker-v2', new Date())).rejects.toMatchObject({
+      code: 'OPS_SCHEMA_GENERATION_MISMATCH'
+    });
     const v1AfterRollback = record(randomUUID());
     await expect(store.insertRaw(v1AfterRollback)).resolves.toEqual({ duplicate: false });
     await expect(
