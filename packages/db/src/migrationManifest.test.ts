@@ -157,12 +157,24 @@ const expectedTrustRoot = [
     '0029_privileged_reservations',
     '0029_privileged_reservations.sql',
     '7193990343ee231e4cfe6b0a2d1dbae47c4ad8fd5b90ee1cbd13ffa22beec8b1'
+  ],
+  [
+    '0030_ops_log_store',
+    '0030_ops_log_store.sql',
+    'da9185106e6acb755432272a41d4bce8b89dfa7f31988e07ae644aeb7d232c4b'
+  ],
+  [
+    '0031_ops_log_quota',
+    '0031_ops_log_quota.sql',
+    'f165262d2cc886f717d4e415c41ba2d1856ba371e00bb858764901731d4ec351'
   ]
 ] as const;
 
 describe('Ops migration manifest', () => {
   it('keeps 0022 pinned and registers the additive database PII grant binding migration', () => {
-    expect(opsMigrationTrustRoot.at(-7)?.id).toBe('0023_database_pii_grant_binding');
+    expect(opsMigrationTrustRoot.find(({ id }) => id.startsWith('0023_'))?.id).toBe(
+      '0023_database_pii_grant_binding'
+    );
     expect(opsMigrationTrustRoot.find(({ id }) => id === '0022_database_pii_reveal')).toEqual({
       id: '0022_database_pii_reveal',
       fileName: '0022_database_pii_reveal.sql',
@@ -180,7 +192,9 @@ describe('Ops migration manifest', () => {
   });
 
   it('registers R08-T1 with a daily partition key in the dedup primary key', () => {
-    expect(opsMigrationTrustRoot.at(-6)?.id).toBe('0024_realtime_browser_metrics');
+    expect(opsMigrationTrustRoot.find(({ id }) => id.startsWith('0024_'))?.id).toBe(
+      '0024_realtime_browser_metrics'
+    );
     const metricsMigration = opsMigrationManifest.find(
       ({ id }) => id === '0024_realtime_browser_metrics'
     );
@@ -196,14 +210,35 @@ describe('Ops migration manifest', () => {
       ({ id }) => id === '0025_realtime_metric_dedup_partition_lock'
     );
 
-    expect(opsMigrationTrustRoot.at(-5)?.id).toBe('0025_realtime_metric_dedup_partition_lock');
-    expect(partitionLockMigration?.sql).toMatch(
-      /pg_advisory_xact_lock\(\s*hashtextextended\(/u
+    expect(opsMigrationTrustRoot.find(({ id }) => id.startsWith('0025_'))?.id).toBe(
+      '0025_realtime_metric_dedup_partition_lock'
     );
+    expect(partitionLockMigration?.sql).toMatch(/pg_advisory_xact_lock\(\s*hashtextextended\(/u);
     expect(partitionLockMigration?.sql).toContain(
       'ops:realtime_metric_ingest_dedup:partition-ensure'
     );
     expect(partitionLockMigration?.sql).not.toMatch(/\bDROP\s+(?:TABLE|FUNCTION)\b/iu);
+  });
+
+  it('registers the OM-21 log store and quota migrations after 0029', () => {
+    expect(opsMigrationTrustRoot.slice(-2).map(({ id }) => id)).toEqual([
+      '0030_ops_log_store',
+      '0031_ops_log_quota'
+    ]);
+    const sqlOf = (id: string) =>
+      opsMigrationManifest.find((migration) => migration.id === id)!.sql;
+    const store = sqlOf('0030_ops_log_store');
+    expect(store).toContain('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+    expect(store).toMatch(
+      /CREATE TABLE IF NOT EXISTS log_events[\s\S]*PARTITION BY RANGE \(first_indexed_at\)/u
+    );
+    expect(store).toContain('gin_trgm_ops');
+    expect(store).toContain('CREATE TABLE IF NOT EXISTS log_gaps');
+    expect(store).toContain('CREATE TABLE IF NOT EXISTS logagent_cursors');
+    expect(store).not.toMatch(/\bDROP\s+(?:TABLE|COLUMN)\b/iu);
+    expect(sqlOf('0031_ops_log_quota')).toContain(
+      'CREATE TABLE IF NOT EXISTS log_quota_reservations'
+    );
   });
 
   it('attests every canonical SQL byte sequence against the pinned trust root', () => {

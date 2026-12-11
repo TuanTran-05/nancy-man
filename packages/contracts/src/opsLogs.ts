@@ -1,0 +1,89 @@
+/**
+ * P2 log pipeline wire types (ops-merge P2 "hợp đồng dữ liệu"). Shared by the writer, receiver,
+ * reader, broker and BFF; the Platform copy lives in `shared/opsLogs.ts` and is checked against a
+ * common fixture. Large numbers travel as decimal strings.
+ */
+
+/** ISO-8601 UTC instant, e.g. `2026-11-20T03:00:00.000Z`. */
+export type IsoUtc = string;
+/** Exactly 64 lowercase hex characters. */
+export type Sha256Hex = string;
+/** A source id from the loaded source manifest. */
+export type SourceId = string;
+
+export const LOG_SEVERITIES = ['debug', 'info', 'notice', 'warning', 'error', 'critical'] as const;
+export type Severity = (typeof LOG_SEVERITIES)[number];
+
+export type LogCursor =
+  | { kind: 'journal'; bootId: string; value: string }
+  | { kind: 'file'; device: string; inode: string; byteOffset: string; generation: number };
+
+export type LogRecord = {
+  id: Sha256Hex;
+  occurredAt: IsoUtc;
+  sourceId: SourceId;
+  unit: string;
+  severity: Severity;
+  message: string;
+  requestId?: string;
+  release?: string;
+  self: boolean;
+};
+
+export const LOG_GAP_REASONS = ['quota', 'spool-full', 'source-rotated', 'journal-vacuum'] as const;
+export type LogGapReason = (typeof LOG_GAP_REASONS)[number];
+
+/** `count: null` = not yet known; `to: null` = the gap is still open. */
+export type LogGap = {
+  sourceId: SourceId;
+  from: LogCursor;
+  to: LogCursor | null;
+  observedAt: IsoUtc;
+  count: number | null;
+  reason: LogGapReason;
+};
+
+export type LogSegment = {
+  segmentId: Sha256Hex;
+  sourceId: SourceId;
+  from: LogCursor;
+  to: LogCursor;
+  records: readonly LogRecord[];
+  gap?: LogGap;
+};
+
+export const LOG_ACK_DISPOSITIONS = ['stored', 'dropped-recorded'] as const;
+export type LogAckDisposition = (typeof LOG_ACK_DISPOSITIONS)[number];
+
+export type LogBatchAck = {
+  segmentId: Sha256Hex;
+  disposition: LogAckDisposition;
+  committedThrough: LogCursor;
+  storedCount: number;
+  gapCount: number | null;
+};
+
+/** One ingest request carries one segment: at most 1 MiB and 256 records. */
+export const LOG_SEGMENT_MAX_BYTES = 1_048_576;
+export const LOG_SEGMENT_MAX_RECORDS = 256;
+
+export type LogQuery = {
+  sourceIds: readonly SourceId[];
+  from: IsoUtc;
+  to: IsoUtc;
+  term?: string;
+  requestId?: string;
+  issueId?: string;
+  after?: string;
+  limit?: number;
+  layer: 'indexed' | 'source';
+};
+
+export type LogQueryPage = {
+  records: readonly LogRecord[];
+  gaps: readonly LogGap[];
+  nextCursor: string | null;
+  scanned: { from: IsoUtc; to: IsoUtc } | null;
+  partial: boolean;
+  reason: 'limit' | 'timeout' | 'source-unavailable' | null;
+};

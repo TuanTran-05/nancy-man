@@ -160,6 +160,16 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     id: '0029_privileged_reservations',
     fileName: '0029_privileged_reservations.sql',
     checksum: '7193990343ee231e4cfe6b0a2d1dbae47c4ad8fd5b90ee1cbd13ffa22beec8b1'
+  },
+  {
+    id: '0030_ops_log_store',
+    fileName: '0030_ops_log_store.sql',
+    checksum: 'da9185106e6acb755432272a41d4bce8b89dfa7f31988e07ae644aeb7d232c4b'
+  },
+  {
+    id: '0031_ops_log_quota',
+    fileName: '0031_ops_log_quota.sql',
+    checksum: 'f165262d2cc886f717d4e415c41ba2d1856ba371e00bb858764901731d4ec351'
   }
 ];
 

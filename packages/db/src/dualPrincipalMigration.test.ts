@@ -24,7 +24,9 @@ const FLAGS = [
 
 describe('OM-13 migrations 0026-0028 registration', () => {
   it('pins 0026, 0027 and 0028 after 0025 in the trust root', () => {
-    expect(opsMigrationTrustRoot.slice(-5, -1).map(({ id }) => id)).toEqual([
+    expect(
+      opsMigrationTrustRoot.filter(({ id }) => id >= '0025' && id < '0029').map(({ id }) => id)
+    ).toEqual([
       '0025_realtime_metric_dedup_partition_lock',
       '0026_platform_identity_foundation',
       '0027_dual_principal_actors',
@@ -43,7 +45,9 @@ describe('OM-13 migrations 0026-0028 registration', () => {
 
   it('0027 and 0028 constraint names fit in 63 bytes (PostgreSQL silently truncates longer ones)', () => {
     for (const id of ['0027_dual_principal_actors', '0028_audit_ledger_v2']) {
-      const names = [...sqlOf(id)!.matchAll(/ADD CONSTRAINT\s+([A-Za-z0-9_]+)/giu)].map((match) => match[1]!);
+      const names = [...sqlOf(id)!.matchAll(/ADD CONSTRAINT\s+([A-Za-z0-9_]+)/giu)].map(
+        (match) => match[1]!
+      );
       expect(names.length).toBeGreaterThan(0);
       for (const name of names) expect(Buffer.byteLength(name), name).toBeLessThanOrEqual(63);
     }

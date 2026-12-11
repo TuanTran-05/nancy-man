@@ -62,8 +62,27 @@ describe('readOpsRuntimeConfig', () => {
         spoolDirectory: '/var/lib/edutrack-ops/telemetry/api'
       },
       sqlWorker: { enabled: false },
-      configAgent: { enabled: false }
+      configAgent: { enabled: false },
+      logQuota: {
+        softBytes: 1_000_000_000,
+        hardBytes: 1_500_000_000,
+        spillBytes: 100_000_000,
+        spoolBytes: 100_000_000,
+        reserveBytes: 2_147_483_648,
+        lowWarningDays: 30,
+        lowWarningMinFreeBytes: 4_000_000_000,
+        errorOnlyBelowFreeBytes: 2_500_000_000
+      }
     });
+  });
+
+  it('reads the OM-21 log quota from OPS_LOG_* and fails closed on an invalid quota', () => {
+    expect(
+      readOpsRuntimeConfig({ ...validEnvironment, OPS_LOG_SPOOL_BYTES: '52428800' }).logQuota
+    ).toMatchObject({ spoolBytes: 52_428_800, spillBytes: 100_000_000 });
+    expect(() =>
+      readOpsRuntimeConfig({ ...validEnvironment, OPS_LOG_RESERVE_BYTES: '1073741824' })
+    ).toThrow('INVALID_LOG_QUOTA');
   });
 
   it('requires signed telemetry configuration in production', () => {
@@ -223,7 +242,9 @@ describe('readOpsRuntimeConfig', () => {
         { OPS_BROKER_PORT: '3100' },
         { OPS_INGEST_PORT: '3105', OPS_BROKER_PORT: '3105' }
       ]) {
-        expect(() => readOpsRuntimeConfig({ ...validEnvironment, ...override })).toThrow(/must differ|different/iu);
+        expect(() => readOpsRuntimeConfig({ ...validEnvironment, ...override })).toThrow(
+          /must differ|different/iu
+        );
       }
     });
 
@@ -236,21 +257,34 @@ describe('readOpsRuntimeConfig', () => {
             expect(() => readOpsRuntimeConfig(environment)).not.toThrow();
             continue;
           }
-          expect(() => readOpsRuntimeConfig(environment), `${name}=${value}`).toThrow(new RegExp(name, 'u'));
+          expect(() => readOpsRuntimeConfig(environment), `${name}=${value}`).toThrow(
+            new RegExp(name, 'u')
+          );
         }
       }
     });
 
     it('runtimeConfig rejects non-loopback: the listeners always bind OPS_API_HOST (loopback)', () => {
-      expect(() => readOpsRuntimeConfig({ ...validEnvironment, OPS_API_HOST: '0.0.0.0', OPS_INGEST_PORT: '3102' })).toThrow(/loopback/iu);
+      expect(() =>
+        readOpsRuntimeConfig({
+          ...validEnvironment,
+          OPS_API_HOST: '0.0.0.0',
+          OPS_INGEST_PORT: '3102'
+        })
+      ).toThrow(/loopback/iu);
       expect(readOpsRuntimeConfig(validEnvironment).apiHost).toBe('127.0.0.1');
     });
 
     it('OPS_BROKER_ENABLED=true requires both credential references', () => {
       const enabled = { ...validEnvironment, OPS_BROKER_ENABLED: 'true' };
-      expect(() => readOpsRuntimeConfig(enabled)).toThrow(/OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE/u);
+      expect(() => readOpsRuntimeConfig(enabled)).toThrow(
+        /OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE/u
+      );
       expect(() =>
-        readOpsRuntimeConfig({ ...enabled, OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE: 'platform-verifier-database-url' })
+        readOpsRuntimeConfig({
+          ...enabled,
+          OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE: 'platform-verifier-database-url'
+        })
       ).toThrow(/OPS_PLATFORM_CONSOLE_SECRET_REFERENCE/u);
       expect(
         readOpsRuntimeConfig({
@@ -272,14 +306,23 @@ describe('readOpsRuntimeConfig', () => {
         OPS_PLATFORM_CONSOLE_SECRET_REFERENCE: 'platform-console-v1'
       };
       expect(() =>
-        readOpsRuntimeConfig({ ...enabled, OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE: 'postgres://v:p@h/db' })
+        readOpsRuntimeConfig({
+          ...enabled,
+          OPS_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE: 'postgres://v:p@h/db'
+        })
       ).toThrow(/credential reference/iu);
-      expect(() => readOpsRuntimeConfig({ ...validEnvironment, OPS_BROKER_ENABLED: 'yes' })).toThrow(/OPS_BROKER_ENABLED/u);
+      expect(() =>
+        readOpsRuntimeConfig({ ...validEnvironment, OPS_BROKER_ENABLED: 'yes' })
+      ).toThrow(/OPS_BROKER_ENABLED/u);
     });
 
     it('platform references are ignored while the broker is disabled', () => {
       expect(
-        readOpsRuntimeConfig({ ...validEnvironment, OPS_BROKER_ENABLED: 'false', OPS_PLATFORM_CONSOLE_SECRET_REFERENCE: 'x' }).broker
+        readOpsRuntimeConfig({
+          ...validEnvironment,
+          OPS_BROKER_ENABLED: 'false',
+          OPS_PLATFORM_CONSOLE_SECRET_REFERENCE: 'x'
+        }).broker
       ).toEqual({ enabled: false });
     });
   });
