@@ -61,6 +61,7 @@ import { type LogBatchRuntimeInput } from './logBatchWiring.js';
 import { type TransactionalQueryDatabase } from './poolDatabase.js';
 import { type OpsRuntimeConfig } from './runtimeConfig.js';
 import type { RuntimeTelemetry } from '../telemetry/runtimeTelemetry.js';
+import type { BrokerPlatformVariables } from '../broker/brokerDependencies.js';
 
 export type OpsRuntimeDatabase = TransactionalQueryDatabase;
 
@@ -89,6 +90,7 @@ export function createOpsApiRuntime(input: {
   ingestApp: ReturnType<typeof createIngestOnlyApi>;
   platformGrants: PlatformGrantService;
   privilegedOperations: ReturnType<typeof createPrivilegedOperationService>;
+  platformVariables: BrokerPlatformVariables;
 } {
   const ingestStore = new PostgresIngestStore(input.database);
   const sessionRepository = new OpsSessionRepository(input.database, input.authSessionPepper);
@@ -443,10 +445,33 @@ export function createOpsApiRuntime(input: {
       })
     : undefined;
 
+  const platformVariablesUnavailable = async (): Promise<never> => {
+    throw Object.assign(new Error('PLATFORM_VARIABLE_SERVICE_UNAVAILABLE'), {
+      code: 'PLATFORM_VARIABLE_SERVICE_UNAVAILABLE'
+    });
+  };
+  const platformVariables: BrokerPlatformVariables = {
+    operationsReady: false,
+    getCatalog: async () => {
+      if (!input.configAgent) return platformVariablesUnavailable();
+      return input.configAgent.catalog;
+    },
+    getVariableInventory: platformVariablesUnavailable,
+    createConfigChange: platformVariablesUnavailable,
+    updateConfigChangeItems: platformVariablesUnavailable,
+    validateConfigChange: platformVariablesUnavailable,
+    saveConfigChange: platformVariablesUnavailable,
+    applyPlatformConfigChange: platformVariablesUnavailable,
+    getConfigChange: platformVariablesUnavailable,
+    getConfigChangeEvents: platformVariablesUnavailable,
+    deleteConfigChange: platformVariablesUnavailable
+  };
+
   const ingest = { browser, server, browserCorsOrigins: input.config.browserCorsOrigins };
   return {
     platformGrants,
     privilegedOperations,
+    platformVariables,
     // Dedicated ingest-only listener (3102): same services as the legacy app, no other route.
     ingestApp: createIngestOnlyApi({
       ingest,

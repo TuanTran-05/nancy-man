@@ -42,16 +42,17 @@ describe('BROKER_ROUTES', () => {
 
   it('the fixture is the byte-identical copy Platform pins (sha256)', () => {
     expect(createHash('sha256').update(readFileSync(FIXTURE_PATH)).digest('hex')).toBe(
-      '8e096524680a8e4c3cbfe387c7e0b35f8d8d97fdce3292dd23dd0af748d67d3e'
+      '6b9f7cc160707f29faba37126a767225166fba63e397ac2216565e640a6ac4d4'
     );
   });
 
   it('marks every GET as read and allows explicit read-only POST routes', () => {
     for (const entry of BROKER_ROUTES) {
-      if (entry.method === 'GET') expect(entry.mutation, entry.suffix).toBe(false);
-      if (entry.mutation) expect(entry.method, entry.suffix).not.toBe('GET');
+      if (entry.method === 'GET' && entry.suffix !== 'variables') expect(entry.mutation, entry.suffix).toBe(false);
+      if (entry.mutation && entry.method === 'GET') expect(entry.suffix).toBe('variables');
     }
     expect(BROKER_ROUTES.find((entry) => entry.suffix === 'logs/query')?.mutation).toBe(false);
+    expect(BROKER_ROUTES.find((entry) => entry.suffix === 'variables')?.mutation).toBe(true);
   });
 
   it('matches by method and path, reports a method mismatch, refuses the rest', () => {
