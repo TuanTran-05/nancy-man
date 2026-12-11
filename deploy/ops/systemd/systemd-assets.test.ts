@@ -151,7 +151,7 @@ describe('canonical Ops systemd assets', () => {
     // not auto-enabled by the release topology: it needs host provisioning first
     const topology = JSON.parse(
       await readFile(new URL('../release-topology.json', import.meta.url), 'utf8')
-    ) as { units: string[] };
+    ) as { units: string[]; sockets: string[] };
     expect(topology.units).not.toContain('edutrack-ops-logagent-writer.service');
   });
 
@@ -475,7 +475,7 @@ describe('canonical Ops systemd assets', () => {
     }
   });
 
-  it('limits SQLite access to the web and collector service boundary', async () => {
+  it('keeps SQLite writes in the web and collector boundary while the verifier stays read-only', async () => {
     const units = await Promise.all(
       Object.keys(services).map(async (name) => [name, await unit(name)])
     );
@@ -489,6 +489,13 @@ describe('canonical Ops systemd assets', () => {
       '/var/lib/edutrack-ops/object-store',
       '/var/lib/edutrack-ops/telemetry/api'
     ]);
+    const verifier = await readFile(
+      new URL('edutrack-ops-alert-verifier.service', systemdDirectory),
+      'utf8'
+    );
+    expect(setting(verifier, 'SupplementaryGroups')).toEqual(['edutrack-ops-shared']);
+    expect(setting(verifier, 'ReadWritePaths')).toEqual([]);
+    expect(verifier).toContain('ProtectSystem=strict');
   });
 
   it('gives only the SQL worker identity group-level access to the private SQL socket', async () => {
@@ -511,6 +518,95 @@ describe('canonical Ops systemd assets', () => {
     expect(canConnectUnixSocket({ ...access, identityGroups: ['edutrack-ops-unrelated'] })).toBe(
       false
     );
+  });
+
+  it('wires the dedicated alert verifier through a notifier-only socket and read-only link source', async () => {
+    const notifier = await unit('notifier');
+    const verifier = await readFile(
+      new URL('edutrack-ops-alert-verifier.service', systemdDirectory),
+      'utf8'
+    );
+    const socket = await readFile(
+      new URL('edutrack-ops-alert-verifier.socket', systemdDirectory),
+      'utf8'
+    );
+    const directoryAcl = await readFile(
+      new URL('edutrack-ops-alert-verifier.tmpfiles.conf', systemdDirectory),
+      'utf8'
+    );
+    const directoryUnit = await readFile(
+      new URL('edutrack-ops-alert-verifier-directory.service', systemdDirectory),
+      'utf8'
+    );
+    const notifierEnvironment = await readFile(
+      new URL('../env/notifier-alert.env.example', import.meta.url),
+      'utf8'
+    );
+    const verifierEnvironment = await readFile(
+      new URL('../env/alert-verifier.env.example', import.meta.url),
+      'utf8'
+    );
+    const topology = JSON.parse(
+      await readFile(new URL('../release-topology.json', import.meta.url), 'utf8')
+    ) as { units: string[]; sockets: string[] };
+
+    expect(setting(verifier, 'User')).toEqual(['edutrack-ops-alert-verifier']);
+    expect(setting(verifier, 'Group')).toEqual(['edutrack-ops-alert-verifier']);
+    expect(setting(verifier, 'SupplementaryGroups')).toEqual(['edutrack-ops-shared']);
+    expect(setting(verifier, 'ExecStart')).toEqual([
+      '/usr/bin/node apps/notifier/dist/apps/notifier/src/runtime/opsAlertVerifierMain.js'
+    ]);
+    expect(setting(verifier, 'EnvironmentFile')).toEqual([
+      '/etc/edutrack-ops/alert-verifier.env'
+    ]);
+    expect(setting(verifier, 'LoadCredential')).toEqual([
+      'ops-alert-platform-verifier-database-url:/etc/edutrack-ops/credentials/ops-alert-platform-verifier-database-url',
+      'ops-alert-recipient-decryption-key:/etc/edutrack-ops/credentials/ops-alert-recipient-decryption-key'
+    ]);
+    expect(setting(verifier, 'ReadWritePaths')).toEqual([]);
+    expect(verifier).toContain('ProtectSystem=strict');
+    expect(verifier).not.toMatch(/api\.env|ops-database-url|zalo-access-token/iu);
+    expect(verifierEnvironment).toContain(
+      'OPS_ALERT_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE=ops-alert-platform-verifier-database-url'
+    );
+    expect(verifierEnvironment).toContain(
+      'OPS_ALERT_RECIPIENT_DECRYPTION_KEY_REFERENCE=ops-alert-recipient-decryption-key'
+    );
+
+    expect(setting(socket, 'ListenStream')).toEqual([
+      '/run/edutrack-ops/alert-recipient-verifier.sock'
+    ]);
+    expect(setting(socket, 'FileDescriptorName')).toEqual(['alert-recipient-verifier']);
+    expect(setting(socket, 'SocketUser')).toEqual(['edutrack-ops-alert-verifier']);
+    expect(setting(socket, 'SocketGroup')).toEqual(['edutrack-ops-notifier']);
+    expect(setting(socket, 'SocketMode')).toEqual(['0660']);
+    expect(notifier).toContain('Requires=edutrack-ops-alert-verifier.socket');
+    expect(notifier).toContain('PartOf=edutrack-ops-alert-verifier.socket');
+    expect(notifier).toContain(
+      'EnvironmentFile=/etc/edutrack-ops/notifier-alert.env'
+    );
+    expect(notifier).toContain(
+      'LoadCredential=zalo-access-token:/etc/edutrack-ops/credentials/zalo-access-token'
+    );
+    expect(notifierEnvironment).toContain('OPS_ALERT_CHANNEL=zalo');
+    expect(notifierEnvironment).toContain(
+      'OPS_ALERT_ZALO_ACCESS_TOKEN_REFERENCE=zalo-access-token'
+    );
+    expect(notifierEnvironment).not.toMatch(/PLATFORM_VERIFIER|RECIPIENT_DECRYPTION/iu);
+    expect(setting(notifier, 'SupplementaryGroups')).not.toContain('edutrack-ops-sql');
+    expect(directoryAcl.trim()).toBe(
+      'a+ /run/edutrack-ops - - - - u:edutrack-ops-notifier:--x'
+    );
+    expect(directoryUnit).toContain(
+      'ExecStart=/usr/bin/systemd-tmpfiles --create /srv/edutrack-ops/current/deploy/ops/systemd/edutrack-ops-alert-verifier.tmpfiles.conf'
+    );
+    expect(topology.units).toEqual(
+      expect.arrayContaining([
+        'edutrack-ops-alert-verifier.service',
+        'edutrack-ops-alert-verifier-directory.service'
+      ])
+    );
+    expect(topology.sockets).toContain('edutrack-ops-alert-verifier.socket');
   });
 
   it('injects the monitoring adapter HMAC independently into both loopback services', async () => {

@@ -201,6 +201,11 @@ export type OpsAlertLinkRecord = {
   recipientCiphertext: string | null;
 };
 
+export interface OpsAlertRecipientLinkSource {
+  listActiveZaloLinks: () => Promise<OpsAlertLinkRecord[]>;
+  findActiveZaloLink: (identity: OpsAlertRecipientIdentity) => Promise<OpsAlertLinkRecord | null>;
+}
+
 export type OpsAlertRecipientVerifierService = OpsAlertRecipientVerifier;
 
 export class PlatformPrincipalUnmappedError extends Error {
@@ -243,11 +248,7 @@ export function createPostgresPlatformAdminVerifier(database: {
 
 /** Service-side ports are intentionally link-only plus the Platform PM-C predicate. */
 export function createOpsAlertRecipientVerifierService(input: {
-  linkSource: {
-    listActiveZaloLinks: () => Promise<OpsAlertLinkRecord[]>;
-    findActiveZaloLink: (identity: OpsAlertRecipientIdentity) => Promise<OpsAlertLinkRecord | null>;
-    quarantineLink: (linkId: string, reasonCode: OpsAlertVerifierReasonCode) => Promise<void>;
-  };
+  linkSource: OpsAlertRecipientLinkSource;
   platformAdminVerifier: { verifyAdmin: (authUid: string) => Promise<boolean> };
   decryptRecipient: (ciphertext: string) => Promise<string | null>;
 }): OpsAlertRecipientVerifierService {
@@ -273,16 +274,10 @@ export function createOpsAlertRecipientVerifierService(input: {
       if (!link.active) continue;
       const identity = validLinkIdentity(link);
       if (!identity || identity.principalNs !== 'platform_staff') {
-        await input.linkSource
-          .quarantineLink(link.linkId, 'LEGACY_LINK_IDENTITY')
-          .catch(() => undefined);
         return { status: 'unavailable', reasonCode: 'LEGACY_LINK_IDENTITY' };
       }
       const key = identity.principalId;
       if (seen.has(key)) {
-        await input.linkSource
-          .quarantineLink(link.linkId, 'LEGACY_LINK_IDENTITY')
-          .catch(() => undefined);
         return { status: 'unavailable', reasonCode: 'LEGACY_LINK_IDENTITY' };
       }
       seen.add(key);
@@ -291,9 +286,6 @@ export function createOpsAlertRecipientVerifierService(input: {
         isAdmin = await input.platformAdminVerifier.verifyAdmin(identity.principalId);
       } catch (error) {
         if (error instanceof PlatformPrincipalUnmappedError) {
-          await input.linkSource
-            .quarantineLink(link.linkId, 'LEGACY_LINK_IDENTITY')
-            .catch(() => undefined);
           return { status: 'unavailable', reasonCode: 'LEGACY_LINK_IDENTITY' };
         }
         return { status: 'unavailable', reasonCode: 'PLATFORM_VERIFIER_UNAVAILABLE' };
@@ -326,9 +318,6 @@ export function createOpsAlertRecipientVerifierService(input: {
       isAdmin = await input.platformAdminVerifier.verifyAdmin(identity.principalId);
     } catch (error) {
       if (error instanceof PlatformPrincipalUnmappedError) {
-        await input.linkSource
-          .quarantineLink(link.linkId, 'LEGACY_LINK_IDENTITY')
-          .catch(() => undefined);
         return { status: 'unavailable', reasonCode: 'LEGACY_LINK_IDENTITY' };
       }
       return { status: 'unavailable', reasonCode: 'PLATFORM_VERIFIER_UNAVAILABLE' };
@@ -370,8 +359,10 @@ export function createOpsAlertRecipientVerifierServer(input: {
   socketPath: string;
   service: OpsAlertRecipientVerifierService;
   socketGroupId?: number;
+  listenFd?: number;
 }): { start: () => Promise<void>; close: () => Promise<void> } {
   let server: Server | undefined;
+  let ownsSocketPath = false;
   const handle = (socket: Socket) => {
     let buffer = '';
     let responded = false;
@@ -427,13 +418,16 @@ export function createOpsAlertRecipientVerifierServer(input: {
   return {
     async start() {
       if (server) return;
-      mkdirSync(dirname(input.socketPath), { recursive: true, mode: 0o750 });
-      safeSocketPath(input.socketPath);
       server = createServer(handle);
       await new Promise<void>((resolve, reject) => {
         server!.once('error', reject);
-        server!.listen(input.socketPath, () => {
+        const listening = () => {
           server!.off('error', reject);
+          if (input.listenFd !== undefined) {
+            resolve();
+            return;
+          }
+          ownsSocketPath = true;
           try {
             chmodSync(input.socketPath, 0o660);
             if (input.socketGroupId !== undefined) {
@@ -445,7 +439,13 @@ export function createOpsAlertRecipientVerifierServer(input: {
           } catch (error) {
             reject(error);
           }
-        });
+        };
+        if (input.listenFd !== undefined) server!.listen({ fd: input.listenFd }, listening);
+        else {
+          mkdirSync(dirname(input.socketPath), { recursive: true, mode: 0o750 });
+          safeSocketPath(input.socketPath);
+          server!.listen(input.socketPath, listening);
+        }
       });
     },
     async close() {
@@ -455,7 +455,8 @@ export function createOpsAlertRecipientVerifierServer(input: {
       await new Promise<void>((resolve, reject) =>
         current.close((error) => (error ? reject(error) : resolve()))
       );
-      safeSocketPath(input.socketPath);
+      if (ownsSocketPath) safeSocketPath(input.socketPath);
+      ownsSocketPath = false;
     }
   };
 }

@@ -7,6 +7,7 @@ const valid = {
   OPS_ALERT_ZALO_ENDPOINT: 'https://openapi.zalo.me/v3.0/oa/message/cs',
   OPS_ALERT_ZALO_ACCESS_TOKEN_REFERENCE: 'zalo-access-token',
   OPS_ALERT_VERIFIER_SOCKET_PATH: '/run/edutrack-ops/alert-recipient-verifier.sock',
+  OPS_ALERT_LINK_DATABASE_PATH: '/srv/edutrack-ops/shared/ops.sqlite',
   OPS_ALERT_RECIPIENT_DECRYPTION_KEY_REFERENCE: 'recipient-key',
   OPS_ALERT_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE: 'platform-verifier-database',
   OPS_SECRET_DIRECTORY: '/run/edutrack-ops/secrets'
@@ -62,6 +63,7 @@ describe('Ops alert runtime configuration', () => {
   it('validates the separate verifier service references and socket path', () => {
     expect(readOpsAlertVerifierServiceConfig(valid)).toEqual({
       socketPath: valid.OPS_ALERT_VERIFIER_SOCKET_PATH,
+      linkDatabasePath: valid.OPS_ALERT_LINK_DATABASE_PATH,
       platformDatabaseUrlReference: valid.OPS_ALERT_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE,
       recipientDecryptionKeyReference: valid.OPS_ALERT_RECIPIENT_DECRYPTION_KEY_REFERENCE,
       secretDirectory: valid.OPS_SECRET_DIRECTORY

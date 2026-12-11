@@ -2,7 +2,7 @@ import { createServer, type Socket } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   createPostgresPlatformAdminVerifier,
@@ -20,7 +20,6 @@ const identity = {
 
 describe('OpsAlertRecipientVerifier', () => {
   it('returns the complete Platform-admin list without exposing recipient data', async () => {
-    const quarantined: string[] = [];
     const links: OpsAlertLinkRecord[] = [
       {
         linkId: 'link-platform',
@@ -50,9 +49,6 @@ describe('OpsAlertRecipientVerifier', () => {
               link.principalId === value.principalId &&
               link.linkGeneration === value.linkGeneration
           ) ?? null,
-        quarantineLink: async (_linkId, reasonCode) => {
-          quarantined.push(reasonCode);
-        }
       },
       platformAdminVerifier: { verifyAdmin: async () => true },
       decryptRecipient: async () => 'chat-reference'
@@ -60,7 +56,6 @@ describe('OpsAlertRecipientVerifier', () => {
 
     const result = await service.listCurrentAdminRecipients();
     expect(result).toEqual({ status: 'unavailable', reasonCode: 'LEGACY_LINK_IDENTITY' });
-    expect(quarantined).toEqual(['LEGACY_LINK_IDENTITY']);
     expect(JSON.stringify(result)).not.toContain('ciphertext');
     expect(JSON.stringify(result)).not.toContain('auth-1');
   });
@@ -79,7 +74,6 @@ describe('OpsAlertRecipientVerifier', () => {
       linkSource: {
         listActiveZaloLinks: async () => [link],
         findActiveZaloLink: async () => link,
-        quarantineLink: async () => undefined
       },
       platformAdminVerifier: { verifyAdmin: async () => isAdmin },
       decryptRecipient: async () => 'chat-reference'
@@ -97,6 +91,29 @@ describe('OpsAlertRecipientVerifier', () => {
         principalNs: 'ops_user'
       } as unknown as typeof identity)
     ).resolves.toEqual({ status: 'unavailable', reasonCode: 'IDENTITY_INVALID' });
+  });
+
+  it('rejects a stale link generation before decrypting its recipient', async () => {
+    const staleLink: OpsAlertLinkRecord = {
+      linkId: 'link-platform',
+      principalNs: 'platform_staff',
+      principalId: identity.principalId,
+      linkGeneration: identity.linkGeneration + 1,
+      active: true,
+      recipientCiphertext: 'ciphertext-only'
+    };
+    const decryptRecipient = vi.fn(async () => 'must-not-be-returned');
+    const service = createOpsAlertRecipientVerifierService({
+      linkSource: {
+        listActiveZaloLinks: async () => [staleLink],
+        findActiveZaloLink: async () => staleLink,
+      },
+      platformAdminVerifier: { verifyAdmin: async () => true },
+      decryptRecipient
+    });
+
+    await expect(service.authorizeForSend(identity)).resolves.toEqual({ status: 'revoked' });
+    expect(decryptRecipient).not.toHaveBeenCalled();
   });
 
   it('lists only linked active Platform admins and omits ciphertext and profile fields', async () => {
@@ -123,7 +140,6 @@ describe('OpsAlertRecipientVerifier', () => {
       linkSource: {
         listActiveZaloLinks: async () => links,
         findActiveZaloLink: async () => links[0] ?? null,
-        quarantineLink: async () => undefined
       },
       platformAdminVerifier: {
         verifyAdmin: async (authUid) => {
@@ -145,8 +161,7 @@ describe('OpsAlertRecipientVerifier', () => {
     expect(JSON.stringify(result)).not.toMatch(/displayName|email|phone/iu);
   });
 
-  it('quarantines a Platform UID that the helper cannot map instead of treating it as revoked', async () => {
-    const quarantined: string[] = [];
+  it('returns unavailable for a Platform UID that the helper cannot map instead of treating it as revoked', async () => {
     const link: OpsAlertLinkRecord = {
       linkId: 'unmapped-link',
       principalNs: 'platform_staff',
@@ -159,9 +174,6 @@ describe('OpsAlertRecipientVerifier', () => {
       linkSource: {
         listActiveZaloLinks: async () => [link],
         findActiveZaloLink: async () => link,
-        quarantineLink: async (_linkId, reason) => {
-          quarantined.push(reason);
-        }
       },
       platformAdminVerifier: {
         verifyAdmin: async () => {
@@ -175,7 +187,6 @@ describe('OpsAlertRecipientVerifier', () => {
       status: 'unavailable',
       reasonCode: 'LEGACY_LINK_IDENTITY'
     });
-    expect(quarantined).toEqual(['LEGACY_LINK_IDENTITY']);
   });
 
   it('speaks the bounded newline UDS protocol and fails closed on a dropped socket', async () => {

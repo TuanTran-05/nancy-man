@@ -147,6 +147,7 @@ if (!fs.existsSync(file)) {
   try { t = JSON.parse(fs.readFileSync(file, "utf8")); } catch { bad(); }
 }
 const unitRe = /^edutrack-ops-[a-z0-9-]+(?:@)?\.service$/;
+const socketRe = /^edutrack-ops-[a-z0-9-]+\.socket$/;
 const fileRe = /^[A-Za-z0-9][A-Za-z0-9._-]*\.conf$/;
 const hostRe = /^[A-Za-z0-9.*-]+$/;
 const absRe = /^\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
@@ -154,8 +155,10 @@ const relRe = /^(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
 if (!t || typeof t !== "object" || !Array.isArray(t.units) || !t.nginx || !Array.isArray(t.nginx.vhosts)) bad();
 if (!t.units.every((u) => typeof u === "string" && unitRe.test(u)) || new Set(t.units).size !== t.units.length) bad();
 if (!LEGACY_UNITS.every((u) => t.units.includes(u))) bad();
+if (!Array.isArray(t.sockets ?? []) || !(t.sockets ?? []).every((u) => typeof u === "string" && socketRe.test(u)) || new Set(t.sockets ?? []).size !== (t.sockets ?? []).length) bad();
 const out = [["floor", t.freezeFloor === true ? "1" : "0"]];
 for (const u of t.units) out.push(["unit", u]);
+for (const u of t.sockets ?? []) out.push(["socket", u]);
 for (const v of t.nginx.vhosts) {
   if (!v || typeof v.name !== "string" || !/^[a-z0-9-]+$/.test(v.name) || typeof v.file !== "string" || !fileRe.test(v.file)) bad();
   if (!Array.isArray(v.serverNames) || v.serverNames.length === 0 || !v.serverNames.every((n) => typeof n === "string" && hostRe.test(n))) bad();
@@ -202,6 +205,7 @@ fi
 readonly CURRENT_TOPOLOGY
 
 topology_units() { topo_field "$1" unit | cut -f2; }
+topology_sockets() { topo_field "$1" socket | cut -f2; }
 # Active vhost lines (name, file, retiredFlag, names) of a topology: retired vhosts are dropped.
 topology_active_vhosts() {
   local line flag
@@ -220,6 +224,10 @@ mapfile -t UNITS < <(topology_units "$TARGET_TOPOLOGY")
 mapfile -t CURRENT_UNITS < <(topology_units "$CURRENT_TOPOLOGY")
 mapfile -t NEW_UNITS < <(comm -23 <(printf '%s\n' "${UNITS[@]}" | sort) <(printf '%s\n' "${CURRENT_UNITS[@]}" | sort))
 mapfile -t REMOVED_UNITS < <(comm -13 <(printf '%s\n' "${UNITS[@]}" | sort) <(printf '%s\n' "${CURRENT_UNITS[@]}" | sort))
+mapfile -t SOCKETS < <(topology_sockets "$TARGET_TOPOLOGY")
+mapfile -t CURRENT_SOCKETS < <(topology_sockets "$CURRENT_TOPOLOGY")
+mapfile -t NEW_SOCKETS < <(comm -23 <(printf '%s\n' "${SOCKETS[@]}" | sort) <(printf '%s\n' "${CURRENT_SOCKETS[@]}" | sort))
+mapfile -t REMOVED_SOCKETS < <(comm -13 <(printf '%s\n' "${SOCKETS[@]}" | sort) <(printf '%s\n' "${CURRENT_SOCKETS[@]}" | sort))
 mapfile -t ACTIVE_VHOST_LINES < <(topology_active_vhosts "$TARGET_TOPOLOGY")
 mapfile -t BIN_LINES < <(topo_field "$TARGET_TOPOLOGY" bin)
 TARGET_FLOOR="$(topo_field "$TARGET_TOPOLOGY" floor | cut -f2)"
@@ -229,7 +237,8 @@ FREEZE_CLI_RELEASE="$RELEASE"
 if [[ "$CURRENT_FLOOR" == 1 ]]; then FLOOR_ACTIVE=1; FREEZE_CLI_RELEASE="$previous"; fi
 if [[ "$TARGET_FLOOR" == 1 ]]; then FLOOR_ACTIVE=1; fi
 
-for unit in "${UNITS[@]}"; do [[ -f "$RELEASE/deploy/ops/systemd/$unit" && ! -L "$RELEASE/deploy/ops/systemd/$unit" ]] || fail RELEASE_UNIT_ASSET_ABSENT; done
+ALL_SYSTEMD_UNITS=("${UNITS[@]}" "${SOCKETS[@]}")
+for unit in "${ALL_SYSTEMD_UNITS[@]}"; do [[ -f "$RELEASE/deploy/ops/systemd/$unit" && ! -L "$RELEASE/deploy/ops/systemd/$unit" ]] || fail RELEASE_UNIT_ASSET_ABSENT; done
 VHOST_FILES=()
 for line in "${ACTIVE_VHOST_LINES[@]}"; do
   file="$(cut -f3 <<< "$line")"
@@ -258,8 +267,11 @@ for required in \
   apps/web/dist/server/failsafe-entry.js; do
   [[ -f "$RELEASE/$required" && ! -L "$RELEASE/$required" ]] || fail RELEASE_REQUIRED_FILE_ABSENT
 done
+if [[ " ${UNITS[*]} " == *" edutrack-ops-alert-verifier.service "* ]]; then
+  [[ -f "$RELEASE/apps/notifier/dist/apps/notifier/src/runtime/opsAlertVerifierMain.js" && ! -L "$RELEASE/apps/notifier/dist/apps/notifier/src/runtime/opsAlertVerifierMain.js" ]] || fail RELEASE_REQUIRED_FILE_ABSENT
+fi
 
-"$SYSTEMD_ANALYZE" verify "${UNITS[@]/#/$RELEASE/deploy/ops/systemd/}" >/dev/null 2>&1 || fail RELEASE_SYSTEMD_PREFLIGHT_FAILED
+"$SYSTEMD_ANALYZE" verify "${ALL_SYSTEMD_UNITS[@]/#/$RELEASE/deploy/ops/systemd/}" >/dev/null 2>&1 || fail RELEASE_SYSTEMD_PREFLIGHT_FAILED
 
 if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then
   TEMP_DIRECTORY="$RELEASE_ROOT/.activation-tmp"
@@ -355,8 +367,8 @@ cleanup_transaction() {
 trap cleanup_transaction EXIT
 chmod 0700 -- "$transaction_directory" || fail RELEASE_TRANSACTION_DIRECTORY_INVALID
 
-declare -a CONFIG_DESTINATIONS CONFIG_SOURCES CONFIG_STATE CONFIG_MODE SERVICE_ACTIVE CANDIDATE_ATTEMPTED REMOVED_ACTIVE BIN_STATE BIN_PREVIOUS
-for unit in "${UNITS[@]}"; do
+declare -a CONFIG_DESTINATIONS CONFIG_SOURCES CONFIG_STATE CONFIG_MODE SERVICE_ACTIVE CANDIDATE_ATTEMPTED REMOVED_ACTIVE SOCKET_ACTIVE REMOVED_SOCKET_ACTIVE BIN_STATE BIN_PREVIOUS
+for unit in "${ALL_SYSTEMD_UNITS[@]}"; do
   CONFIG_DESTINATIONS+=("$UNIT_DIRECTORY/$unit")
   CONFIG_SOURCES+=("$RELEASE/deploy/ops/systemd/$unit")
 done
@@ -380,6 +392,12 @@ done
 for unit in "${REMOVED_UNITS[@]}"; do
   if "$SYSTEMCTL" is-active --quiet "$unit"; then REMOVED_ACTIVE+=(active); else REMOVED_ACTIVE+=(inactive); fi
 done
+for unit in "${SOCKETS[@]}"; do
+  if "$SYSTEMCTL" is-active --quiet "$unit"; then SOCKET_ACTIVE+=(active); else SOCKET_ACTIVE+=(inactive); fi
+done
+for unit in "${REMOVED_SOCKETS[@]}"; do
+  if "$SYSTEMCTL" is-active --quiet "$unit"; then REMOVED_SOCKET_ACTIVE+=(active); else REMOVED_SOCKET_ACTIVE+=(inactive); fi
+done
 for index in "${!BIN_FROM[@]}"; do
   destination="$(host_path "${BIN_FROM[$index]}")"
   if [[ -L "$destination" ]]; then
@@ -400,7 +418,15 @@ rollback() {
     fi
   done
   for service in "${NEW_UNITS[@]}"; do
-    "$SYSTEMCTL" disable --now "$service" >/dev/null 2>&1 || rollback_failed=1
+    case "$service" in
+      edutrack-ops-alert-verifier.service|edutrack-ops-alert-verifier-directory.service)
+        "$SYSTEMCTL" stop "$service" >/dev/null 2>&1 || rollback_failed=1
+        ;;
+      *) "$SYSTEMCTL" disable --now "$service" >/dev/null 2>&1 || rollback_failed=1 ;;
+    esac
+  done
+  for socket in "${NEW_SOCKETS[@]}"; do
+    "$SYSTEMCTL" disable --now "$socket" >/dev/null 2>&1 || rollback_failed=1
   done
   if [[ -n "$previous" ]]; then swap_pointer "$previous" || rollback_failed=1; else rm -f -- "$RELEASE_ROOT/current" || rollback_failed=1; fi
   for index in "${!BIN_FROM[@]}"; do
@@ -419,13 +445,28 @@ rollback() {
     fi
   done
   "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || rollback_failed=1
+  for index in "${!SOCKETS[@]}"; do
+    if [[ "${SOCKET_ACTIVE[$index]:-inactive}" == active ]]; then
+      "$SYSTEMCTL" restart "${SOCKETS[$index]}" >/dev/null 2>&1 || rollback_failed=1
+    fi
+  done
+  for index in "${!REMOVED_SOCKETS[@]}"; do
+    if [[ "${REMOVED_SOCKET_ACTIVE[$index]:-inactive}" == active ]]; then
+      "$SYSTEMCTL" enable --now "${REMOVED_SOCKETS[$index]}" >/dev/null 2>&1 || rollback_failed=1
+    fi
+  done
   for index in "${!SERVICES[@]}"; do
     service="${SERVICES[$index]}"
     state="${SERVICE_ACTIVE[$index]}"
     if [[ "$state" == active ]]; then "$SYSTEMCTL" start "$service" >/dev/null 2>&1 || rollback_failed=1; fi
   done
   for index in "${!REMOVED_UNITS[@]}"; do
-    if [[ "${REMOVED_ACTIVE[$index]}" == active ]]; then "$SYSTEMCTL" enable --now "${REMOVED_UNITS[$index]}" >/dev/null 2>&1 || rollback_failed=1; fi
+    if [[ "${REMOVED_ACTIVE[$index]}" == active ]]; then
+      case "${REMOVED_UNITS[$index]}" in
+        edutrack-ops-alert-verifier.service|edutrack-ops-alert-verifier-directory.service) ;;
+        *) "$SYSTEMCTL" enable --now "${REMOVED_UNITS[$index]}" >/dev/null 2>&1 || rollback_failed=1 ;;
+      esac
+    fi
   done
   if [[ "$skip_reload" != 1 ]]; then
     "$NGINX" -s reload >/dev/null 2>&1 || rollback_failed=1
@@ -477,7 +518,20 @@ for index in "${!BIN_FROM[@]}"; do
   replace_link "$RELEASE/${BIN_TO[$index]}" "$(host_path "${BIN_FROM[$index]}")" || rollback RELEASE_BINLINK_FAILED
 done
 
-for index in 0 1 2 3 4; do
+for index in 0 1 2; do
+  service="${SERVICES[$index]}"
+  CANDIDATE_ATTEMPTED[index]=1
+  "$SYSTEMCTL" restart "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
+done
+for socket in "${NEW_SOCKETS[@]}"; do
+  "$SYSTEMCTL" enable --now "$socket" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
+done
+for index in "${!SOCKETS[@]}"; do
+  if [[ "${SOCKET_ACTIVE[$index]:-inactive}" == active ]]; then
+    "$SYSTEMCTL" restart "${SOCKETS[$index]}" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
+  fi
+done
+for index in 3 4; do
   service="${SERVICES[$index]}"
   CANDIDATE_ATTEMPTED[index]=1
   "$SYSTEMCTL" restart "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
@@ -487,8 +541,21 @@ for index in 5 6; do
   CANDIDATE_ATTEMPTED[index]=1
   "$SYSTEMCTL" start "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
 done
-for service in "${NEW_UNITS[@]}"; do "$SYSTEMCTL" enable --now "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED; done
-for service in "${REMOVED_UNITS[@]}"; do "$SYSTEMCTL" disable --now "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED; done
+for service in "${NEW_UNITS[@]}"; do
+  case "$service" in
+    edutrack-ops-alert-verifier.service|edutrack-ops-alert-verifier-directory.service) continue ;;
+  esac
+  "$SYSTEMCTL" enable --now "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
+done
+for service in "${REMOVED_UNITS[@]}"; do
+  case "$service" in
+    edutrack-ops-alert-verifier.service|edutrack-ops-alert-verifier-directory.service)
+      "$SYSTEMCTL" stop "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
+      ;;
+    *) "$SYSTEMCTL" disable --now "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED ;;
+  esac
+done
+for socket in "${REMOVED_SOCKETS[@]}"; do "$SYSTEMCTL" disable --now "$socket" || rollback RELEASE_ACTIVATION_SERVICE_FAILED; done
 
 if [[ "$FLOOR_ACTIVE" == 1 ]]; then
   # Second LIVE read right before reload: the flag may have turned on after the preflight.

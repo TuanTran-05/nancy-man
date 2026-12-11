@@ -78,6 +78,7 @@ export function readOpsAlertRuntimeConfig(environment: Environment): OpsAlertRun
 
 export type OpsAlertVerifierServiceConfig = {
   socketPath: string;
+  linkDatabasePath: string;
   platformDatabaseUrlReference: string;
   recipientDecryptionKeyReference: string;
   secretDirectory: string;
@@ -98,8 +99,13 @@ export function readOpsAlertVerifierServiceConfig(
   if (!isAbsolute(secretDirectory) || normalize(secretDirectory) !== secretDirectory) {
     throw new Error('OPS_SECRET_DIRECTORY must be an absolute directory');
   }
+  const linkDatabasePath = required(environment, 'OPS_ALERT_LINK_DATABASE_PATH');
+  if (!isAbsolute(linkDatabasePath) || normalize(linkDatabasePath) !== linkDatabasePath) {
+    throw new Error('OPS_ALERT_LINK_DATABASE_PATH must be an absolute file path');
+  }
   return {
     socketPath: socket,
+    linkDatabasePath,
     platformDatabaseUrlReference: requiredReference(
       environment,
       'OPS_ALERT_PLATFORM_VERIFIER_DATABASE_URL_REFERENCE'

@@ -1,0 +1,16 @@
+[Unit]
+Description=Grant verifier socket traversal to the notifier identity
+Requires=edutrack-ops-sql-worker.service
+After=edutrack-ops-sql-worker.service
+PartOf=edutrack-ops-sql-worker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemd-tmpfiles --create /srv/edutrack-ops/current/deploy/ops/systemd/edutrack-ops-alert-verifier.tmpfiles.conf
+RemainAfterExit=yes
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/run/edutrack-ops
+RestrictAddressFamilies=AF_UNIX
