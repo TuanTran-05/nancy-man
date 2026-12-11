@@ -167,6 +167,11 @@ const expectedTrustRoot = [
     '0031_ops_log_quota',
     '0031_ops_log_quota.sql',
     'f165262d2cc886f717d4e415c41ba2d1856ba371e00bb858764901731d4ec351'
+  ],
+  [
+    '0032_ops_log_issue_links',
+    '0032_ops_log_issue_links.sql',
+    '81cf94a6a0d4918f888c9a5f1476b7f6485d0825b8e27a84fcd3b696a1743259'
   ]
 ] as const;
 
@@ -220,10 +225,11 @@ describe('Ops migration manifest', () => {
     expect(partitionLockMigration?.sql).not.toMatch(/\bDROP\s+(?:TABLE|FUNCTION)\b/iu);
   });
 
-  it('registers the OM-21 log store and quota migrations after 0029', () => {
-    expect(opsMigrationTrustRoot.slice(-2).map(({ id }) => id)).toEqual([
+  it('registers the OM-21 log store and quota migrations and the OM-25B relation migration after 0029', () => {
+    expect(opsMigrationTrustRoot.slice(-3).map(({ id }) => id)).toEqual([
       '0030_ops_log_store',
-      '0031_ops_log_quota'
+      '0031_ops_log_quota',
+      '0032_ops_log_issue_links'
     ]);
     const sqlOf = (id: string) =>
       opsMigrationManifest.find((migration) => migration.id === id)!.sql;
@@ -239,6 +245,12 @@ describe('Ops migration manifest', () => {
     expect(sqlOf('0031_ops_log_quota')).toContain(
       'CREATE TABLE IF NOT EXISTS log_quota_reservations'
     );
+    const links = sqlOf('0032_ops_log_issue_links');
+    expect(links).toContain('CREATE TABLE IF NOT EXISTS log_issue_links');
+    expect(links).toContain('REFERENCES error_issues(id)');
+    const linksCode = links.replace(/--.*$/gmu, '');
+    expect(linksCode).not.toMatch(/\bDROP\b|\bTRIGGER\b/iu);
+    expect(linksCode).not.toMatch(/\bmessage\b/iu); // the relation row never stores log text
   });
 
   it('attests every canonical SQL byte sequence against the pinned trust root', () => {

@@ -41,6 +41,21 @@ export type IssueInboxFilter = {
   q?: string;
 };
 
+/** Relation of an issue to an indexed log (OM-25B). Identifying metadata only, never the message. */
+export type IssueLogRelation = {
+  logId: string;
+  relation: 'merged' | 'promoted';
+  eventId: string;
+  sourceId: string;
+  unit: string;
+  severity: string;
+  occurredAt: string;
+};
+
+const RELATED_LOG_LIMIT = 50;
+const MAX_RELATION_LOOKUP = 500;
+const LOG_ID = /^[0-9a-f]{64}$/u;
+
 export class IssueInboxInputError extends Error {
   constructor(
     readonly code: 'INVALID_ISSUE_CURSOR' | 'INVALID_ISSUE_FILTER',
@@ -180,9 +195,12 @@ export class PostgresIssueInbox {
     };
   }
 
-  async detail(
-    issueId: string
-  ): Promise<{ issue: InboxIssue; events: unknown[]; activities: unknown[] } | null> {
+  async detail(issueId: string): Promise<{
+    issue: InboxIssue;
+    events: unknown[];
+    activities: unknown[];
+    relatedLogs: IssueLogRelation[];
+  } | null> {
     const issueRows = await this.listById(issueId);
     const issue = issueRows[0];
     if (!issue) return null;
@@ -204,7 +222,32 @@ export class PostgresIssueInbox {
        ORDER BY activity.occurred_at DESC, activity.id DESC LIMIT 100`,
       [issueId]
     );
-    return { issue, events, activities };
+    const { rows: relatedLogs } = await this.database.query<IssueLogRelation>(
+      `SELECT log_id AS "logId", relation, event_id AS "eventId", source_id AS "sourceId",
+        unit, severity, occurred_at AS "occurredAt"
+       FROM log_issue_links WHERE issue_id = $1
+       ORDER BY occurred_at DESC, log_id DESC LIMIT ${RELATED_LOG_LIMIT}`,
+      [issueId]
+    );
+    return { issue, events, activities, relatedLogs };
+  }
+
+  /** Index side of the relation: which issue (if any) each of the given log ids belongs to. */
+  async relationsForLogs(
+    logIds: readonly string[]
+  ): Promise<Array<IssueLogRelation & { issueId: string }>> {
+    if (logIds.length === 0) return [];
+    if (logIds.length > MAX_RELATION_LOOKUP || !logIds.every((id) => LOG_ID.test(id))) {
+      throw new IssueInboxInputError('INVALID_ISSUE_FILTER', 'Invalid log id list');
+    }
+    const { rows } = await this.database.query<IssueLogRelation & { issueId: string }>(
+      `SELECT log_id AS "logId", issue_id AS "issueId", relation, event_id AS "eventId",
+        source_id AS "sourceId", unit, severity, occurred_at AS "occurredAt"
+       FROM log_issue_links WHERE log_id = ANY($1::char(64)[])
+       ORDER BY occurred_at DESC, log_id DESC`,
+      [[...logIds]]
+    );
+    return rows;
   }
 
   private async listById(issueId: string): Promise<InboxIssue[]> {

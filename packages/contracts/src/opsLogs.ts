@@ -108,4 +108,19 @@ export type LogStreamEvent =
     };
 
 export const LOG_ISSUE_RELATIONS = ['merged', 'promoted'] as const;
-export type LogIssueRelation = (typeof LOG_ISSUE_RELATIONS)[number];
+export type LogIssueRelationKind = (typeof LOG_ISSUE_RELATIONS)[number];
+
+/**
+ * Relation between an indexed log and an issue (OM-25B). `merged` = the log joined an existing structured
+ * event; `promoted` = the log created its own occurrence. Carries source provenance, never the message.
+ */
+export type LogIssueRelation = {
+  logId: Sha256Hex;
+  issueId: string;
+  relation: LogIssueRelationKind;
+  eventId: string;
+  sourceId: SourceId;
+  unit: string;
+  severity: Severity;
+  occurredAt: IsoUtc;
+};

@@ -256,4 +256,84 @@ describe('PostgresIssueInbox', () => {
       ).rejects.toMatchObject({ code: 'INVALID_ISSUE_FILTER' });
     });
   });
+
+  describe('log relations (OM-25B)', () => {
+    const logId = 'c'.repeat(64);
+    const relationRow = {
+      logId,
+      relation: 'promoted',
+      eventId: 'EVT_1',
+      sourceId: 'nginx-error',
+      unit: 'nginx',
+      severity: 'error',
+      occurredAt: '2026-12-09T08:00:00.000Z'
+    };
+
+    it('issue detail lists bounded related logs from the relation table, without message text', async () => {
+      const calls: string[] = [];
+      const inbox = new PostgresIssueInbox({
+        query: async <T>(sql: string) => {
+          calls.push(sql);
+          if (sql.includes('FROM log_issue_links')) return { rows: [relationRow] as T[] };
+          if (sql.includes('FROM error_issues'))
+            return {
+              rows: [
+                {
+                  id: 'issue-id',
+                  fingerprint: 'fp',
+                  title: 't',
+                  errorCode: null,
+                  source: 'process',
+                  severity: 'high',
+                  status: 'new',
+                  firstSeenAt: 'a',
+                  lastSeenAt: 'b',
+                  occurrenceCount: '1',
+                  affectedUserCount: '0'
+                }
+              ] as T[]
+            };
+          return { rows: [] as T[] };
+        }
+      });
+      const detail = (await inbox.detail('issue-id')) as { relatedLogs: unknown[] };
+      expect(detail.relatedLogs).toEqual([relationRow]);
+      const relationQuery = calls.find((sql) => sql.includes('FROM log_issue_links'))!;
+      expect(relationQuery).toContain('LIMIT 50');
+      expect(relationQuery).not.toContain('message');
+    });
+
+    it('relationsForLogs returns the issue relations of the given log ids (index side)', async () => {
+      const seen: Array<{ sql: string; parameters: readonly unknown[] }> = [];
+      const inbox = new PostgresIssueInbox({
+        query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+          seen.push({ sql, parameters });
+          return { rows: [{ ...relationRow, issueId: 'issue-id' }] as T[] };
+        }
+      });
+      await expect(inbox.relationsForLogs([logId])).resolves.toEqual([
+        { ...relationRow, issueId: 'issue-id' }
+      ]);
+      expect(seen[0]!.sql).toContain('log_id = ANY($1::char(64)[])');
+      expect(seen[0]!.parameters).toEqual([[logId]]);
+    });
+
+    it('relationsForLogs rejects malformed ids and more than 500 ids before querying', async () => {
+      const seen: string[] = [];
+      const inbox = new PostgresIssueInbox({
+        query: async <T>(sql: string) => {
+          seen.push(sql);
+          return { rows: [] as T[] };
+        }
+      });
+      await expect(inbox.relationsForLogs(['not-a-hash'])).rejects.toMatchObject({
+        code: 'INVALID_ISSUE_FILTER'
+      });
+      await expect(
+        inbox.relationsForLogs(Array.from({ length: 501 }, () => logId))
+      ).rejects.toMatchObject({ code: 'INVALID_ISSUE_FILTER' });
+      await expect(inbox.relationsForLogs([])).resolves.toEqual([]);
+      expect(seen).toEqual([]);
+    });
+  });
 });
