@@ -1,9 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 
-import type { GrantView } from '../../../../../packages/contracts/src/platformOpsGrants.js';
+import type {
+  GrantView,
+  StaffOpsContext
+} from '../../../../../packages/contracts/src/platformOpsGrants.js';
 import type { OpsPrincipalRef } from '../../../../../packages/contracts/src/opsPrincipal.js';
 import { createAuditEntryHashV2 } from '../../../../../packages/security/src/audit/hashChain.js';
 import type { TransactionalQueryDatabase } from '../../runtime/poolDatabase.js';
+import type { PlatformGrantService } from '../auth/platformGrantService.js';
 
 export type PrivilegedAction =
   | 'totp_reset'
@@ -46,6 +50,7 @@ export type AdmitPrivilegedOperationInput = {
   requestId: string;
   reasonCode?: string;
   grant?: GrantView;
+  grantContext?: StaffOpsContext;
 };
 
 export type PrivilegedOperationService = {
@@ -127,6 +132,7 @@ const grantCapabilityByAction: Partial<
   sql_read_preview: 'sql_read_preview',
   sql_write: 'sql_write'
 };
+const oneTimeGrantActions = new Set<PrivilegedAction>(['variables_apply', 'sql_write']);
 
 function validText(value: string, pattern: RegExp, code: string): void {
   if (!pattern.test(value)) throw new Error(code);
@@ -210,16 +216,28 @@ function validateAdmission(input: AdmitPrivilegedOperationInput): void {
   if (input.reasonCode !== undefined)
     validText(input.reasonCode, SAFE_CODE, 'PRIVILEGED_REASON_INVALID');
   actorFields(input.actor);
-  if (input.grant) {
-    const capability = grantCapabilityByAction[input.action];
-    if (
-      !capability ||
-      input.grant.subject.capability !== capability ||
-      input.grant.subject.subjectDigest !== input.subjectDigest ||
-      !DIGEST.test(input.grant.subject.subjectDigest)
-    ) {
-      throw new Error('PRIVILEGED_GRANT_SUBJECT_MISMATCH');
-    }
+  if (!PRIVILEGED_ACTIONS.has(input.action)) throw new Error('PRIVILEGED_ACTION_INVALID');
+  const capability = grantCapabilityByAction[input.action];
+  if (!capability) {
+    if (input.grant || input.grantContext) throw new Error('PRIVILEGED_GRANT_UNEXPECTED');
+    return;
+  }
+  const context = input.grantContext;
+  const expectedReusable = !oneTimeGrantActions.has(input.action);
+  if (!input.grant || !context) throw new Error('PRIVILEGED_GRANT_REQUIRED');
+  if (
+    !UUID.test(input.grant.grantId) ||
+    input.grant.subject.capability !== capability ||
+    input.grant.subject.targetKey !== input.safeTarget ||
+    input.grant.subject.subjectDigest !== input.subjectDigest ||
+    !DIGEST.test(input.grant.subject.subjectDigest) ||
+    input.grant.reusable !== expectedReusable ||
+    input.actor.kind !== 'platform_staff' ||
+    context.principal.authUid !== input.actor.authUid ||
+    context.principal.sessionRef !== input.actor.sessionRef ||
+    context.requestId !== input.requestId
+  ) {
+    throw new Error('PRIVILEGED_GRANT_SUBJECT_MISMATCH');
   }
 }
 
@@ -325,6 +343,7 @@ function validateRunOutcome(value: unknown): OperationOutcome {
 
 export function createPrivilegedOperationService(input: {
   database: TransactionalQueryDatabase;
+  platformGrants?: Pick<PlatformGrantService, 'authorizePlatformGrant' | 'consumePlatformGrant'>;
   now?: () => Date;
   issueId?: () => string;
 }): PrivilegedOperationService {
@@ -408,6 +427,24 @@ export function createPrivilegedOperationService(input: {
       if (row.state !== 'requested') throw new Error('PRIVILEGED_OPERATION_ALREADY_COMPLETED');
       const existingAt = new Date(row.admittedAt).toISOString();
       return { operationId: operation.operationId, admittedAt: existingAt };
+    }
+    const capability = grantCapabilityByAction[operation.action];
+    if (capability) {
+      if (!input.platformGrants || !operation.grant || !operation.grantContext) {
+        throw new Error('PRIVILEGED_GRANT_SERVICE_UNAVAILABLE');
+      }
+      const authorization = {
+        ctx: operation.grantContext,
+        grantId: operation.grant.grantId,
+        subject: operation.grant.subject,
+        now: admittedAt,
+        transaction: tx
+      };
+      if (oneTimeGrantActions.has(operation.action)) {
+        await input.platformGrants.consumePlatformGrant(authorization);
+      } else {
+        await input.platformGrants.authorizePlatformGrant(authorization);
+      }
     }
     await tx.query(
       `INSERT INTO ops_privileged_operations (

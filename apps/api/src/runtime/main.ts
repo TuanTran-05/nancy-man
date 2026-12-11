@@ -12,6 +12,7 @@ import { FileSecretResolver } from './fileSecretResolver.js';
 import { createBrokerRuntime } from '../broker/brokerRuntime.js';
 import { createPoolDatabase } from './poolDatabase.js';
 import { startOpsListeners } from './listeners.js';
+import { createPrivilegedOperationReconciliationRuntime } from './privilegedOperationReconciliation.js';
 import {
   createFreezeRuntime,
   createVerifierPool,
@@ -339,6 +340,7 @@ export async function startOpsApi(
   let pool: ReturnType<typeof getOpsPool> | undefined;
   let broker: ReturnType<typeof createBrokerRuntime> | undefined;
   let freeze: FreezeRuntime | undefined;
+  let privilegedReconciliation: ReturnType<typeof createPrivilegedOperationReconciliationRuntime> | undefined;
   try {
     pool = getOpsPool(credentials.databaseUrl);
     const runtimePool = pool;
@@ -385,6 +387,15 @@ export async function startOpsApi(
       ...(logBatch ? { logBatch } : {}),
       resolveSecret: (ref) => resolver.resolve(ref)
     });
+    privilegedReconciliation = createPrivilegedOperationReconciliationRuntime({
+      database,
+      operations: runtime.privilegedOperations,
+      onError: (error) => captureOpsException(error, {
+        code: 'UNHANDLED_OPS_EXCEPTION',
+        source: 'job'
+      })
+    });
+    await privilegedReconciliation.start();
     broker = credentials.broker
       ? createBrokerRuntime({
           consoleSecret: credentials.broker.consoleSecret,
@@ -414,6 +425,7 @@ export async function startOpsApi(
         closing ??= closeOpsApiResources({
           closeServer: async () => {
             try {
+              await privilegedReconciliation?.stop();
               await listeners.close();
             } finally {
               await runningBroker?.close();
@@ -436,10 +448,18 @@ export async function startOpsApi(
     });
     const startupPool = pool;
     const startupBroker = broker;
+    const startupReconciliation = privilegedReconciliation;
     await closeOpsApiResources({
       hasPrimaryFailure: true,
       primaryFailure: error,
-      ...(startupBroker ? { closeServer: () => startupBroker.close() } : {}),
+      ...(startupBroker || startupReconciliation
+        ? {
+            closeServer: async () => {
+              await startupReconciliation?.stop();
+              await startupBroker?.close();
+            }
+          }
+        : {}),
       ...(startupPool
         ? {
             closePool: async () => {

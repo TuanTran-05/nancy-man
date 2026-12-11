@@ -6,10 +6,17 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { opsMigrationManifest } from '../../../../../packages/db/src/migrationManifest.js';
 import { createPoolDatabase } from '../../runtime/poolDatabase.js';
+import {
+  createPlatformGrantService,
+  PostgresPlatformGrantRepository
+} from '../auth/platformGrantService.js';
 import { PostgresPlatformTotpRepository } from '../auth/postgresPlatformTotpRepository.js';
 import { createPlatformTotpService } from '../auth/platformTotpService.js';
 import { createPrivilegedOperationService } from './privilegedOperationService.js';
-import { prunePrivilegedAudit } from './privilegedAuditRetention.js';
+import {
+  prunePrivilegedAudit,
+  type PrivilegedAuditBoundaryCheckpoint
+} from './privilegedAuditRetention.js';
 import { PostgresAlertOutbox } from '../../../../notifier/src/outbox/postgresAlertOutbox.js';
 import {
   createPostgresAlertDeliveryStore,
@@ -60,11 +67,70 @@ describePostgres.sequential('OM-37 privileged operations on isolated PostgreSQL'
       directory: { verifyAdminByAuthUid: async () => ({ active: true, isAdmin: true }) },
       encryptionKey
     });
-  const operationService = (now?: () => Date) =>
-    createPrivilegedOperationService({
-      database: database(),
+  const operationService = (now?: () => Date) => {
+    const db = database();
+    const platformGrants = createPlatformGrantService({
+      repository: new PostgresPlatformGrantRepository(db),
+      encryptionKey,
+      rateLimitPepper: 'r'.repeat(40),
+      resolveSubject: async (_context, subject) => ({ subject, targetLabel: 'OM-37 fixture' })
+    });
+    return createPrivilegedOperationService({
+      database: db,
+      platformGrants,
       ...(now ? { now } : {})
     });
+  };
+
+  async function installGrant(input: {
+    now: Date;
+    capability: 'variables_reveal' | 'variables_apply' | 'database_pii' | 'sql_read_preview' | 'sql_write';
+    targetKey: string;
+    subjectDigest: string;
+    reusable: boolean;
+  }) {
+    const factorId = randomUUID();
+    const authUid = `om37-staff-${randomUUID()}`;
+    const sid = `session-${randomUUID()}`;
+    const requestId = `REQ_${randomUUID()}`;
+    const grantId = randomUUID();
+    const actor = {
+      kind: 'platform_staff' as const,
+      authUid,
+      sessionRef: createHash('sha256').update(sid, 'utf8').digest('hex')
+    };
+    const subject = {
+      capability: input.capability,
+      targetKey: input.targetKey,
+      subjectDigest: input.subjectDigest
+    };
+    const expiresAt = new Date(input.now.getTime() + 5 * 60_000);
+    await pool!.query(
+      `INSERT INTO ops_platform_totp_factors
+       (factor_id, auth_uid, generation, state, encrypted_secret, created_at, activated_at)
+       VALUES ($1, $2, 1, 'active', 'fixture-ciphertext', $3, $3)`,
+      [factorId, authUid, input.now]
+    );
+    await pool!.query(
+      `INSERT INTO ops_platform_grants
+       (grant_id, auth_uid, session_id, factor_id, factor_generation, capability,
+        target_key, subject_digest, reusable, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10)`,
+      [grantId, authUid, sid, factorId, input.capability, input.targetKey,
+        input.subjectDigest, input.reusable, input.now, expiresAt]
+    );
+    return {
+      actor,
+      grant: { grantId, expiresAt: expiresAt.toISOString(), subject, reusable: input.reusable },
+      grantContext: {
+        principal: actor,
+        sid,
+        deadline: new Date(input.now.getTime() + 15 * 60_000),
+        maintenanceGeneration: 1n,
+        requestId
+      }
+    };
+  }
 
   beforeAll(async () => {
     if (!adminUrl) throw new Error('OPS_OM37_TEST_ADMIN_URL is required');
@@ -388,15 +454,90 @@ describePostgres.sequential('OM-37 privileged operations on isolated PostgreSQL'
     const operationId = randomUUID();
     const now = new Date('2026-12-12T03:00:15.000Z');
     const operations = operationService(() => now);
-    await operations.admitPrivilegedOperation({
+    const subjectDigest = createHash('sha256').update('fixture', 'utf8').digest('hex');
+    const binding = await installGrant({
+      now,
+      capability: 'variables_apply',
+      targetKey: 'application:billing',
+      subjectDigest,
+      reusable: false
+    });
+    const admission = {
       operationId,
       runId: 'RUN_OM37_001',
-      actor: principal,
+      actor: binding.actor,
       action: 'variables_apply',
       safeTarget: 'application:billing',
-      subjectDigest: createHash('sha256').update('fixture', 'utf8').digest('hex'),
-      requestId: `REQ_${randomUUID()}`
+      subjectDigest,
+      requestId: binding.grantContext.requestId,
+      grant: binding.grant,
+      grantContext: binding.grantContext
+    };
+    const wrongSession = await installGrant({
+      now,
+      capability: 'variables_apply',
+      targetKey: 'application:billing',
+      subjectDigest,
+      reusable: false
     });
+    await expect(operations.admitPrivilegedOperation({
+      ...admission,
+      operationId: randomUUID(),
+      actor: wrongSession.actor,
+      requestId: wrongSession.grantContext.requestId,
+      grant: wrongSession.grant,
+      grantContext: { ...wrongSession.grantContext, sid: 'different-session' }
+    })).rejects.toThrow('GRANT_REQUIRED');
+    expect((await pool!.query(
+      'SELECT consumed_at FROM ops_platform_grants WHERE grant_id = $1',
+      [wrongSession.grant.grantId]
+    )).rows).toEqual([{ consumed_at: null }]);
+
+    const expired = await installGrant({
+      now,
+      capability: 'variables_apply',
+      targetKey: 'application:billing',
+      subjectDigest,
+      reusable: false
+    });
+    await pool!.query(
+      'UPDATE ops_platform_grants SET expires_at = $2 WHERE grant_id = $1',
+      [expired.grant.grantId, new Date(now.getTime() - 1)]
+    );
+    await expect(operations.admitPrivilegedOperation({
+      ...admission,
+      operationId: randomUUID(),
+      actor: expired.actor,
+      requestId: expired.grantContext.requestId,
+      grant: expired.grant,
+      grantContext: expired.grantContext
+    })).rejects.toThrow('GRANT_REQUIRED');
+
+    await expect(operations.admitPrivilegedOperation({
+      ...admission,
+      operationId: randomUUID(),
+      safeTarget: 'application:other'
+    })).rejects.toThrow('PRIVILEGED_GRANT_SUBJECT_MISMATCH');
+
+    await installOutboxFailure('admitted');
+    await expect(operations.admitPrivilegedOperation(admission)).rejects.toThrow(
+      'OM37_TEST_OUTBOX_FAILURE'
+    );
+    expect((await pool!.query(
+      'SELECT consumed_at FROM ops_platform_grants WHERE grant_id = $1',
+      [binding.grant.grantId]
+    )).rows).toEqual([{ consumed_at: null }]);
+    expect((await pool!.query(
+      'SELECT operation_id FROM ops_privileged_operations WHERE operation_id = $1',
+      [operationId]
+    )).rows).toEqual([]);
+    await removeOutboxFailure();
+    await operations.admitPrivilegedOperation(admission);
+    const consumed = await pool!.query<{ consumed_at: Date | null }>(
+      'SELECT consumed_at FROM ops_platform_grants WHERE grant_id = $1',
+      [binding.grant.grantId]
+    );
+    expect(consumed.rows[0]?.consumed_at).toBeInstanceOf(Date);
     const lookupRun = vi.fn(async () => 'succeeded' as const);
     await expect(
       operations.reconcilePrivilegedOperations({
@@ -472,8 +613,8 @@ describePostgres.sequential('OM-37 privileged operations on isolated PostgreSQL'
       await operations.admitPrivilegedOperation({
         operationId: randomUUID(),
         actor: principal,
-        action: 'database_pii',
-        safeTarget: 'database:ops',
+        action: 'totp_reset',
+        safeTarget: 'admin:staff-retention',
         subjectDigest: 'c'.repeat(64),
         requestId: `REQ_${randomUUID()}`
       });
@@ -488,20 +629,73 @@ describePostgres.sequential('OM-37 privileged operations on isolated PostgreSQL'
         ['succeeded', '2026-01-01T00:00:01.000Z'],
         ['admitted', '2026-12-12T00:00:00.000Z']
       ]);
-      const written: string[] = [];
-      const result = await prunePrivilegedAudit({
+      const originalPayload = (
+        await retentionPool.query<{ payload: Record<string, unknown> }>(
+          `SELECT payload FROM ops_privileged_audit_entries
+           WHERE operation_id = $1 AND phase = 'admitted'`,
+          [oldOperationId]
+        )
+      ).rows[0]?.payload;
+      expect(originalPayload).toBeDefined();
+      await retentionPool.query(
+        `UPDATE ops_privileged_audit_entries
+         SET payload = jsonb_set(payload, '{actorDisplay}', '"Tampered"'::jsonb)
+         WHERE operation_id = $1 AND phase = 'admitted'`,
+        [oldOperationId]
+      );
+      const tamperSign = vi.fn(async (payload: string) => ({
+        keyId: 'test-key-v1',
+        signature: `fixture-signature-${createHash('sha256').update(payload).digest('hex')}`
+      }));
+      const tamperWrite = vi.fn(async () => undefined);
+      let externalCheckpoint: {
+        checkpoint: PrivilegedAuditBoundaryCheckpoint;
+        keyId: string;
+        signature: string;
+      } | null = null;
+      const readLatestCheckpoint = async () => externalCheckpoint;
+      const verify = async (input: { canonicalPayload: string; keyId: string; signature: string }) =>
+        input.keyId === 'test-key-v1' &&
+        input.signature === `fixture-signature-${createHash('sha256').update(input.canonicalPayload).digest('hex')}`;
+      await expect(prunePrivilegedAudit({
         database: retentionDatabase,
         now: clock,
         ports: {
-          sign: async (payload) => ({
-            keyId: 'test-key-v1',
-            signature: `fixture-signature-${createHash('sha256').update(payload).digest('hex')}`
-          }),
-          writeOutsideDatabase: async ({ checkpoint, signature }) => {
-            written.push(`${checkpoint.entryHash}:${signature}`);
-          }
+          sign: tamperSign,
+          readLatestCheckpoint,
+          verify,
+          writeOutsideDatabase: tamperWrite
         }
-      });
+      })).rejects.toThrow('PRIVILEGED_AUDIT_CHAIN_BROKEN');
+      expect(tamperSign).not.toHaveBeenCalled();
+      expect(tamperWrite).not.toHaveBeenCalled();
+      expect(
+        (await retentionPool.query('SELECT count(*)::int AS count FROM ops_privileged_audit_entries'))
+          .rows[0]?.count
+      ).toBe(3);
+      await retentionPool.query(
+        `UPDATE ops_privileged_audit_entries SET payload = $2::jsonb
+         WHERE operation_id = $1 AND phase = 'admitted'`,
+        [oldOperationId, JSON.stringify(originalPayload)]
+      );
+      const written: string[] = [];
+      const retentionPorts = {
+        sign: async (payload: string) => ({
+          keyId: 'test-key-v1',
+          signature: `fixture-signature-${createHash('sha256').update(payload).digest('hex')}`
+        }),
+        readLatestCheckpoint,
+        verify,
+        writeOutsideDatabase: async (value: {
+          checkpoint: PrivilegedAuditBoundaryCheckpoint;
+          keyId: string;
+          signature: string;
+        }) => {
+          externalCheckpoint = value;
+          written.push(`${value.checkpoint.entryHash}:${value.signature}`);
+        }
+      };
+      const result = await prunePrivilegedAudit({ database: retentionDatabase, now: clock, ports: retentionPorts });
       expect(result.prunedEntries).toBe(2);
       expect(result.checkpointId).not.toBeNull();
       expect(written).toHaveLength(1);
@@ -538,6 +732,45 @@ describePostgres.sequential('OM-37 privileged operations on isolated PostgreSQL'
           request_id: null
         }
       ]);
+
+      clock = new Date('2027-08-12T00:00:00.000Z');
+      await operations.admitPrivilegedOperation({
+        operationId: randomUUID(),
+        actor: principal,
+        action: 'totp_reset',
+        safeTarget: 'admin:staff-after-anchor',
+        subjectDigest: 'd'.repeat(64),
+        requestId: `REQ_${randomUUID()}`
+      });
+      const savedSignature = (
+        await retentionPool.query<{ signature: string }>(
+          'SELECT signature FROM ops_privileged_audit_anchor WHERE singleton = true'
+        )
+      ).rows[0]?.signature;
+      expect(savedSignature).toBeDefined();
+      await retentionPool.query(
+        "UPDATE ops_privileged_audit_anchor SET signature = 'signature-corrupt' WHERE singleton = true"
+      );
+      const staleSign = vi.fn(retentionPorts.sign);
+      const staleWrite = vi.fn(retentionPorts.writeOutsideDatabase);
+      await expect(prunePrivilegedAudit({
+        database: retentionDatabase,
+        now: clock,
+        ports: { ...retentionPorts, sign: staleSign, writeOutsideDatabase: staleWrite }
+      })).rejects.toThrow('PRIVILEGED_AUDIT_ANCHOR_STALE');
+      expect(staleSign).not.toHaveBeenCalled();
+      expect(staleWrite).not.toHaveBeenCalled();
+      await retentionPool.query(
+        'UPDATE ops_privileged_audit_anchor SET signature = $1 WHERE singleton = true',
+        [savedSignature]
+      );
+      const nextPrune = await prunePrivilegedAudit({
+        database: retentionDatabase,
+        now: clock,
+        ports: retentionPorts
+      });
+      expect(nextPrune.prunedEntries).toBe(1);
+      expect(written).toHaveLength(2);
     } finally {
       await retentionPool.end();
       await admin!.query(`DROP DATABASE IF EXISTS ${retentionDatabaseName}`);

@@ -133,7 +133,10 @@ export function createOpsApiRuntime(input: {
       throw new Error('Platform grant subject is not available until its owner task is integrated');
     }
   });
-  const privilegedOperations = createPrivilegedOperationService({ database: input.database });
+  const privilegedOperations = createPrivilegedOperationService({
+    database: input.database,
+    platformGrants
+  });
   const accountAuthorization = new Map<
     string,
     {

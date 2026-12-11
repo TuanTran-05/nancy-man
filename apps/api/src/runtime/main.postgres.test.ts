@@ -1,12 +1,15 @@
 import { mkdtemp, rm, writeFile, chmod } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { Client } from 'pg';
+import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { migrateOpsDatabase } from '../../../../packages/db/src/migrate.js';
+import { createPrivilegedOperationService } from '../modules/audit/privilegedOperationService.js';
+import { createPoolDatabase } from './poolDatabase.js';
 import { startOpsApi } from './main.js';
 
 // Real PostgreSQL, OM-12b: boots the real runtime wiring (3 listeners on loopback). Only the shared test
@@ -47,6 +50,8 @@ async function status(port: number, path: string, method = 'GET'): Promise<numbe
 
 describe.skipIf(!adminUrl)('startOpsApi listeners (real PostgreSQL)', () => {
   let admin: Client;
+  let testPool: Pool;
+  let retentionRoleCreatedByTest = false;
   let secrets: string;
   let databaseUrl: string;
 
@@ -55,6 +60,16 @@ describe.skipIf(!adminUrl)('startOpsApi listeners (real PostgreSQL)', () => {
     await admin.connect();
     await admin.query(`DROP DATABASE IF EXISTS ${databaseName}`);
     await admin.query(`DROP ROLE IF EXISTS ${ROLE}`);
+    const retentionRole = await admin.query<{ rolsuper: boolean; rolcanlogin: boolean }>(
+      'SELECT rolsuper, rolcanlogin FROM pg_roles WHERE rolname = $1',
+      ['ops_retention_job']
+    );
+    if (!retentionRole.rows[0]) {
+      await admin.query('CREATE ROLE ops_retention_job NOLOGIN');
+      retentionRoleCreatedByTest = true;
+    } else {
+      expect(retentionRole.rows[0]).toEqual({ rolsuper: false, rolcanlogin: false });
+    }
     await admin.query(`CREATE ROLE ${ROLE} LOGIN NOSUPERUSER`);
     await admin.query(`CREATE DATABASE ${databaseName} OWNER ${ROLE}`);
     const url = new URL(adminUrl!);
@@ -63,13 +78,17 @@ describe.skipIf(!adminUrl)('startOpsApi listeners (real PostgreSQL)', () => {
     databaseUrl = url.toString();
     const app = new Client({ connectionString: databaseUrl });
     await app.connect();
-    expect((await app.query('SELECT rolsuper FROM pg_roles WHERE rolname = current_user')).rows[0].rolsuper).toBe(false);
-    await migrateOpsDatabase({
-      query: async <T>(sql: string, parameters: readonly unknown[] = []) => ({
-        rows: (await app.query(sql, [...parameters] as never[])).rows as T[]
-      })
-    });
-    await app.end();
+    try {
+      expect((await app.query('SELECT rolsuper FROM pg_roles WHERE rolname = current_user')).rows[0].rolsuper).toBe(false);
+      await migrateOpsDatabase({
+        query: async <T>(sql: string, parameters: readonly unknown[] = []) => ({
+          rows: (await app.query(sql, [...parameters] as never[])).rows as T[]
+        })
+      });
+    } finally {
+      await app.end();
+    }
+    testPool = new Pool({ connectionString: databaseUrl, max: 4 });
     secrets = await mkdtemp(join(tmpdir(), 'om12b-secrets-'));
     const files: Record<string, string> = {
       'ops-database-url': databaseUrl,
@@ -90,9 +109,11 @@ describe.skipIf(!adminUrl)('startOpsApi listeners (real PostgreSQL)', () => {
   }, 120_000);
 
   afterAll(async () => {
+    await testPool?.end();
     if (secrets) await rm(secrets, { recursive: true, force: true });
     await admin?.query(`DROP DATABASE IF EXISTS ${databaseName}`);
     await admin?.query(`DROP ROLE IF EXISTS ${ROLE}`);
+    if (retentionRoleCreatedByTest) await admin?.query('DROP ROLE IF EXISTS ops_retention_job');
     await admin?.end();
   });
 
@@ -161,6 +182,39 @@ describe.skipIf(!adminUrl)('startOpsApi listeners (real PostgreSQL)', () => {
       await api.close();
     }
     for (const port of ports) expect(await status(port, '/healthz')).toBe('refused');
+  }, 60_000);
+
+  it('reconciles a durable pending TOTP reset before opening listeners', async () => {
+    const operationId = randomUUID();
+    const now = new Date('2026-12-12T03:00:00.000Z');
+    const operations = createPrivilegedOperationService({
+      database: createPoolDatabase(testPool),
+      now: () => now
+    });
+    await operations.admitPrivilegedOperation({
+      operationId,
+      actor: { kind: 'ops_user', userId: 'host-uid-test', sessionId: 'session-test' },
+      action: 'totp_reset',
+      safeTarget: 'admin:staff-test',
+      subjectDigest: 'b'.repeat(64),
+      requestId: `REQ_${operationId}`
+    });
+    const ports = await freePorts(3);
+    const api = await startOpsApi(environment(ports));
+    try {
+      const row = await testPool.query<{ state: string }>(
+        'SELECT state FROM ops_privileged_operations WHERE operation_id = $1',
+        [operationId]
+      );
+      expect(row.rows).toEqual([{ state: 'unknown' }]);
+      expect((await testPool.query(
+        `SELECT phase FROM ops_privileged_audit_entries WHERE operation_id = $1
+         ORDER BY audit_sequence`,
+        [operationId]
+      )).rows).toEqual([{ phase: 'admitted' }, { phase: 'unknown' }]);
+    } finally {
+      await api.close();
+    }
   }, 60_000);
 
   it('a port collision fails startup and leaves nothing listening', async () => {

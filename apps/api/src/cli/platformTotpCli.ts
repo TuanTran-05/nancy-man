@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
-import { stdin, stdout } from 'node:process';
+import { getuid, stdin, stdout } from 'node:process';
 
 import { Pool } from 'pg';
 
@@ -27,11 +27,6 @@ export type TotpTerminalIo = {
 
 const AUTH_UID = /^[A-Za-z0-9:_-]{1,256}$/u;
 const PLATFORM_TOTP_DATABASE_URL_REFERENCE = 'ops-platform-totp-enroller-database-url';
-const PLATFORM_TOTP_CLI_PRINCIPAL: OpsPrincipalRef = {
-  kind: 'ops_user',
-  userId: 'edutrack-ops-cli',
-  sessionId: 'cli'
-};
 
 type PlatformTotpCliInput = {
   mode: 'enroll' | 'reset';
@@ -53,13 +48,23 @@ export async function runPlatformTotpCli(input: PlatformTotpCliInput): Promise<n
       input.io.writeStatus('PLATFORM_ADMIN_REQUIRED');
       return 1;
     }
+    if (typeof getuid !== 'function') {
+      input.io.writeStatus('PLATFORM_OPERATOR_ID_UNAVAILABLE');
+      return 1;
+    }
     const now = new Date();
+    const operatorUid = getuid();
+    const actor: OpsPrincipalRef = {
+      kind: 'ops_user',
+      userId: `host-uid-${operatorUid}`,
+      sessionId: randomUUID()
+    };
     const pending = await input.service.beginEnrollment({
       authUid: input.authUid,
       mode: input.mode,
       now,
-      actor: PLATFORM_TOTP_CLI_PRINCIPAL,
-      actorDisplay: 'Ops host CLI',
+      actor,
+      actorDisplay: `Host UID ${operatorUid}`,
       requestId: randomUUID()
     });
     await input.io.showQr(pending.otpauthUri);

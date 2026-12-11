@@ -31,7 +31,16 @@ describe('Platform TOTP host CLI', () => {
     const f = fixture();
     await expect(runPlatformTotpCli({ mode: 'enroll', authUid: 'platform-admin-1', ...f })).resolves.toBe(0);
     expect(f.directory.verifyAdminByAuthUid).toHaveBeenCalledWith('platform-admin-1');
-    expect(f.service.beginEnrollment).toHaveBeenCalledWith(expect.objectContaining({ authUid: 'platform-admin-1', mode: 'enroll' }));
+    expect(f.service.beginEnrollment).toHaveBeenCalledWith(expect.objectContaining({
+      authUid: 'platform-admin-1',
+      mode: 'enroll',
+      actor: expect.objectContaining({
+        kind: 'ops_user',
+        userId: `host-uid-${process.getuid()}`,
+        sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/u)
+      }),
+      actorDisplay: `Host UID ${process.getuid()}`
+    }));
     expect(f.io.showQr).toHaveBeenCalledWith(pending.otpauthUri);
     expect(f.service.confirmEnrollment).toHaveBeenCalledWith(expect.objectContaining({ pendingId: 'pending-1', authUid: 'platform-admin-1', code: '012345' }));
     expect(f.output).toEqual(['TOTP_ENROLLED']);
