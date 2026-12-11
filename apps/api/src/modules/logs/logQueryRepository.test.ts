@@ -23,12 +23,16 @@ function record(id: string, occurredAt: string): LogRecord {
   };
 }
 
-function setup(rows: unknown[] = []) {
+function setup(rows: unknown[] = [], sourceIds: readonly string[] = []) {
   const query = vi.fn(async (sql: string, parameters?: readonly unknown[]) => {
     void parameters;
     return { rows: sql.includes('FROM log_events') ? rows : [] };
   });
-  return { repository: new PostgresLogQueryRepository({ query }), query };
+  const transaction = vi.fn(async (operation: (database: { query: typeof query }) => Promise<unknown>) =>
+    operation({ query })
+  );
+  const database = { query, transaction } as never;
+  return { repository: new PostgresLogQueryRepository(database, undefined, sourceIds), query, transaction };
 }
 
 describe('PostgresLogQueryRepository', () => {
@@ -63,7 +67,14 @@ describe('PostgresLogQueryRepository', () => {
       }
     ];
     const query = vi.fn(async () => ({ rows }));
-    const repository = new PostgresLogQueryRepository({ query }, () => new Date('2026-12-01T10:00:00.000Z'));
+    const transaction = vi.fn(async (operation: (database: { query: typeof query }) => Promise<unknown>) =>
+      operation({ query })
+    );
+    const repository = new PostgresLogQueryRepository(
+      { query, transaction } as never,
+      () => new Date('2026-12-01T10:00:00.000Z'),
+      ['nginx-access', 'host-journal', 'esp-error']
+    );
 
     const coverage: readonly LogSourceCoverage[] = await repository.queryCoverage(new AbortController().signal);
 
@@ -96,14 +107,70 @@ describe('PostgresLogQueryRepository', () => {
         reason: 'dropped-count-unknown'
       }
     ] satisfies readonly LogSourceCoverage[]);
-    expect(query).toHaveBeenCalledTimes(1);
-    expect(query.mock.calls[0]?.[0]).toContain('FROM logagent_cursors');
-    expect(query.mock.calls[0]?.[0]).toContain('FROM log_gaps');
-    expect(query.mock.calls[0]?.[0]).toContain("reason IN ('quota', 'spool-full')");
-    expect(query.mock.calls[0]?.[1]).toEqual([
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls[0]?.[0]).toContain("set_config('statement_timeout'");
+    expect(query.mock.calls[0]?.[1]).toEqual(['4000ms', true]);
+    expect(query.mock.calls[1]?.[0]).toContain('unnest($3::text[])');
+    expect(query.mock.calls[1]?.[0]).toContain('JOIN logagent_cursors');
+    expect(query.mock.calls[1]?.[0]).toContain('FROM log_gaps');
+    expect(query.mock.calls[1]?.[0]).toContain("reason IN ('quota', 'spool-full')");
+    expect(query.mock.calls[1]?.[1]).toEqual([
       '2026-12-01T09:00:00.000Z',
-      '2026-12-01T10:00:00.000Z'
+      '2026-12-01T10:00:00.000Z',
+      ['esp-error', 'host-journal', 'nginx-access']
     ]);
+  });
+
+  it('returns an unknown partial row for a configured source with no cursor or gaps', async () => {
+    const query = vi.fn(async () => ({
+      rows: [
+        {
+          sourceId: 'never-ingested',
+          lastIngestedAt: null,
+          lagSeconds: null,
+          droppedCount: null,
+          gapCount: '0',
+          partial: true,
+          reason: 'cursor-unavailable'
+        }
+      ]
+    }));
+    const transaction = vi.fn(async (operation: (database: { query: typeof query }) => Promise<unknown>) =>
+      operation({ query })
+    );
+    const repository = new PostgresLogQueryRepository(
+      { query, transaction } as never,
+      undefined,
+      ['never-ingested']
+    );
+
+    const coverage = await repository.queryCoverage(new AbortController().signal);
+
+    expect(coverage).toEqual([
+      {
+        sourceId: 'never-ingested',
+        lastIngestedAt: null,
+        lagSeconds: null,
+        droppedCount: null,
+        gapCount: 0,
+        partial: true,
+        reason: 'cursor-unavailable'
+      }
+    ]);
+    expect(query.mock.calls.at(-1)?.[0]).toContain('unnest($3::text[])');
+    expect(query.mock.calls.at(-1)?.[1]?.[2]).toEqual(['never-ingested']);
+  });
+
+  it('uses a transaction-local statement timeout for coverage SQL', async () => {
+    const { repository, query, transaction } = setup();
+
+    await repository.queryCoverage(new AbortController().signal);
+
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]?.[0]).toContain("set_config('statement_timeout'");
+    expect(query.mock.calls[0]?.[1]).toEqual(['4000ms', true]);
+    expect(query.mock.calls[1]?.[0]).toContain('WITH source_ids AS');
   });
 
   it('uses bounded parameterized indexed SQL and emits a filter-bound keyset cursor', async () => {

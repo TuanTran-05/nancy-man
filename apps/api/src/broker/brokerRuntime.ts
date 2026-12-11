@@ -10,6 +10,7 @@ import { MonitoringClientV2 } from '../modules/monitoring/legacyMonitoringClient
 import { PostgresRealtimeBrowserMetricsRepository } from '../modules/monitoring/postgresRealtimeBrowserMetricsRepository.js';
 import { createRealtimeBrowserMetricsService } from '../modules/monitoring/realtimeBrowserMetrics.js';
 import type { WriteAdmission } from '../runtime/freezeGate.js';
+import type { TransactionalQueryDatabase } from '../runtime/poolDatabase.js';
 import { createBrokerApi } from './brokerApp.js';
 import { createPostgresFlagReader } from './postgresFlagReader.js';
 import { createBrokerSessionRecheck, createPlatformAuthorizer } from './platformAuthorizer.js';
@@ -26,9 +27,7 @@ import {
 /** `kid` Platform uses for assertions to the broker (00-CONVENTIONS §E). */
 export const PLATFORM_CONSOLE_KID = 'platform-console-v1';
 
-type ServiceDatabase = {
-  query: <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
-};
+type ServiceDatabase = TransactionalQueryDatabase;
 type VerifierPool = VerifierQueryable & { end(): Promise<void> };
 
 export function createBrokerRuntime(input: {
@@ -37,6 +36,8 @@ export function createBrokerRuntime(input: {
   nonceDatabase: NonceQueryable;
   /** Ops database the issue/flag/realtime services read and write. */
   database: ServiceDatabase;
+  /** Source IDs from the configured root-owned log manifest. */
+  logSourceIds: readonly string[];
   /** HMAC secret + optional base URL of the legacy ops-web monitoring receiver (protocol v2). */
   legacyMonitoring: { secret: string; baseUrl?: string };
   /** OM-19b write admission (present when the freeze verifier credential is configured). */
@@ -49,7 +50,7 @@ export function createBrokerRuntime(input: {
     input.verifierDatabaseUrl ?? ''
   );
   const verifier = createStaffSessionVerifier({ pool: verifierPool });
-  const logQueries = new PostgresLogQueryRepository(input.database);
+  const logQueries = new PostgresLogQueryRepository(input.database, undefined, input.logSourceIds);
   const legacyClient = new MonitoringClientV2({
     secret: input.legacyMonitoring.secret,
     ...(input.legacyMonitoring.baseUrl ? { baseUrl: input.legacyMonitoring.baseUrl } : {})

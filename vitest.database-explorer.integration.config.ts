@@ -6,7 +6,8 @@ export default defineConfig({
       'apps/sql-worker/src/security/databaseExplorerPostgres.integration.test.ts',
       'apps/api/src/modules/database/databaseAudit.integration.test.ts',
       'apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts',
-      'apps/api/src/modules/logs/logBatchPostgres.integration.test.ts'
+      'apps/api/src/modules/logs/logBatchPostgres.integration.test.ts',
+      'apps/api/src/modules/logs/logQueryCoverage.postgres.integration.test.ts'
     ],
     fileParallelism: false,
     testTimeout: 60_000,

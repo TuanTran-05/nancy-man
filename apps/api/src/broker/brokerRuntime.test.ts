@@ -12,6 +12,7 @@ describe('createBrokerRuntime', () => {
       consoleSecret: 'secret',
       nonceDatabase,
       database: { query: vi.fn(async () => ({ rows: [] })) as never },
+      logSourceIds: ['nginx-access'],
       legacyMonitoring: { secret: 'legacy-secret' },
       createVerifierPool: () => verifierPool
     });
@@ -31,6 +32,7 @@ describe('createBrokerRuntime', () => {
       consoleSecret: 'secret',
       nonceDatabase,
       database: { query: vi.fn(async () => ({ rows: [] })) as never },
+      logSourceIds: ['nginx-access'],
       legacyMonitoring: { secret: 'legacy-secret' },
       createVerifierPool: () => verifierPool
     });

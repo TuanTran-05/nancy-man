@@ -20,6 +20,7 @@ const INDEXED_MAX_LIMIT = 500;
 const INDEXED_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const TAIL_LIMIT = 100;
 const COVERAGE_WINDOW_MS = LOG_SOURCE_COVERAGE_WINDOW_SECONDS * 1_000;
+const COVERAGE_STATEMENT_TIMEOUT_MS = 4_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const SHA256 = /^[0-9a-f]{64}$/u;
 const SOURCE_ID = /^[A-Za-z0-9._:-]{1,128}$/u;
@@ -27,7 +28,7 @@ const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/u;
 const PG_TIMESTAMP =
   /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[+-]\d{2}(?::?\d{2})?|Z)?$/u;
 
-type QueryDatabase = Pick<TransactionalQueryDatabase, 'query'>;
+type QueryDatabase = Pick<TransactionalQueryDatabase, 'query' | 'transaction'>;
 
 export class LogQueryInputError extends Error {
   constructor(
@@ -283,21 +284,34 @@ function isTailPosition(value: unknown, log: boolean): value is TailPosition {
 }
 
 export class PostgresLogQueryRepository {
+  private readonly sourceIds: readonly string[];
+
   constructor(
     private readonly database: QueryDatabase,
-    private readonly now: () => Date = () => new Date()
-  ) {}
+    private readonly now: () => Date = () => new Date(),
+    sourceIds: readonly string[] = []
+  ) {
+    if (sourceIds.some((sourceId) => !SOURCE_ID.test(sourceId))) {
+      throw new Error('LOG_QUERY_SOURCE_INVENTORY_INVALID');
+    }
+    this.sourceIds = [...new Set(sourceIds)].sort();
+  }
 
   /** Aggregate the durable cursor and bounded admission-gap records without adding schema. */
   async queryCoverage(signal: AbortSignal): Promise<readonly LogSourceCoverage[]> {
     signal.throwIfAborted();
     const endedAt = this.now();
     const startedAt = new Date(endedAt.getTime() - COVERAGE_WINDOW_MS);
-    const { rows } = await this.database.query<CoverageRow>(
-      `WITH source_ids AS (
-         SELECT source_id FROM logagent_cursors
-         UNION
-         SELECT source_id FROM log_gaps
+    const rows = await this.database.transaction(async (database) => {
+      signal.throwIfAborted();
+      await database.query(
+        `SELECT set_config('statement_timeout', $1, $2)`,
+        [`${COVERAGE_STATEMENT_TIMEOUT_MS}ms`, true]
+      );
+      signal.throwIfAborted();
+      const result = await database.query<CoverageRow>(
+        `WITH source_ids AS (
+         SELECT unnest($3::text[]) AS source_id
        ), gap_metrics AS (
          SELECT source_id,
                 count(*)::text AS gap_count,
@@ -326,8 +340,11 @@ export class PostgresLogQueryRepository {
          LEFT JOIN logagent_cursors AS cursors ON cursors.source_id = sources.source_id
          LEFT JOIN gap_metrics AS metrics ON metrics.source_id = sources.source_id
         ORDER BY sources.source_id ASC`,
-      [startedAt.toISOString(), endedAt.toISOString()]
-    );
+        [startedAt.toISOString(), endedAt.toISOString(), this.sourceIds]
+      );
+      signal.throwIfAborted();
+      return result.rows;
+    });
     signal.throwIfAborted();
 
     return rows.map((row) => {

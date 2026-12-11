@@ -7,7 +7,7 @@ import { getOpsPool } from '../../../../packages/db/src/client.js';
 
 import { ConfigAgentClient } from '../infrastructure/configAgentClient.js';
 import { createOpsApiRuntime } from './createOpsApiRuntime.js';
-import { readLogBatchRuntime } from './logBatchWiring.js';
+import { readLogBatchRuntime, readLogSourceIds } from './logBatchWiring.js';
 import { FileSecretResolver } from './fileSecretResolver.js';
 import { createBrokerRuntime } from '../broker/brokerRuntime.js';
 import { createPoolDatabase } from './poolDatabase.js';
@@ -357,6 +357,11 @@ export async function startOpsApi(
       await freeze.start();
     }
     const logBatch = readLogBatchRuntime(environment, (ref) => resolver.resolve(ref));
+    const logSourceIds = credentials.broker
+      ? logBatch
+        ? [...logBatch.sources.keys()]
+        : readLogSourceIds(environment)
+      : [];
     const runtime = createOpsApiRuntime({
       config,
       database,
@@ -386,6 +391,7 @@ export async function startOpsApi(
           verifierDatabaseUrl: credentials.broker.verifierDatabaseUrl,
           nonceDatabase: runtimePool,
           database,
+          logSourceIds,
           legacyMonitoring: {
             secret: credentials.legacyMonitoringHmacSecret,
             ...(overrides.legacyMonitoringBaseUrl ? { baseUrl: overrides.legacyMonitoringBaseUrl } : {})

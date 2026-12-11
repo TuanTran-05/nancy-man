@@ -38,6 +38,13 @@ export function loadLogSourceAllowlist(path: string): LogSourceAllowlist {
   return sources;
 }
 
+/** Current configured source inventory used by the broker's coverage response. */
+export function readLogSourceIds(environment: Environment): readonly string[] {
+  const manifestPath = environment.OPS_LOG_SOURCE_MANIFEST?.trim();
+  if (!manifestPath) return [];
+  return [...loadLogSourceAllowlist(manifestPath).keys()];
+}
+
 /**
  * The log receiver is mounted only when both the writer secret reference and the source manifest are
  * configured; otherwise POST /internal/v1/logs/batch does not exist (fail closed, flag stays OFF).
