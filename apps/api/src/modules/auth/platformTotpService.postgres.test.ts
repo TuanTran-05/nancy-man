@@ -121,4 +121,31 @@ describePostgres.sequential('Platform TOTP factor generation on isolated Postgre
     const factor = await pool!.query(`SELECT state FROM ops_platform_totp_factors WHERE factor_id=$1`, [pending.pendingId]);
     expect(factor.rows).toEqual([{ state: 'pending' }]);
   });
+
+  it('rejects a timestep already consumed by the pending factor generation', async () => {
+    const authUid = `om31-replay-${randomUUID()}`;
+    const now = new Date('2026-12-12T02:00:15.000Z');
+    const pending = await service().beginEnrollment({ authUid, mode: 'enroll', now });
+    const factor = await repository.findPendingFactor({ pendingId: pending.pendingId, authUid, now });
+    expect(factor).not.toBeNull();
+    const timeStep = Math.floor(now.getTime() / 30_000);
+
+    await pool!.query(
+      `INSERT INTO ops_totp_timestep_use (factor_id, factor_generation, time_step, used_at)
+       VALUES ($1, $2, $3, $4)`,
+      [pending.pendingId, factor!.generation, timeStep, now]
+    );
+
+    await expect(repository.confirmEnrollment({
+      pendingId: pending.pendingId,
+      authUid,
+      factorGeneration: factor!.generation,
+      timeStep,
+      now
+    })).rejects.toMatchObject({ message: 'TOTP_CODE_REPLAYED' });
+    expect((await pool!.query(
+      'SELECT state FROM ops_platform_totp_factors WHERE factor_id = $1',
+      [pending.pendingId]
+    )).rows).toEqual([{ state: 'pending' }]);
+  });
 });
