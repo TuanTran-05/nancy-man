@@ -196,6 +196,7 @@ export function createApplyCoordinator(dependencies: ApplyCoordinatorDependencie
     let writeStarted = false;
     let machine: ReturnType<typeof createApplyStateMachine> | undefined;
     let change: StagedChangePayload | null = null;
+    let claimedApplication = false;
     const releases: Array<() => Promise<void> | void> = [];
     const verifyOpenReservation = async (changeId: string): Promise<void> => {
       let decision: ReservationVerifierDecision;
@@ -215,8 +216,9 @@ export function createApplyCoordinator(dependencies: ApplyCoordinatorDependencie
         throw new ApplyCoordinatorError('STAGED_CHANGE_EXPIRED');
       if (activeApplications.has(change.appId))
         throw new ApplyCoordinatorError('APPLY_ALREADY_RUNNING');
-      await verifyOpenReservation(change.changeId);
       activeApplications.add(change.appId);
+      claimedApplication = true;
+      await verifyOpenReservation(change.changeId);
       if (dependencies.acquireApplicationLock)
         releases.push(await dependencies.acquireApplicationLock(change.appId));
       machine = createApplyStateMachine('APPLYING', { applicationId: change.appId });
@@ -411,7 +413,7 @@ export function createApplyCoordinator(dependencies: ApplyCoordinatorDependencie
           // Lock release is best effort after the value-free journal has been closed.
         }
       }
-      if (change) activeApplications.delete(change.appId);
+      if (change && claimedApplication) activeApplications.delete(change.appId);
     }
   }
 
