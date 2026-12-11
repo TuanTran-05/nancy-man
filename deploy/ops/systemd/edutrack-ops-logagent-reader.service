@@ -1,0 +1,42 @@
+[Unit]
+Description=EduTrack Operations on-host log reader (bounded source queries over a local socket)
+After=local-fs.target
+# Never starts without the root-owned source manifest installed by the release assets.
+ConditionPathExists=/etc/edutrack-ops/logagent/sources.json
+
+[Service]
+Type=simple
+User=edutrack-ops-logreader
+# The socket group is the broker's access group; the broker unit joins it (SupplementaryGroups).
+Group=edutrack-ops-log-broker
+# adm: nginx/app log files (ACL by group). No journal group: the reader does not serve journal sources.
+SupplementaryGroups=adm
+WorkingDirectory=/srv/edutrack-ops/current
+Environment=OPS_LOG_SOURCE_MANIFEST=/etc/edutrack-ops/logagent/sources.json
+Environment=OPS_LOG_READER_SOCKET=/run/edutrack-ops-log/reader.sock
+RuntimeDirectory=edutrack-ops-log
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/node /srv/edutrack-ops/current/apps/api/dist/apps/api/src/logagent/reader.js
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0007
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+LockPersonality=true
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=false
+TasksMax=64
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
