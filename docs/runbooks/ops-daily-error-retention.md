@@ -1,0 +1,11 @@
+# Daily error retention handoff
+
+OM-27E uses migration `0034_ops_daily_error_retention`. Provision its database role before applying the migration: `ops_retention_job` must be a `NOLOGIN` capability role with `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, and `NOBYPASSRLS`. The migration fails closed if this role is absent or has any of those prohibited capabilities. It grants the role only `EXECUTE` on `run_daily_error_retention`.
+
+The service connects with a separate `LOGIN INHERIT` role, such as `ops_retention_login`, that is a member of `ops_retention_job` and has no elevated role attributes. Store only that login's connection URL in the existing `ops-retention-database-url` systemd credential. The sender/job must not connect as `deploy` or as the capability role. Keep `retention_purge` disabled until the rollout owner enables the planned apply window.
+
+The backup writer remains the owner of `/var/lib/edutrack-ops/backup`. Give that directory the `edutrack-ops-retention` group and mode `2710` (setgid, writer-only listing/writes, group traversal). The writer atomically creates `last-success` as mode `0440`; setgid inheritance gives the marker the retention service group, which can read that one known path without listing the directory. Keep the sibling backup-set manifest at mode `0600`. The retention service runs with `Group=edutrack-ops-retention` and has read-only access to `last-success` only. Ensure parent directories allow traversal by the service account without granting directory listing.
+
+The marker reader rejects a missing, stale, unverified, writable, wrong-owner, wrong-group, or incorrectly permissioned marker/directory and leaves apply in dry-run. Optional minute tables are counted separately in each admitted run; an apply removes at most 1,000 eligible rows per table, so repeated scheduled invocations drain a backlog incrementally. Review those counts before enabling purge.
+
+Rollback follows the approved plan: keep or return `retention_purge` to disabled and stop the retention timer. Do not broaden the service credential, marker path, or database grants to recover a failed run; correct the approved role or file-group setup first. This worktree change does not provision production roles, alter host permissions, apply a migration, or enable the timer.

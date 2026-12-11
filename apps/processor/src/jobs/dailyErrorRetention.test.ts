@@ -17,6 +17,7 @@ afterEach(() => {
 function writeMarker(overrides: Record<string, unknown> = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'ops-retention-marker-'));
   directories.push(directory);
+  chmodSync(directory, 0o2710);
   const markerPath = join(directory, 'last-success');
   writeFileSync(
     markerPath,
@@ -51,6 +52,10 @@ function fakeDatabase(dryRun = true) {
                 partitions: ['error_events_v2_20261110'],
                 blocking_claims: '1',
                 closed_issues_tombstoned: '0',
+                provenance_minute_candidates: '0',
+                provenance_minute_deleted: '0',
+                request_minute_candidates: '0',
+                request_minute_deleted: '0',
                 dry_run: dryRun
               } as T
             ]
@@ -130,5 +135,12 @@ describe('daily error retention', () => {
     });
     expect(fixture.calls[0]?.parameters[2]).toBe(false);
     expect(result.dryRun).toBe(true);
+  });
+
+  it('rejects a backup marker outside the retention service group', async () => {
+    const markerPath = writeMarker();
+    const serviceGroup = process.getgid?.() ?? 0;
+    await expect(readBackupSuccessMarker(markerPath, now, serviceGroup)).resolves.not.toBeNull();
+    await expect(readBackupSuccessMarker(markerPath, now, serviceGroup + 1)).resolves.toBeNull();
   });
 });

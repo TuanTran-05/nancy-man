@@ -162,6 +162,15 @@ function parseArgs(argv) {
 async function writeVerifiedSuccessMarker(path, manifest) {
   const markerPath = resolve(path);
   const directory = dirname(markerPath);
+  const directoryInfo = await lstat(directory).catch(() => null);
+  if (
+    !directoryInfo ||
+    !directoryInfo.isDirectory() ||
+    directoryInfo.isSymbolicLink() ||
+    directoryInfo.uid !== (typeof process.getuid === 'function' ? process.getuid() : 0) ||
+    (directoryInfo.mode & 0o7777) !== 0o2710
+  )
+    fail('OPS_BACKUP_SET_MARKER_DIRECTORY_UNSAFE');
   const marker = {
     version: 1,
     setId: manifest.setId,
@@ -213,7 +222,7 @@ export async function runBackupSetManifest(argv, overrides = {}) {
     process.stdout.write(text);
     return manifest;
   }
-  await writeFile(resolve(args.out), text, { flag: 'wx', mode: 0o640 }).catch((error) => {
+  await writeFile(resolve(args.out), text, { flag: 'wx', mode: 0o600 }).catch((error) => {
     if (error?.code === 'EEXIST') fail('OPS_BACKUP_SET_OUTPUT_EXISTS');
     throw error;
   });

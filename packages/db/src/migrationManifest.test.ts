@@ -181,7 +181,7 @@ const expectedTrustRoot = [
   [
     '0034_ops_daily_error_retention',
     '0034_ops_daily_error_retention.sql',
-    '49b7067389f36991ba6cae8eaa070c7ffbc870270ad1463d543e665ae9806a4c'
+    '54909e00c4bae014ddf4d23b339c9b17a721c1c5adbf9f67531487863dafe121'
   ]
 ] as const;
 
@@ -227,6 +227,25 @@ describe('Ops migration manifest', () => {
       'ops:realtime_metric_ingest_dedup:partition-ensure'
     );
     expect(partitionLockMigration?.sql).not.toMatch(/\bDROP\s+(?:TABLE|FUNCTION)\b/iu);
+  });
+
+  it('fails closed when the OM-27E capability role was not pre-provisioned', () => {
+    const retentionMigration = opsMigrationManifest.find(
+      ({ id }) => id === '0034_ops_daily_error_retention'
+    );
+    expect(retentionMigration?.sql).toContain("RAISE EXCEPTION 'OPS_RETENTION_ROLE_REQUIRED'");
+    expect(retentionMigration?.sql).toContain(
+      'GRANT EXECUTE ON FUNCTION run_daily_error_retention(timestamptz, timestamptz, boolean)'
+    );
+    expect(retentionMigration?.sql).toContain('TO ops_retention_job');
+    expect(retentionMigration?.sql).not.toMatch(
+      /IF EXISTS\s*\(SELECT 1 FROM pg_roles[^)]*ops_retention_job/iu
+    );
+    expect(retentionMigration?.sql).toContain("RAISE EXCEPTION 'OPS_RETENTION_ROLE_UNSAFE'");
+    expect(retentionMigration?.sql).toContain('provenance_minute_candidates bigint');
+    expect(retentionMigration?.sql).toContain('request_minute_candidates bigint');
+    expect(retentionMigration?.sql).toContain('LIMIT 1000');
+    expect(retentionMigration?.sql).toContain('FOR UPDATE SKIP LOCKED');
   });
 
   it('attests every canonical SQL byte sequence against the pinned trust root', () => {

@@ -142,8 +142,8 @@ export class PostgresIssueInbox {
     const occurrence: string[] = [];
     if (filter.route) occurrence.push(`e.route = ${bind(filter.route)}`);
     if (filter.requestId) occurrence.push(`e.request_id = ${bind(filter.requestId)}`);
+    const cutoff = bind(this.errorReadCutoff());
     if (occurrence.length) {
-      const cutoff = bind(this.errorReadCutoff());
       where.push(
         `EXISTS (
           SELECT 1 FROM (
@@ -159,10 +159,17 @@ export class PostgresIssueInbox {
       );
     }
     const q = filter.q?.trim().slice(0, MAX_QUERY_LENGTH);
-    if (q) where.push(`title ILIKE ${bind(`%${escapeLike(q)}%`)} ESCAPE '\\'`);
+    if (q)
+      where.push(
+        `last_seen_at >= ${cutoff} AND tombstoned_at IS NULL AND title ILIKE ${bind(`%${escapeLike(q)}%`)} ESCAPE '\\'`
+      );
 
     const { rows } = await this.database.query<IssueRow & { cursorTs: string }>(
-      `SELECT id, fingerprint, title, error_code AS "errorCode", source, severity, status,
+      `SELECT id, fingerprint,
+        CASE WHEN (last_seen_at < ${cutoff} OR tombstoned_at IS NOT NULL) THEN 'Expired issue' ELSE title END AS title,
+        error_code AS "errorCode", source,
+        CASE WHEN (last_seen_at < ${cutoff} OR tombstoned_at IS NOT NULL) THEN 'low' ELSE severity END AS severity,
+        status,
         first_seen_at AS "firstSeenAt", last_seen_at AS "lastSeenAt",
         occurrence_count AS "occurrenceCount", affected_user_count AS "affectedUserCount",
         last_seen_at::text AS "cursorTs"
@@ -190,10 +197,10 @@ export class PostgresIssueInbox {
   async detail(
     issueId: string
   ): Promise<{ issue: InboxIssue; events: unknown[]; activities: unknown[] } | null> {
-    const issueRows = await this.listById(issueId);
+    const cutoff = this.errorReadCutoff();
+    const issueRows = await this.listById(issueId, cutoff);
     const issue = issueRows[0];
     if (!issue) return null;
-    const cutoff = this.errorReadCutoff();
     const { rows: events } = await this.database.query(
       `SELECT event_id AS "eventId", occurred_at AS "occurredAt", source, severity,
         user_reference AS "userReference", route, method, http_status AS "httpStatus",
@@ -232,12 +239,16 @@ export class PostgresIssueInbox {
     return { issue, events, activities };
   }
 
-  private async listById(issueId: string): Promise<InboxIssue[]> {
+  private async listById(issueId: string, cutoff: Date): Promise<InboxIssue[]> {
     const { rows } = await this.database.query<IssueRow>(
-      `SELECT id, fingerprint, title, error_code AS "errorCode", source, severity, status,
+      `SELECT id, fingerprint,
+        CASE WHEN (last_seen_at < $2 OR tombstoned_at IS NOT NULL) THEN 'Expired issue' ELSE title END AS title,
+        error_code AS "errorCode", source,
+        CASE WHEN (last_seen_at < $2 OR tombstoned_at IS NOT NULL) THEN 'low' ELSE severity END AS severity,
+        status,
         first_seen_at AS "firstSeenAt", last_seen_at AS "lastSeenAt", occurrence_count AS "occurrenceCount", affected_user_count AS "affectedUserCount"
        FROM error_issues WHERE id = $1 LIMIT 1`,
-      [issueId]
+      [issueId, cutoff]
     );
     return rows.map((row) => ({
       ...row,

@@ -16,6 +16,10 @@ RETURNS TABLE (
   partitions text[],
   blocking_claims bigint,
   closed_issues_tombstoned bigint,
+  provenance_minute_candidates bigint,
+  provenance_minute_deleted bigint,
+  request_minute_candidates bigint,
+  request_minute_deleted bigint,
   dry_run boolean
 )
 LANGUAGE plpgsql
@@ -39,6 +43,10 @@ BEGIN
   partitions := ARRAY[]::text[];
   blocking_claims := 0;
   closed_issues_tombstoned := 0;
+  provenance_minute_candidates := 0;
+  provenance_minute_deleted := 0;
+  request_minute_candidates := 0;
+  request_minute_deleted := 0;
   dry_run := true;
 
   IF p_now IS NULL OR p_cutoff IS NULL OR p_apply IS NULL
@@ -146,6 +154,20 @@ BEGIN
     partitions := array_append(partitions, child_name);
   END LOOP;
 
+  -- Count both optional tables independently on every admitted dry-run and apply attempt.
+  -- Counts are exact; DELETE work below is independently capped to one bounded batch per table.
+  FOREACH optional_table IN ARRAY ARRAY['ingest_provenance_minute', 'ingest_request_minute'] LOOP
+    IF to_regclass(format('public.%I', optional_table)) IS NOT NULL THEN
+      EXECUTE format('SELECT count(*)::bigint FROM public.%I WHERE bucket < $1', optional_table)
+        INTO changed USING p_cutoff;
+      IF optional_table = 'ingest_provenance_minute' THEN
+        provenance_minute_candidates := changed;
+      ELSE
+        request_minute_candidates := changed;
+      END IF;
+    END IF;
+  END LOOP;
+
   IF NOT p_apply OR blocking_claims > 0 THEN
     RETURN NEXT;
     RETURN;
@@ -234,10 +256,27 @@ BEGIN
      AND (delivered_at IS NOT NULL OR failed_at IS NOT NULL)
      AND tombstoned_at IS NULL;
 
-  -- OM-51 tables are optional at P2; the same cutoff applies if they exist later.
+  -- OM-51 tables are optional at P2; purge at most 1,000 old rows per table per invocation.
   FOREACH optional_table IN ARRAY ARRAY['ingest_provenance_minute', 'ingest_request_minute'] LOOP
     IF to_regclass(format('public.%I', optional_table)) IS NOT NULL THEN
-      EXECUTE format('DELETE FROM public.%I WHERE bucket < $1', optional_table) USING p_cutoff;
+      EXECUTE format(
+        'WITH batch AS (
+           SELECT ctid FROM public.%I
+            WHERE bucket < $1
+            ORDER BY bucket, ctid
+            LIMIT 1000
+            FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM public.%I AS target USING batch WHERE target.ctid = batch.ctid',
+        optional_table,
+        optional_table
+      ) USING p_cutoff;
+      GET DIAGNOSTICS changed = ROW_COUNT;
+      IF optional_table = 'ingest_provenance_minute' THEN
+        provenance_minute_deleted := changed;
+      ELSE
+        request_minute_deleted := changed;
+      END IF;
     END IF;
   END LOOP;
 
@@ -265,10 +304,25 @@ $$;
 REVOKE ALL ON FUNCTION run_daily_error_retention(timestamptz, timestamptz, boolean) FROM PUBLIC;
 
 DO $$
+DECLARE
+  retention_role record;
 BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ops_retention_job') THEN
-    GRANT EXECUTE ON FUNCTION run_daily_error_retention(timestamptz, timestamptz, boolean)
-      TO ops_retention_job;
+  SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
+    INTO retention_role
+    FROM pg_roles
+   WHERE rolname = 'ops_retention_job';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'OPS_RETENTION_ROLE_REQUIRED';
   END IF;
+  IF retention_role.rolcanlogin
+     OR retention_role.rolsuper
+     OR retention_role.rolcreatedb
+     OR retention_role.rolcreaterole
+     OR retention_role.rolreplication
+     OR retention_role.rolbypassrls THEN
+    RAISE EXCEPTION 'OPS_RETENTION_ROLE_UNSAFE';
+  END IF;
+  GRANT EXECUTE ON FUNCTION run_daily_error_retention(timestamptz, timestamptz, boolean)
+    TO ops_retention_job;
 END
 $$;

@@ -8,6 +8,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { migrateOpsDatabase } from '../../../../packages/db/src/migrate.js';
 import type { OpsRuntimeDatabase } from '../../../../packages/db/src/opsSchemaAdmission.js';
+import { FileSecretResolver } from '../../../api/src/runtime/fileSecretResolver.js';
+import { createPoolDatabase } from '../../../api/src/runtime/poolDatabase.js';
 import { PostgresIssueInbox } from '../../../api/src/modules/issues/postgresIssueInbox.js';
 import { runDailyErrorRetention } from './dailyErrorRetention.js';
 
@@ -31,6 +33,8 @@ if (adminUrl) {
 const databaseName = `orch_om27e_${randomUUID().replaceAll('-', '')}`;
 const ownerRole = `orch_om27e_owner_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
 const retentionRole = 'ops_retention_job';
+const retentionLoginRole = `orch_om27e_login_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+const retentionPassword = randomUUID().replaceAll('-', '');
 const now = new Date('2026-12-11T00:00:00.000Z');
 const cutoff = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1_000);
 const clientId = randomUUID();
@@ -43,11 +47,12 @@ describe.skipIf(!adminUrl)('OM-27e daily error retention (real PostgreSQL)', () 
   let admin: Client | undefined;
   let owner: Client | undefined;
   let ownerPool: Pool | undefined;
-  let retention: Client | undefined;
+  let retentionPool: Pool | undefined;
   let createdOwnerRole = false;
   let createdRetentionRole = false;
   let markerDirectory: string | undefined;
   let markerPath: string | undefined;
+  let credentialDirectory: string | undefined;
 
   const database = (): OpsRuntimeDatabase => ({
     query: async <T>(sql: string, parameters: readonly unknown[] = []) => ({
@@ -74,32 +79,12 @@ describe.skipIf(!adminUrl)('OM-27e daily error retention (real PostgreSQL)', () 
     }
   });
 
-  const retentionDatabase = (): OpsRuntimeDatabase => ({
-    query: async <T>(sql: string, parameters: readonly unknown[] = []) => ({
-      rows: (await retention!.query(sql, [...parameters])).rows as T[]
-    }),
-    transaction: async <T>(operation: Parameters<OpsRuntimeDatabase['transaction']>[0]) => {
-      try {
-        await retention!.query('BEGIN');
-        const result = await operation({
-          query: async <R>(sql: string, parameters: readonly unknown[] = []) => ({
-            rows: (await retention!.query(sql, [...parameters])).rows as R[]
-          })
-        });
-        await retention!.query('COMMIT');
-        return result as T;
-      } catch (error) {
-        await retention!.query('ROLLBACK').catch(() => undefined);
-        throw error;
-      }
-    }
-  });
-
   const q = async <T = Record<string, unknown>>(sql: string, parameters: unknown[] = []) =>
     (await owner!.query(sql, parameters)).rows as T[];
 
   const createBackupMarker = () => {
     markerDirectory = mkdtempSync(join(tmpdir(), 'ops-retention-pg-marker-'));
+    chmodSync(markerDirectory, 0o2710);
     markerPath = join(markerDirectory, 'last-success');
     writeFileSync(
       markerPath,
@@ -133,9 +118,30 @@ describe.skipIf(!adminUrl)('OM-27e daily error retention (real PostgreSQL)', () 
       retentionRole
     ]);
     if (retentionRoleResult.rowCount === 0) {
-      await admin.query(`CREATE ROLE ${retentionRole} NOSUPERUSER NOLOGIN`);
+      await admin.query(
+        `CREATE ROLE ${retentionRole} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`
+      );
       createdRetentionRole = true;
     }
+    const capability = await admin.query<{
+      rolcanlogin: boolean;
+      rolsuper: boolean;
+      rolcreatedb: boolean;
+      rolcreaterole: boolean;
+      rolreplication: boolean;
+      rolbypassrls: boolean;
+    }>(
+      'SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls FROM pg_roles WHERE rolname = $1',
+      [retentionRole]
+    );
+    expect(capability.rows[0]).toEqual({
+      rolcanlogin: false,
+      rolsuper: false,
+      rolcreatedb: false,
+      rolcreaterole: false,
+      rolreplication: false,
+      rolbypassrls: false
+    });
     await admin.query(`CREATE DATABASE ${databaseName} OWNER ${ownerRole}`);
     const databaseUrl = new URL(adminUrlString);
     databaseUrl.pathname = `/${databaseName}`;
@@ -148,9 +154,49 @@ describe.skipIf(!adminUrl)('OM-27e daily error retention (real PostgreSQL)', () 
         rows: (await owner!.query(sql, [...parameters])).rows as T[]
       })
     });
-    retention = new Client({ connectionString: databaseUrl.toString() });
-    await retention.connect();
-    await retention.query(`SET ROLE ${retentionRole}`);
+    await admin.query(
+      `CREATE ROLE ${retentionLoginRole} LOGIN INHERIT PASSWORD '${retentionPassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS IN ROLE ${retentionRole}`
+    );
+    credentialDirectory = mkdtempSync(join(tmpdir(), 'ops-retention-credential-'));
+    const credentialUrl = new URL(databaseUrl.toString());
+    credentialUrl.username = retentionLoginRole;
+    credentialUrl.password = retentionPassword;
+    writeFileSync(
+      join(credentialDirectory, 'ops-retention-database-url'),
+      credentialUrl.toString(),
+      {
+        mode: 0o600
+      }
+    );
+    chmodSync(join(credentialDirectory, 'ops-retention-database-url'), 0o600);
+    const serviceDatabaseUrl = await new FileSecretResolver(credentialDirectory).resolve(
+      'ops-retention-database-url'
+    );
+    if (!serviceDatabaseUrl) throw new Error('OPS_RETENTION_CREDENTIAL_UNAVAILABLE');
+    retentionPool = new Pool({ connectionString: serviceDatabaseUrl, max: 2 });
+    const serviceRole = await retentionPool.query<{
+      current_user: string;
+      can_login: boolean;
+      is_superuser: boolean;
+      is_capability_member: boolean;
+      can_execute_retention: boolean;
+    }>(`
+      SELECT current_user,
+             role.rolcanlogin AS can_login,
+             role.rolsuper AS is_superuser,
+             pg_has_role(current_user, 'ops_retention_job', 'MEMBER') AS is_capability_member,
+             has_function_privilege(current_user,
+               'run_daily_error_retention(timestamptz,timestamptz,boolean)', 'EXECUTE') AS can_execute_retention
+        FROM pg_roles AS role
+       WHERE role.rolname = current_user
+    `);
+    expect(serviceRole.rows[0]).toEqual({
+      current_user: retentionLoginRole,
+      can_login: true,
+      is_superuser: false,
+      is_capability_member: true,
+      can_execute_retention: true
+    });
 
     await q(`SELECT ensure_ops_daily_partitions(DATE '2026-10-31', DATE '2026-12-10')`);
     await q(
@@ -212,15 +258,17 @@ describe.skipIf(!adminUrl)('OM-27e daily error retention (real PostgreSQL)', () 
 
   afterAll(async () => {
     await ownerPool?.end();
-    await retention?.end();
+    await retentionPool?.end();
     await owner?.end();
     await admin?.query(`DROP DATABASE IF EXISTS ${databaseName}`).catch(() => undefined);
+    await admin?.query(`DROP ROLE IF EXISTS ${retentionLoginRole}`).catch(() => undefined);
     if (createdOwnerRole)
       await admin?.query(`DROP ROLE IF EXISTS ${ownerRole}`).catch(() => undefined);
     if (createdRetentionRole)
       await admin?.query(`DROP ROLE IF EXISTS ${retentionRole}`).catch(() => undefined);
     await admin?.end();
     if (markerDirectory) rmSync(markerDirectory, { recursive: true, force: true });
+    if (credentialDirectory) rmSync(credentialDirectory, { recursive: true, force: true });
   });
 
   it('filters deep-link detail to recent indexed events and lets a live claim fence partition purge', async () => {
@@ -229,7 +277,7 @@ describe.skipIf(!adminUrl)('OM-27e daily error retention (real PostgreSQL)', () 
         mode: 'apply',
         now,
         quota: { lowWarningDays: 7 },
-        database: retentionDatabase(),
+        database: createPoolDatabase(retentionPool!) as OpsRuntimeDatabase,
         backupMarkerPath: markerPath
       })
     ).resolves.toMatchObject({
@@ -243,8 +291,17 @@ describe.skipIf(!adminUrl)('OM-27e daily error retention (real PostgreSQL)', () 
 
     const inbox = new PostgresIssueInbox(database(), () => now);
     await expect(inbox.detail(issueId)).resolves.toMatchObject({
+      issue: { title: 'Expired issue', severity: 'low' },
       events: [{ eventId: 'EVT_LATE_OM27E_0003', safeMessage: 'New replay detail' }],
       activities: [{ comment: 'Recent comment' }]
+    });
+    const summaries = await inbox.list({ limit: 10 });
+    expect(summaries.issues.find(({ id }) => id === issueId)).toMatchObject({
+      title: 'Expired issue',
+      severity: 'low'
+    });
+    await expect(inbox.list({ limit: 10, filter: { q: 'Old title' } })).resolves.toMatchObject({
+      issues: []
     });
     expect(
       await q<{ exists: boolean }>(
@@ -262,11 +319,28 @@ describe.skipIf(!adminUrl)('OM-27e daily error retention (real PostgreSQL)', () 
     await q("UPDATE ops_feature_flags SET enabled = true WHERE key = 'retention_purge'");
     for (const table of ['ingest_provenance_minute', 'ingest_request_minute']) {
       await q(`CREATE TABLE ${table} (bucket timestamptz PRIMARY KEY, value text NOT NULL)`);
-      await q(`INSERT INTO ${table} (bucket, value) VALUES ($1, 'old'), ($2, 'at-cutoff')`, [
-        new Date(cutoff.getTime() - 60_000),
-        cutoff
-      ]);
+      await q(
+        `INSERT INTO ${table} (bucket, value)
+         SELECT $1::timestamptz - make_interval(mins => minute), 'old'
+           FROM generate_series(1, 1002) AS series(minute)`,
+        [cutoff]
+      );
+      await q(`INSERT INTO ${table} (bucket, value) VALUES ($1, 'at-cutoff')`, [cutoff]);
     }
+    const dryRun = await runDailyErrorRetention({
+      mode: 'dry-run',
+      now,
+      quota: { lowWarningDays: 1 },
+      database: createPoolDatabase(retentionPool!) as OpsRuntimeDatabase,
+      backupMarkerPath: markerPath
+    });
+    expect(dryRun).toMatchObject({
+      provenanceMinuteCandidates: 1002,
+      provenanceMinuteDeleted: 0,
+      requestMinuteCandidates: 1002,
+      requestMinuteDeleted: 0,
+      dryRun: true
+    });
     await q(
       `UPDATE ingest_processing_v2 SET state = 'processed', completed_at = $1
         WHERE envelope_id = $2`,
@@ -276,9 +350,35 @@ describe.skipIf(!adminUrl)('OM-27e daily error retention (real PostgreSQL)', () 
       mode: 'apply',
       now,
       quota: { lowWarningDays: 1 },
-      database: retentionDatabase(),
+      database: createPoolDatabase(retentionPool!) as OpsRuntimeDatabase,
       backupMarkerPath: markerPath
     });
+    expect(result).toMatchObject({
+      provenanceMinuteCandidates: 1002,
+      provenanceMinuteDeleted: 1000,
+      requestMinuteCandidates: 1002,
+      requestMinuteDeleted: 1000,
+      dryRun: false
+    });
+    const nextBatch = await runDailyErrorRetention({
+      mode: 'apply',
+      now,
+      quota: { lowWarningDays: 1 },
+      database: createPoolDatabase(retentionPool!) as OpsRuntimeDatabase,
+      backupMarkerPath: markerPath
+    });
+    expect(nextBatch).toMatchObject({
+      provenanceMinuteCandidates: 2,
+      provenanceMinuteDeleted: 2,
+      requestMinuteCandidates: 2,
+      requestMinuteDeleted: 2,
+      dryRun: false
+    });
+    for (const table of ['ingest_provenance_minute', 'ingest_request_minute']) {
+      expect(await q<{ bucket: Date }>(`SELECT bucket FROM ${table} ORDER BY bucket`)).toEqual([
+        { bucket: cutoff }
+      ]);
+    }
 
     expect(result).toMatchObject({
       partitions: expect.arrayContaining([
@@ -309,11 +409,6 @@ describe.skipIf(!adminUrl)('OM-27e daily error retention (real PostgreSQL)', () 
         "SELECT to_regclass('public.ingest_envelopes_v2_20261111') IS NOT NULL AS exists"
       )
     ).toEqual([{ exists: true }]);
-    for (const table of ['ingest_provenance_minute', 'ingest_request_minute']) {
-      expect(await q<{ bucket: Date }>(`SELECT bucket FROM ${table} ORDER BY bucket`)).toEqual([
-        { bucket: cutoff }
-      ]);
-    }
     expect(
       await q<{ title: string; fingerprint: string; metadata: Record<string, unknown> }>(
         'SELECT title, fingerprint, metadata FROM error_issues WHERE id = $1',

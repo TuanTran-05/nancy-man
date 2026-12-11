@@ -1,6 +1,6 @@
 import { lstat, readFile } from 'node:fs/promises';
 import process from 'node:process';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { getOpsPool } from '../../../../packages/db/src/client.js';
@@ -43,11 +43,26 @@ function validArtifact(value: unknown): value is { sha256: string; mtimeMs: numb
 
 export async function readBackupSuccessMarker(
   markerPath = DEFAULT_BACKUP_MARKER_PATH,
-  now = new Date()
+  now = new Date(),
+  expectedGroupId = process.getgid?.() ?? 0
 ): Promise<BackupSuccessMarker | null> {
   if (!(now instanceof Date) || !Number.isFinite(now.getTime())) return null;
+  const directoryInfo = await lstat(dirname(resolve(markerPath))).catch(() => null);
   const info = await lstat(markerPath).catch(() => null);
-  if (!info || !info.isFile() || info.isSymbolicLink() || (info.mode & 0o022) !== 0) return null;
+  if (
+    !directoryInfo ||
+    !directoryInfo.isDirectory() ||
+    directoryInfo.isSymbolicLink() ||
+    (directoryInfo.mode & 0o7777) !== 0o2710 ||
+    directoryInfo.gid !== expectedGroupId ||
+    !info ||
+    !info.isFile() ||
+    info.isSymbolicLink() ||
+    (info.mode & 0o7777) !== 0o440 ||
+    info.gid !== expectedGroupId ||
+    info.uid !== directoryInfo.uid
+  )
+    return null;
   let value: unknown;
   try {
     value = JSON.parse(await readFile(markerPath, 'utf8'));
@@ -90,6 +105,10 @@ export async function runDailyErrorRetention(input: {
   partitions: string[];
   blockingClaims: number;
   closedIssuesTombstoned: number;
+  provenanceMinuteCandidates: number;
+  provenanceMinuteDeleted: number;
+  requestMinuteCandidates: number;
+  requestMinuteDeleted: number;
   dryRun: boolean;
 }> {
   if (!(input.now instanceof Date) || !Number.isFinite(input.now.getTime())) {
@@ -110,6 +129,10 @@ export async function runDailyErrorRetention(input: {
       partitions: string[] | null;
       blocking_claims: string | number;
       closed_issues_tombstoned: string | number;
+      provenance_minute_candidates: string | number;
+      provenance_minute_deleted: string | number;
+      request_minute_candidates: string | number;
+      request_minute_deleted: string | number;
       dry_run: boolean;
     }>('SELECT * FROM run_daily_error_retention($1::timestamptz, $2::timestamptz, $3::boolean)', [
       input.now,
@@ -123,6 +146,10 @@ export async function runDailyErrorRetention(input: {
     partitions: Array.isArray(row.partitions) ? row.partitions : [],
     blockingClaims: Number(row.blocking_claims),
     closedIssuesTombstoned: Number(row.closed_issues_tombstoned),
+    provenanceMinuteCandidates: Number(row.provenance_minute_candidates),
+    provenanceMinuteDeleted: Number(row.provenance_minute_deleted),
+    requestMinuteCandidates: Number(row.request_minute_candidates),
+    requestMinuteDeleted: Number(row.request_minute_deleted),
     dryRun: Boolean(row.dry_run) || !requestApply
   };
 }

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -180,6 +181,7 @@ describe('backup-set-manifest', () => {
 
   it('writes a read-only success marker with verified artifact hashes and mtimes', async () => {
     const f = fixture();
+    chmodSync(f.root, 0o2710);
     const ledgerPath = join(f.root, 'ledger.json');
     writeFileSync(ledgerPath, JSON.stringify([{ migration_id: '0001_a', checksum: 'aa' }]));
     const out = join(f.root, 'P0-backup-set.json');
@@ -217,5 +219,36 @@ describe('backup-set-manifest', () => {
       sqlite: { sha256: sha('sqlite-bytes'), mtimeMs: statSync(f.sqlite).mtimeMs }
     });
     expect(statSync(marker).mode & 0o777).toBe(0o440);
+    expect(statSync(marker).uid).toBe(process.getuid?.() ?? 0);
+    expect(statSync(marker).gid).toBe(statSync(f.root).gid);
+    expect(statSync(out).mode & 0o777).toBe(0o600);
+  });
+
+  it('refuses to create the retention marker without the private setgid reader directory', async () => {
+    const f = fixture();
+    const ledgerPath = join(f.root, 'ledger.json');
+    writeFileSync(ledgerPath, JSON.stringify([{ migration_id: '0001_a', checksum: 'aa' }]));
+    const out = join(f.root, 'P0-backup-set.json');
+    const argv = [
+      '--current',
+      f.current,
+      '--pg',
+      f.pg,
+      '--sqlite',
+      f.sqlite,
+      '--object-store',
+      f.objectStore,
+      '--ledger-json',
+      ledgerPath,
+      '--out',
+      out,
+      '--success-marker',
+      join(f.root, 'last-success'),
+      '--verified'
+    ];
+
+    await expect(
+      runBackupSetManifest(argv, { now: () => new Date('2026-12-09T10:05:00Z') })
+    ).rejects.toThrow('OPS_BACKUP_SET_MARKER_DIRECTORY_UNSAFE');
   });
 });

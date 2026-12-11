@@ -201,6 +201,7 @@ describe('immutable Ops prepare and activate assets', () => {
     expect(service).toContain('Requires=edutrack-ops-backup.service');
     expect(service).toContain('After=network-online.target edutrack-ops-backup.service');
     expect(service).toContain('User=edutrack-ops-retention');
+    expect(service).toContain('Group=edutrack-ops-retention');
     expect(service).toContain(
       'LoadCredential=ops-retention-database-url:/etc/edutrack-ops/credentials/ops-retention-database-url'
     );
