@@ -13,9 +13,14 @@ import {
   startRuntimeTelemetryMaintenance
 } from '../../../../packages/telemetry-sdk/src/runtimeTelemetry.js';
 import { installNodeTelemetryLifecycle } from '../../../../packages/telemetry-sdk/src/nodeLifecycle.js';
+import { FileObjectStore } from '../../../api/src/modules/releases/fileObjectStore.js';
 import { runProcessorOnce } from '../index.js';
 import { PostgresIssueRepository } from '../issues/postgresIssueRepository.js';
 import { PostgresProcessorQueue } from '../queue/postgresProcessorQueue.js';
+import { PostgresSourceMapStorage } from '../sourceMaps/postgresSourceMapStorage.js';
+import { createProcessorSymbolicator } from '../sourceMaps/releaseSymbolication.js';
+import { createAbortablePoolQuery } from '../sourceMaps/abortablePoolQuery.js';
+import { createReleaseMetadataFlagReader } from '../sourceMaps/releaseMetadataFlag.js';
 import {
   captureOpsException,
   createProcessorRuntimeTelemetry,
@@ -100,12 +105,28 @@ export async function startOpsProcessor(
     await database.query('SELECT 1');
     const queue = new PostgresProcessorQueue(database);
     const repository = new PostgresIssueRepository(database);
+    const queryWithSignal = createAbortablePoolQuery(runtimePool);
+    const sourceMapStorage = new PostgresSourceMapStorage(
+      { queryWithSignal },
+      new FileObjectStore(config.objectStoreDirectory)
+    );
+    const sourceMaps = createProcessorSymbolicator({
+      readMap: (query, signal) => sourceMapStorage.find(query, signal),
+      isEnabled: createReleaseMetadataFlagReader({ queryWithSignal })
+    });
     const workerId = `ops-processor:${hostname()}:${process.pid}`;
     let stopping = false;
     const finished = runProcessorDaemon({
       pollIntervalMs,
       releaseExpiredClaims: (now) => queue.releaseExpiredClaims(now),
-      runOnce: () => runProcessorOnce({ workerId, queue, repository, telemetry, maxAttempts }),
+      runOnce: () => runProcessorOnce({
+          workerId,
+          queue,
+          repository,
+          telemetry,
+          maxAttempts,
+          sourceMaps
+        }),
       wait,
       shouldStop: () => stopping
     });

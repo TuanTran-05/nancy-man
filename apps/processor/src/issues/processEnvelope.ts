@@ -5,6 +5,7 @@ import type { TelemetryEnvelopeV1 } from '../../../../packages/contracts/src/tel
 import { fingerprintEvent } from './fingerprint.js';
 import type { LogIssueLinkStore } from './postgresLogIssueLinks.js';
 import { normalizeEvent, type NormalizedEvent } from '../normalize/normalizeEvent.js';
+import type { SymbolicationStatus } from '../normalize/normalizeEvent.js';
 
 type IssueStatus = 'new' | 'acknowledged' | 'investigating' | 'resolved' | 'ignored' | 'regressed';
 
@@ -69,7 +70,7 @@ export async function processEnvelope(
       serviceName: string;
       release: string;
       stack?: string;
-    }) => Promise<{ stackFrames: string[] }>;
+    }) => Promise<{ status: SymbolicationStatus; stackFrames: string[] }>;
   }
 ): Promise<{
   issueId: string;
@@ -91,13 +92,19 @@ export async function processEnvelope(
         release: event.release,
         stack: event.stackTrace
       });
-      event = { ...event, stackFrames: symbolicated.stackFrames };
+      // An empty result means "unavailable": keep the already-filtered generated frames.
+      event = {
+        ...event,
+        symbolication: symbolicated.status,
+        ...(symbolicated.stackFrames.length > 0 ? { stackFrames: symbolicated.stackFrames } : {})
+      };
     } catch (error) {
       captureOpsException(error, {
         code: 'UNHANDLED_OPS_EXCEPTION',
         source: 'job',
         status: 500
       });
+      event = { ...event, symbolication: 'unavailable' };
       // Persist the sanitized generated stack; source-map failures must not drop an error occurrence.
     }
   }

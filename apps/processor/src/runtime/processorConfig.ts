@@ -15,7 +15,6 @@ export function readProcessorPollInterval(environment: Environment): number {
   }
   return pollIntervalMs;
 }
-
 export function readProcessorMaxAttempts(environment: Environment): number {
   const configured = environment.OPS_PROCESSOR_MAX_ATTEMPTS;
   if (configured === undefined) return defaultMaxAttempts;

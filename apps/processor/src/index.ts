@@ -35,7 +35,7 @@ export async function runProcessorOnce(input: {
       serviceName: string;
       release: string;
       stack?: string;
-    }) => Promise<{ stackFrames: string[] }>;
+    }) => Promise<{ status: 'symbolicated' | 'unavailable' | 'checksum_mismatch'; stackFrames: string[] }>;
   };
   telemetry?: {
     captureException: (

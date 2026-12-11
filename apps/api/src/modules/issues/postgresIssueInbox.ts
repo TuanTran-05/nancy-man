@@ -208,7 +208,9 @@ export class PostgresIssueInbox {
       `SELECT event_id AS "eventId", occurred_at AS "occurredAt", source, severity,
         user_reference AS "userReference", route, method, http_status AS "httpStatus",
         error_code AS "errorCode", exception_type AS "exceptionType", safe_message AS "safeMessage",
-        stack_trace AS "stackTrace", component_stack AS "componentStack", request_id AS "requestId"
+        stack_trace AS "stackTrace", component_stack AS "componentStack", request_id AS "requestId",
+        COALESCE(context->'frames', '[]'::jsonb) AS frames,
+        COALESCE(context->>'symbolication', 'unavailable') AS symbolication
        FROM error_events WHERE issue_id = $1 ORDER BY occurred_at DESC LIMIT 50`,
       [issueId]
     );
