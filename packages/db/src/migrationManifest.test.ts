@@ -188,8 +188,21 @@ const expectedTrustRoot = [
     '0035_ops_alert_sender.sql',
     '69b8e5513de8669e01eaef934cc11ec8b7b45978ac5125b3377f04abb42c9cda'
   ],
-  ['0037_ops_platform_totp', '0037_ops_platform_totp.sql', '144e086d416e8cb4697abda556717e274e5597fc31e9ec8dc9009fef978935b4'],
-  ['0038_ops_platform_grants', '0038_ops_platform_grants.sql', '2bd7617d8ed11f23455327f92ecde4c50de87b8777ff2057e319376084504530']
+  [
+    '0036_ops_privileged_outbox',
+    '0036_ops_privileged_outbox.sql',
+    'f7381706975b108a7e239ec7e9315225a51b000a72d5cb1e6e0d25735d276d0e'
+  ],
+  [
+    '0037_ops_platform_totp',
+    '0037_ops_platform_totp.sql',
+    '144e086d416e8cb4697abda556717e274e5597fc31e9ec8dc9009fef978935b4'
+  ],
+  [
+    '0038_ops_platform_grants',
+    '0038_ops_platform_grants.sql',
+    '2bd7617d8ed11f23455327f92ecde4c50de87b8777ff2057e319376084504530'
+  ]
 ] as const;
 
 describe('Ops migration manifest', () => {
@@ -242,14 +255,15 @@ describe('Ops migration manifest', () => {
     expect(partitionLockMigration?.sql).not.toMatch(/\bDROP\s+(?:TABLE|FUNCTION)\b/iu);
   });
 
-  it('registers the OM-21, OM-25B, OM-27 and OM-28 migrations after 0029', () => {
-    expect(opsMigrationTrustRoot.slice(-8).map(({ id }) => id)).toEqual([
+  it('registers the OM-21, OM-25B, OM-27, OM-28 and OM-37 migrations after 0029', () => {
+    expect(opsMigrationTrustRoot.slice(-9).map(({ id }) => id)).toEqual([
       '0030_ops_log_store',
       '0031_ops_log_quota',
       '0032_ops_schema_admission',
       '0033_ops_error_daily_expand',
       '0034_ops_error_daily_dependencies',
       '0035_ops_alert_sender',
+      '0036_ops_privileged_outbox',
       '0037_ops_platform_totp',
       '0038_ops_platform_grants'
     ]);
@@ -287,17 +301,24 @@ describe('Ops migration manifest', () => {
     expect(linksCode).not.toMatch(/\bmessage\b/iu); // the relation row never stores log text
   });
 
-
-  it('registers the additive Platform factor generation and grant state in 0037-0038', () => {
+  it('registers the additive privileged ledger before the 0037-0038 Platform factor and grant state', () => {
+    const privileged = opsMigrationManifest.find(
+      ({ id }) => id === '0036_ops_privileged_outbox'
+    )!.sql;
     const totp = opsMigrationManifest.find(({ id }) => id === '0037_ops_platform_totp')!.sql;
     const grants = opsMigrationManifest.find(({ id }) => id === '0038_ops_platform_grants')!.sql;
+    expect(privileged).toContain('CREATE TABLE IF NOT EXISTS ops_privileged_operations');
+    expect(privileged).toContain('CREATE TABLE IF NOT EXISTS ops_privileged_audit_entries');
+    expect(privileged).toContain('CREATE TABLE IF NOT EXISTS ops_privileged_outbox');
+    expect(privileged).toContain('privileged_event_id');
+    expect(privileged).toContain('alert_deliveries_privileged_source_check');
     expect(totp).toContain('ops_platform_totp_factors');
     expect(totp).toContain('ops_totp_timestep_use');
     expect(totp).toContain('PRIMARY KEY (factor_id, factor_generation, time_step)');
     expect(grants).toContain('ops_platform_grants');
     expect(grants).toContain('ops_totp_rate_limits');
     expect(grants).not.toMatch(/\bDROP\s+(?:TABLE|COLUMN)\b/iu);
-    expect(opsMigrationTrustRoot.some(({ id }) => id.startsWith('0036_'))).toBe(false);
+    expect(opsMigrationTrustRoot.some(({ id }) => id.startsWith('0036_'))).toBe(true);
   });
 
   it('adds transition attribution, durable sender leases, and a post-cutover alert watermark in 0035', () => {

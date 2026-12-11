@@ -6,6 +6,7 @@ export default defineConfig({
       'apps/sql-worker/src/security/databaseExplorerPostgres.integration.test.ts',
       'apps/api/src/modules/database/databaseAudit.integration.test.ts',
       'apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts',
+      'apps/api/src/modules/audit/privilegedOperationsPostgres.integration.test.ts',
       'apps/api/src/modules/logs/logBatchPostgres.integration.test.ts',
       'apps/processor/src/issues/postgresLogIssueLinks.postgres.test.ts',
       'apps/notifier/src/outbox/dispatchPending.postgres.test.ts',

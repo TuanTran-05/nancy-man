@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import { Secret, TOTP } from 'otpauth';
 
@@ -7,6 +7,8 @@ import {
   generateTotpSecret,
   matchTotpTimeStep
 } from '../../../../../packages/security/src/mfa/totp.js';
+import type { OpsPrincipalRef } from '../../../../../packages/contracts/src/opsPrincipal.js';
+import type { AdmitPrivilegedOperationInput } from '../audit/privilegedOperationService.js';
 
 export type PlatformTotpMode = 'enroll' | 'reset' | 'rotate';
 export type PlatformStaffDirectory = {
@@ -25,6 +27,7 @@ export type PlatformTotpRepository = {
     encryptedSecret: string;
     expiresAt: Date;
     now: Date;
+    operation: AdmitPrivilegedOperationInput;
   }): Promise<{ factorGeneration: number }>;
   findPendingFactor(input: {
     pendingId: string;
@@ -45,6 +48,9 @@ export type PlatformTotpService = {
     authUid: string;
     mode: PlatformTotpMode;
     now: Date;
+    actor: OpsPrincipalRef;
+    actorDisplay?: string;
+    requestId?: string;
   }): Promise<{ pendingId: string; otpauthUri: string; expiresAt: Date }>;
   confirmEnrollment(input: {
     pendingId: string;
@@ -61,7 +67,10 @@ function assertAuthUid(authUid: string): void {
   if (!AUTH_UID.test(authUid)) throw new Error('PLATFORM_ADMIN_REQUIRED');
 }
 
-async function assertCurrentAdmin(directory: PlatformStaffDirectory, authUid: string): Promise<void> {
+async function assertCurrentAdmin(
+  directory: PlatformStaffDirectory,
+  authUid: string
+): Promise<void> {
   const staff = await directory.verifyAdminByAuthUid(authUid);
   if (!staff.active || !staff.isAdmin) throw new Error('PLATFORM_ADMIN_REQUIRED');
 }
@@ -71,7 +80,8 @@ export function createPlatformTotpService(input: {
   directory: PlatformStaffDirectory;
   encryptionKey: Buffer;
 }): PlatformTotpService {
-  if (input.encryptionKey.length !== 32) throw new Error('TOTP encryption key must contain exactly 32 bytes');
+  if (input.encryptionKey.length !== 32)
+    throw new Error('TOTP encryption key must contain exactly 32 bytes');
 
   return {
     async beginEnrollment(request) {
@@ -82,13 +92,27 @@ export function createPlatformTotpService(input: {
       const secret = generateTotpSecret();
       const encryptedSecret = encryptTotpSecret(secret, input.encryptionKey);
       const expiresAt = new Date(request.now.getTime() + ENROLLMENT_TTL_MS);
-      const result = await input.repository.beginEnrollment({
+      const requestId = request.requestId ?? randomUUID();
+      const subjectDigest = createHash('sha256')
+        .update(`ops-platform-totp-v1\n${request.mode}\n${request.authUid}`, 'utf8')
+        .digest('hex');
+      await input.repository.beginEnrollment({
         authUid: request.authUid,
         mode: request.mode,
         factorId: pendingId,
         encryptedSecret,
         expiresAt,
-        now: request.now
+        now: request.now,
+        operation: {
+          operationId: pendingId,
+          actor: request.actor,
+          ...(request.actorDisplay ? { actorDisplay: request.actorDisplay } : {}),
+          action: 'totp_reset',
+          safeTarget: 'admin:platform-staff',
+          subjectDigest,
+          requestId,
+          reasonCode: `TOTP_${request.mode.toUpperCase()}_REQUESTED`
+        }
       });
       const otpauthUri = new TOTP({
         issuer: 'EduTrack Ops',
