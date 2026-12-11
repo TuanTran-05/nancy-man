@@ -159,30 +159,42 @@ const expectedTrustRoot = [
     '7193990343ee231e4cfe6b0a2d1dbae47c4ad8fd5b90ee1cbd13ffa22beec8b1'
   ],
   [
-    '0030_ops_schema_admission',
-    '0030_ops_schema_admission.sql',
+    '0030_ops_log_store',
+    '0030_ops_log_store.sql',
+    'da9185106e6acb755432272a41d4bce8b89dfa7f31988e07ae644aeb7d232c4b'
+  ],
+  [
+    '0031_ops_log_quota',
+    '0031_ops_log_quota.sql',
+    'f165262d2cc886f717d4e415c41ba2d1856ba371e00bb858764901731d4ec351'
+  ],
+  [
+    '0032_ops_schema_admission',
+    '0032_ops_schema_admission.sql',
     'ca792ea66f887395c03be0901e391a0f8ed782f7f538788db140507bb8fbe711'
   ],
   [
-    '0031_ops_error_daily_expand',
-    '0031_ops_error_daily_expand.sql',
+    '0033_ops_error_daily_expand',
+    '0033_ops_error_daily_expand.sql',
     'afd10c58428280ba20932a84e1bf394b189df1f2af83bf7d277d0bc7429dd5cb'
   ],
   [
-    '0032_ops_error_daily_dependencies',
-    '0032_ops_error_daily_dependencies.sql',
-    'b4b420b049b721e641f3f98bbb84d97a4df2494d8bf84641ceebd361d6c76946'
+    '0034_ops_error_daily_dependencies',
+    '0034_ops_error_daily_dependencies.sql',
+    '8d2c914e7dc73159dbb0c9c3106c28cf68fdb0d351845284fb4a4ea360e243aa'
   ],
   [
-    '0033_ops_error_backfill_checkpoint',
-    '0033_ops_error_backfill_checkpoint.sql',
-    '6e3b44b01ed756474a30e474eb585b816347f8c28f7621ecf2d48212257d46d9'
+    '0035_ops_alert_sender',
+    '0035_ops_alert_sender.sql',
+    'bdeff74d0ccd1e6dbf4d3d9f61a3154773ea254bc9d01da3fd6608198f482598'
   ]
 ] as const;
 
 describe('Ops migration manifest', () => {
   it('keeps 0022 pinned and registers the additive database PII grant binding migration', () => {
-    expect(opsMigrationTrustRoot.at(-11)?.id).toBe('0023_database_pii_grant_binding');
+    expect(opsMigrationTrustRoot.find(({ id }) => id.startsWith('0023_'))?.id).toBe(
+      '0023_database_pii_grant_binding'
+    );
     expect(opsMigrationTrustRoot.find(({ id }) => id === '0022_database_pii_reveal')).toEqual({
       id: '0022_database_pii_reveal',
       fileName: '0022_database_pii_reveal.sql',
@@ -200,7 +212,9 @@ describe('Ops migration manifest', () => {
   });
 
   it('registers R08-T1 with a daily partition key in the dedup primary key', () => {
-    expect(opsMigrationTrustRoot.at(-10)?.id).toBe('0024_realtime_browser_metrics');
+    expect(opsMigrationTrustRoot.find(({ id }) => id.startsWith('0024_'))?.id).toBe(
+      '0024_realtime_browser_metrics'
+    );
     const metricsMigration = opsMigrationManifest.find(
       ({ id }) => id === '0024_realtime_browser_metrics'
     );
@@ -216,14 +230,62 @@ describe('Ops migration manifest', () => {
       ({ id }) => id === '0025_realtime_metric_dedup_partition_lock'
     );
 
-    expect(opsMigrationTrustRoot.at(-9)?.id).toBe('0025_realtime_metric_dedup_partition_lock');
-    expect(partitionLockMigration?.sql).toMatch(
-      /pg_advisory_xact_lock\(\s*hashtextextended\(/u
+    expect(opsMigrationTrustRoot.find(({ id }) => id.startsWith('0025_'))?.id).toBe(
+      '0025_realtime_metric_dedup_partition_lock'
     );
+    expect(partitionLockMigration?.sql).toMatch(/pg_advisory_xact_lock\(\s*hashtextextended\(/u);
     expect(partitionLockMigration?.sql).toContain(
       'ops:realtime_metric_ingest_dedup:partition-ensure'
     );
     expect(partitionLockMigration?.sql).not.toMatch(/\bDROP\s+(?:TABLE|FUNCTION)\b/iu);
+  });
+
+  it('registers the OM-21, OM-25B, OM-27 and OM-28 migrations after 0029', () => {
+    expect(opsMigrationTrustRoot.slice(-6).map(({ id }) => id)).toEqual([
+      '0030_ops_log_store',
+      '0031_ops_log_quota',
+      '0032_ops_schema_admission',
+      '0033_ops_error_daily_expand',
+      '0034_ops_error_daily_dependencies',
+      '0035_ops_alert_sender'
+    ]);
+    const sqlOf = (id: string) =>
+      opsMigrationManifest.find((migration) => migration.id === id)!.sql;
+    const store = sqlOf('0030_ops_log_store');
+    expect(store).toContain('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+    expect(store).toMatch(
+      /CREATE TABLE IF NOT EXISTS log_events[\s\S]*PARTITION BY RANGE \(first_indexed_at\)/u
+    );
+    expect(store).toContain('gin_trgm_ops');
+    expect(store).toContain('CREATE TABLE IF NOT EXISTS log_gaps');
+    expect(store).toContain('CREATE TABLE IF NOT EXISTS logagent_cursors');
+    expect(store).not.toMatch(/\bDROP\s+(?:TABLE|COLUMN)\b/iu);
+    expect(sqlOf('0031_ops_log_quota')).toContain(
+      'CREATE TABLE IF NOT EXISTS log_quota_reservations'
+    );
+    expect(sqlOf('0032_ops_schema_admission')).toContain(
+      'CREATE TABLE IF NOT EXISTS ops_schema_generation'
+    );
+    expect(sqlOf('0033_ops_error_daily_expand')).toContain(
+      'CREATE TABLE IF NOT EXISTS ingest_envelopes_v2'
+    );
+    const dependencies = sqlOf('0034_ops_error_daily_dependencies');
+    expect(dependencies).toContain('CREATE TABLE IF NOT EXISTS ops_error_backfill_checkpoint');
+    const links = dependencies;
+    expect(links).toContain('CREATE TABLE IF NOT EXISTS log_issue_links');
+    expect(links).toContain('REFERENCES error_issues(id)');
+    const linksCode = links.replace(/--.*$/gmu, '');
+    expect(linksCode).not.toMatch(/\bDROP\b|\bTRIGGER\b/iu);
+    expect(linksCode).not.toMatch(/\bmessage\b/iu); // the relation row never stores log text
+  });
+
+  it('adds transition attribution, durable sender leases, and a post-cutover alert watermark in 0035', () => {
+    const sender = opsMigrationManifest.find((migration) => migration.id === '0035_ops_alert_sender');
+    expect(sender?.sql).toContain('transition_id');
+    expect(sender?.sql).toContain('recipient_generation');
+    expect(sender?.sql).toContain('CREATE TABLE IF NOT EXISTS alert_sender_lease');
+    expect(sender?.sql).toContain('CREATE TABLE IF NOT EXISTS alert_sender_watermark');
+    expect(sender?.sql).toContain("'PRE_CUTOVER_UNVERIFIED'");
   });
 
   it('attests every canonical SQL byte sequence against the pinned trust root', () => {

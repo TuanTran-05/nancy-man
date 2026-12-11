@@ -44,6 +44,7 @@ describe('PostgresAlertScheduler', () => {
       {
         issue: expect.objectContaining({ id: 'ISS_01K3ZABCDEF0123456789ABCDE' }),
         event: 'created',
+        transitionId: 'activity-1',
         occurredAt: new Date('2026-08-22T08:00:00.000Z')
       }
     ]);
@@ -99,6 +100,7 @@ describe('PostgresAlertScheduler', () => {
       {
         issue: expect.objectContaining({ status: 'resolved' }),
         event: 'resolved',
+        transitionId: 'activity-2',
         occurredAt: new Date('2026-08-22T08:20:00.000Z')
       }
     ]);

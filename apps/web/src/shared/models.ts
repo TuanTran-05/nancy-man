@@ -53,7 +53,14 @@ export interface AlertDelivery {
   id: string;
   incidentId: string;
   kind: 'opened' | 'reminder' | 'recovered' | 'collector_failed';
-  state: 'queued' | 'sending' | 'sent' | 'failed' | 'delivery_ambiguous';
+  state:
+    | 'queued'
+    | 'sending'
+    | 'sent'
+    | 'failed'
+    | 'delivery_ambiguous'
+    | 'quarantined'
+    | 'handed_off';
   attemptCount: number;
   nextAttemptAt: string;
   lastErrorCode: string | null;

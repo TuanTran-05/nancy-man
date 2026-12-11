@@ -24,7 +24,9 @@ const FLAGS = [
 
 describe('OM-13 migrations 0026-0028 registration', () => {
   it('pins 0026, 0027 and 0028 after 0025 in the trust root', () => {
-    expect(opsMigrationTrustRoot.slice(-9, -5).map(({ id }) => id)).toEqual([
+    expect(
+      opsMigrationTrustRoot.filter(({ id }) => id >= '0025' && id < '0029').map(({ id }) => id)
+    ).toEqual([
       '0025_realtime_metric_dedup_partition_lock',
       '0026_platform_identity_foundation',
       '0027_dual_principal_actors',

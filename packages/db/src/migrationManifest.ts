@@ -162,24 +162,34 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     checksum: '7193990343ee231e4cfe6b0a2d1dbae47c4ad8fd5b90ee1cbd13ffa22beec8b1'
   },
   {
-    id: '0030_ops_schema_admission',
-    fileName: '0030_ops_schema_admission.sql',
+    id: '0030_ops_log_store',
+    fileName: '0030_ops_log_store.sql',
+    checksum: 'da9185106e6acb755432272a41d4bce8b89dfa7f31988e07ae644aeb7d232c4b'
+  },
+  {
+    id: '0031_ops_log_quota',
+    fileName: '0031_ops_log_quota.sql',
+    checksum: 'f165262d2cc886f717d4e415c41ba2d1856ba371e00bb858764901731d4ec351'
+  },
+  {
+    id: '0032_ops_schema_admission',
+    fileName: '0032_ops_schema_admission.sql',
     checksum: 'ca792ea66f887395c03be0901e391a0f8ed782f7f538788db140507bb8fbe711'
   },
   {
-    id: '0031_ops_error_daily_expand',
-    fileName: '0031_ops_error_daily_expand.sql',
+    id: '0033_ops_error_daily_expand',
+    fileName: '0033_ops_error_daily_expand.sql',
     checksum: 'afd10c58428280ba20932a84e1bf394b189df1f2af83bf7d277d0bc7429dd5cb'
   },
   {
-    id: '0032_ops_error_daily_dependencies',
-    fileName: '0032_ops_error_daily_dependencies.sql',
-    checksum: 'b4b420b049b721e641f3f98bbb84d97a4df2494d8bf84641ceebd361d6c76946'
+    id: '0034_ops_error_daily_dependencies',
+    fileName: '0034_ops_error_daily_dependencies.sql',
+    checksum: '8d2c914e7dc73159dbb0c9c3106c28cf68fdb0d351845284fb4a4ea360e243aa'
   },
   {
-    id: '0033_ops_error_backfill_checkpoint',
-    fileName: '0033_ops_error_backfill_checkpoint.sql',
-    checksum: '6e3b44b01ed756474a30e474eb585b816347f8c28f7621ecf2d48212257d46d9'
+    id: '0035_ops_alert_sender',
+    fileName: '0035_ops_alert_sender.sql',
+    checksum: 'bdeff74d0ccd1e6dbf4d3d9f61a3154773ea254bc9d01da3fd6608198f482598'
   }
 ];
 

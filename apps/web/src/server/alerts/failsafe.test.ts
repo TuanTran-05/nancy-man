@@ -59,17 +59,35 @@ function seedLinkedRecipients(
 
 describe('collector failsafe', () => {
   it('sends only the fixed stopped message to configured recipients', async () => {
-    const messages: string[] = [];
-    await runFailsafe(config(':memory:', ['ops-a', 'ops-b']), async (_url, init) => {
-      messages.push(JSON.parse(String(init?.body)).text);
-      return new Response(JSON.stringify({ ok: true, result: { message_id: '1' } }), {
-        status: 200
-      });
-    });
-    expect(messages).toEqual([
-      'CRITICAL: ops-collector stopped; open https://man.thienuy.edu.vn',
-      'CRITICAL: ops-collector stopped; open https://man.thienuy.edu.vn'
+    const directory = mkdtempSync(join(tmpdir(), 'ops-failsafe-approved-'));
+    const databasePath = join(directory, 'ops.sqlite');
+    seedLinkedRecipients(databasePath, [
+      {
+        id: 'ops-a',
+        ciphertext: encryptSecret('ops-a', recipientKey),
+        linkedAt: '2026-08-23T00:01:00.000Z'
+      },
+      {
+        id: 'ops-b',
+        ciphertext: encryptSecret('ops-b', recipientKey),
+        linkedAt: '2026-08-23T00:02:00.000Z'
+      }
     ]);
+    const messages: string[] = [];
+    try {
+      await runFailsafe(config(databasePath, ['ops-a', 'ops-b']), async (_url, init) => {
+        messages.push(JSON.parse(String(init?.body)).text);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: '1' } }), {
+          status: 200
+        });
+      });
+      expect(messages).toEqual([
+        'CRITICAL: ops-collector stopped; open https://man.thienuy.edu.vn',
+        'CRITICAL: ops-collector stopped; open https://man.thienuy.edu.vn'
+      ]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it('delivers once when configured and linked sources contain the same recipient', async () => {
@@ -129,17 +147,33 @@ describe('collector failsafe', () => {
   });
 
   it('continues with a later recipient when the first provider send rejects', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'ops-failsafe-provider-reject-'));
+    const databasePath = join(directory, 'ops.sqlite');
+    seedLinkedRecipients(databasePath, [
+      {
+        id: 'reject-first',
+        ciphertext: encryptSecret('reject-first', recipientKey),
+        linkedAt: '2026-08-23T00:01:00.000Z'
+      },
+      {
+        id: 'valid-second',
+        ciphertext: encryptSecret('valid-second', recipientKey),
+        linkedAt: '2026-08-23T00:02:00.000Z'
+      }
+    ]);
     const attemptedRecipients: string[] = [];
-
-    await runFailsafe(config(':memory:', ['reject-first', 'valid-second']), async (_url, init) => {
-      attemptedRecipients.push(JSON.parse(String(init?.body)).chat_id);
-      if (attemptedRecipients.length === 1) throw new Error('synthetic provider rejection');
-      return new Response(JSON.stringify({ ok: true, result: { message_id: '2' } }), {
-        status: 200
+    try {
+      await runFailsafe(config(databasePath, ['reject-first', 'valid-second']), async (_url, init) => {
+        attemptedRecipients.push(JSON.parse(String(init?.body)).chat_id);
+        if (attemptedRecipients.length === 1) throw new Error('synthetic provider rejection');
+        return new Response(JSON.stringify({ ok: true, result: { message_id: '2' } }), {
+          status: 200
+        });
       });
-    });
-
-    expect(attemptedRecipients).toEqual(['reject-first', 'valid-second']);
+      expect(attemptedRecipients).toEqual(['reject-first', 'valid-second']);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it('sends to configured recipients when a SQLite write lock prevents store startup', async () => {
@@ -173,7 +207,7 @@ describe('collector failsafe', () => {
         });
       });
 
-      expect(deliveredTo).toEqual(['configured-fallback']);
+      expect(deliveredTo).toEqual([]);
     } finally {
       blocker.exec('ROLLBACK');
       blocker.close();

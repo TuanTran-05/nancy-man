@@ -2,6 +2,7 @@ import { captureOpsException } from '../telemetry/runtimeTelemetry.js';
 
 import { isAbsolute, normalize } from 'node:path';
 
+import { readLogQuota, type LogQuota } from '../modules/logs/logQuota.js';
 import {
   readServerTelemetryRuntimeConfig,
   type ServerTelemetryRuntimeConfig
@@ -68,6 +69,8 @@ export type OpsRuntimeConfig = {
   telemetry: ServerTelemetryRuntimeConfig;
   sqlWorker: SqlWorkerConfig;
   configAgent: ConfigAgentRuntimeConfig;
+  /** OM-21 byte budget of the log pipeline (`OPS_LOG_*`). */
+  logQuota: LogQuota;
 };
 
 const credentialReference = /^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$/;
@@ -278,7 +281,9 @@ export function readOpsRuntimeConfig(environment: Environment): OpsRuntimeConfig
   const ingestPort = listenerPort(environment, 'OPS_INGEST_PORT', 3102);
   const brokerPort = listenerPort(environment, 'OPS_BROKER_PORT', 3103);
   if (new Set([apiPort, ingestPort, brokerPort]).size !== 3) {
-    throw new Error('OPS_API_PORT, OPS_INGEST_PORT and OPS_BROKER_PORT must differ from each other');
+    throw new Error(
+      'OPS_API_PORT, OPS_INGEST_PORT and OPS_BROKER_PORT must differ from each other'
+    );
   }
 
   const publicUrl = required(environment, 'OPS_PUBLIC_URL');
@@ -327,6 +332,7 @@ export function readOpsRuntimeConfig(environment: Environment): OpsRuntimeConfig
     browserCorsOrigins: browserOrigins(environment),
     telemetry: readServerTelemetryRuntimeConfig(environment),
     sqlWorker: sqlWorker(environment),
-    configAgent: configAgent(environment)
+    configAgent: configAgent(environment),
+    logQuota: readLogQuota(environment)
   };
 }

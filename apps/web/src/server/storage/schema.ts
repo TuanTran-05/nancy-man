@@ -62,12 +62,20 @@ CREATE TABLE IF NOT EXISTS alert_deliveries (
   id TEXT PRIMARY KEY,
   incident_id TEXT REFERENCES incidents(id) ON DELETE SET NULL,
   recipient_ciphertext TEXT NOT NULL,
+  recipient_hash TEXT,
+  recipient_principal_id TEXT,
+  recipient_principal_ns TEXT,
+  recipient_generation INTEGER,
   kind TEXT NOT NULL,
   state TEXT NOT NULL,
   attempt_count INTEGER NOT NULL,
   next_attempt_at TEXT NOT NULL,
   last_error_code TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  attempt_started_at TEXT,
+  provider_message_id TEXT,
+  sender_generation INTEGER,
+  sender_lease_token TEXT
 );
 
 CREATE TABLE IF NOT EXISTS audit_events (
@@ -151,19 +159,30 @@ CREATE TABLE IF NOT EXISTS alert_deliveries_v2 (
   id TEXT PRIMARY KEY,
   incident_id TEXT REFERENCES incidents(id) ON DELETE SET NULL,
   recipient_principal_ns TEXT NOT NULL DEFAULT 'ops_user',
+  recipient_principal_id TEXT,
+  recipient_hash TEXT,
+  link_generation INTEGER,
   recipient_ciphertext TEXT NOT NULL,
   kind TEXT NOT NULL,
   state TEXT NOT NULL,
   attempt_count INTEGER NOT NULL DEFAULT 0,
   next_attempt_at TEXT NOT NULL,
   last_error_code TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  attempt_started_at TEXT,
+  provider_message_id TEXT,
+  sender_generation INTEGER,
+  sender_lease_token TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sender_owner (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   owner TEXT NOT NULL CHECK (owner IN ('ops_web', 'ops_api')),
-  changed_at TEXT NOT NULL
+  changed_at TEXT NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 1,
+  lease_until TEXT,
+  lease_token TEXT,
+  sender_mode TEXT NOT NULL DEFAULT 'legacy' CHECK (sender_mode IN ('legacy', 'v2'))
 );
 
 CREATE TABLE IF NOT EXISTS internal_protocol_calls (
@@ -177,6 +196,7 @@ CREATE TABLE IF NOT EXISTS internal_protocol_calls (
 CREATE INDEX IF NOT EXISTS idx_samples_monitor_observed ON monitor_samples (monitor, observed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_incidents_state_seen ON incidents (state, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_deliveries_due ON alert_deliveries (state, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_deliveries_v2_due ON alert_deliveries_v2 (state, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_audit_occurred ON audit_events (occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_login_attempts_username_time ON login_attempts (username, attempted_at DESC);
 CREATE INDEX IF NOT EXISTS idx_zalo_links_active ON zalo_links (disabled_at, linked_at DESC);

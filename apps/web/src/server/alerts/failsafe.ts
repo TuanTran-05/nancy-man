@@ -39,18 +39,34 @@ export async function runFailsafe(config: FailsafeConfig, fetchImpl?: typeof fet
     store = undefined;
   }
 
+  if (!store) return;
+  const now = new Date();
+  const senderMode = process.env.OPS_ALERT_SENDER_SQLITE_V2 === '1' ? 'v2' : 'legacy';
+  const lease = store.acquireAlertSenderLease({
+    owner: 'ops_web',
+    mode: senderMode,
+    now: now.toISOString(),
+    leaseMs: Math.min(120_000, config.zaloTimeoutMs + 10_000)
+  });
+  if (!lease) {
+    store.getDatabaseForBackup().close();
+    return;
+  }
   try {
     await sendCollectorFailureNotice(
       {
         botToken: config.zaloBotToken,
         recipients,
         recipientKey: config.zaloRecipientKey,
-        timeoutMs: config.zaloTimeoutMs
+        timeoutMs: config.zaloTimeoutMs,
+        store,
+        lease
       },
       fetchImpl
     );
   } finally {
     try {
+      store.releaseAlertSenderLease(lease, new Date().toISOString());
       store?.getDatabaseForBackup().close();
     } catch (error) {
       captureOpsException(error, {

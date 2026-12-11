@@ -7,6 +7,7 @@ import { getOpsPool } from '../../../../packages/db/src/client.js';
 
 import { ConfigAgentClient } from '../infrastructure/configAgentClient.js';
 import { createOpsApiRuntime } from './createOpsApiRuntime.js';
+import { readLogBatchRuntime } from './logBatchWiring.js';
 import { FileSecretResolver } from './fileSecretResolver.js';
 import { createBrokerRuntime } from '../broker/brokerRuntime.js';
 import { createPoolDatabase } from './poolDatabase.js';
@@ -355,6 +356,7 @@ export async function startOpsApi(
       });
       await freeze.start();
     }
+    const logBatch = readLogBatchRuntime(environment, (ref) => resolver.resolve(ref));
     const runtime = createOpsApiRuntime({
       config,
       database,
@@ -375,6 +377,7 @@ export async function startOpsApi(
       ...(configAgent && catalog ? { configAgent: { client: configAgent, catalog } } : {}),
       telemetry,
       ...(freeze ? { writeAdmission: freeze.admission } : {}),
+      ...(logBatch ? { logBatch } : {}),
       resolveSecret: (ref) => resolver.resolve(ref)
     });
     broker = credentials.broker

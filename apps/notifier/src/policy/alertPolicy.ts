@@ -18,6 +18,12 @@ function minuteKey(value: Date): string {
   return value.toISOString().slice(0, 16);
 }
 
+function digestBucket(value: Date): { startsAt: Date; deliverAt: Date } {
+  const intervalMs = 15 * 60_000;
+  const startsAt = new Date(Math.floor(value.getTime() / intervalMs) * intervalMs);
+  return { startsAt, deliverAt: new Date(startsAt.getTime() + intervalMs) };
+}
+
 export function planIssueAlerts(input: {
   issue: AlertIssue;
   now: Date;
@@ -52,12 +58,12 @@ export function planIssueAlerts(input: {
       ];
     }
     if (issue.severity === 'high' || issue.severity === 'medium' || issue.severity === 'low') {
-      const deliverAt = new Date(now.getTime() + 5 * 60 * 1_000);
+      const digest = digestBucket(now);
       return [
         {
           kind: 'digest',
-          deliverAt,
-          dedupKey: `${issue.id}:digest:${minuteKey(deliverAt)}`,
+          deliverAt: digest.deliverAt,
+          dedupKey: `${issue.id}:digest:${minuteKey(digest.startsAt)}`,
           recipientTier: 'on_call'
         }
       ];

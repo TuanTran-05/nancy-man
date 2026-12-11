@@ -138,15 +138,28 @@ describe('Ops SQLite store', () => {
       nextAttemptAt: '2026-08-23T00:00:00Z',
       lastErrorCode: null
     });
-    const claimed = store.claimDueDeliveries('2026-08-23T00:00:01Z', 10);
+    const lease = store.acquireAlertSenderLease({
+      owner: 'ops_api',
+      mode: 'legacy',
+      now: '2026-08-23T00:00:01Z',
+      leaseMs: 30_000
+    })!;
+    const claimed = store.claimDueDeliveries('2026-08-23T00:00:01Z', 10, lease);
     expect(claimed).toHaveLength(1);
-    expect(store.claimDueDeliveries('2026-08-23T00:00:02Z', 10)).toHaveLength(0);
-    store.failDelivery(delivery.id, {
+    expect(store.claimDueDeliveries('2026-08-23T00:00:02Z', 10, lease)).toHaveLength(0);
+    store.failDelivery(delivery.id, lease, {
       state: 'failed',
       errorCode: 'timeout',
       nextAttemptAt: '2026-08-23T00:01:00Z'
     });
-    expect(store.claimDueDeliveries('2026-08-23T00:01:00Z', 10)[0]).toMatchObject({
+    store.releaseAlertSenderLease(lease, '2026-08-23T00:00:02Z');
+    const retryLease = store.acquireAlertSenderLease({
+      owner: 'ops_api',
+      mode: 'legacy',
+      now: '2026-08-23T00:01:00Z',
+      leaseMs: 30_000
+    })!;
+    expect(store.claimDueDeliveries('2026-08-23T00:01:00Z', 10, retryLease)[0]).toMatchObject({
       attemptCount: 2,
       state: 'sending'
     });
@@ -195,7 +208,10 @@ describe('Ops SQLite store', () => {
     expect(store.listActiveZaloRecipients()).toEqual([
       {
         recipientHash: 'chat-hash',
-        recipientCiphertext: expect.not.stringContaining('chat-123')
+        recipientCiphertext: expect.not.stringContaining('chat-123'),
+        principalId: 'ops-a',
+        principalNs: 'ops_user',
+        linkGeneration: 1
       }
     ]);
     expect(
@@ -540,6 +556,143 @@ describe('Ops SQLite store', () => {
         { day: '2026-12-01', route: '/internal/v1/monitoring/overview', version: 2, count: 1 }
       ]);
       store.getDatabaseForBackup().close();
+    });
+
+    it('fences sender ownership and preserves pending and receipt state across v2 rollback', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'ops-alert-sender-owner-'));
+      tempDirs.push(dir);
+      const databasePath = join(dir, 'ops.sqlite');
+      const store = createOpsStore(databasePath, () => new Date('2026-08-23T00:00:00.000Z'));
+      const secondStore = createOpsStore(databasePath, () => new Date('2026-08-23T00:00:00.000Z'));
+      store.createAccount({
+        id: 'ops-a',
+        username: 'ops-a',
+        passwordHash: 'hash',
+        totpSecretEnc: 'enc',
+        createdAt: '2026-08-23T00:00:00.000Z'
+      });
+      store.createZaloLinkCode({
+        codeHash: 'sender-link-code',
+        principalId: 'ops-a',
+        expiresAt: '2026-08-23T00:10:00.000Z',
+        createdAt: '2026-08-23T00:00:00.000Z'
+      });
+      store.consumeZaloLink({
+        codeHash: 'sender-link-code',
+        chatIdHash: 'sender-chat-hash',
+        chatIdCiphertext: 'ciphertext',
+        eventId: 'sender-link-event',
+        now: '2026-08-23T00:00:01.000Z'
+      });
+
+      const recipient = store.listActiveZaloRecipients()[0]!;
+      expect(recipient).toMatchObject({
+        principalId: 'ops-a',
+        principalNs: 'ops_user',
+        linkGeneration: 1
+      });
+      expect(
+        store.checkCurrentRecipient({
+          principalId: 'ops-a',
+          principalNs: 'ops_user',
+          generation: recipient.linkGeneration!,
+          recipientHash: recipient.recipientHash
+        })
+      ).toBe('allowed');
+
+      const incident = store.upsertIncident({
+        dedupeKey: 'sender-handoff-test',
+        monitor: 'app_liveness',
+        level: 'critical',
+        state: 'open',
+        recoveredAt: null,
+        acknowledgedAt: null,
+        acknowledgedBy: null,
+        note: null,
+        safeSummary: 'safe summary',
+        now: '2026-08-23T00:00:01.000Z'
+      });
+      const queueInput = {
+        incidentId: incident.id,
+        recipientCiphertext: recipient.recipientCiphertext,
+        recipientHash: recipient.recipientHash,
+        recipientPrincipalId: recipient.principalId,
+        recipientPrincipalNs: recipient.principalNs,
+        recipientGeneration: recipient.linkGeneration,
+        nextAttemptAt: '2026-08-23T00:00:01.000Z',
+        lastErrorCode: null
+      };
+      const sentAfterRollback = store.enqueueDelivery({ ...queueInput, kind: 'opened' });
+      const pendingAfterRollback = store.enqueueDelivery({
+        ...queueInput,
+        kind: 'reminder',
+        nextAttemptAt: '2026-08-23T00:01:00.000Z'
+      });
+
+      const lease = store.acquireAlertSenderLease({
+        owner: 'ops_api',
+        mode: 'legacy',
+        now: '2026-08-23T00:00:02.000Z',
+        leaseMs: 10_000
+      })!;
+      expect(
+        secondStore.acquireAlertSenderLease({
+          owner: 'ops_web',
+          mode: 'v2',
+          now: '2026-08-23T00:00:03.000Z',
+          leaseMs: 10_000
+        })
+      ).toBeNull();
+      store.releaseAlertSenderLease(lease, '2026-08-23T00:00:04.000Z');
+      const v2Lease = secondStore.acquireAlertSenderLease({
+        owner: 'ops_web',
+        mode: 'v2',
+        now: '2026-08-23T00:00:05.000Z',
+        leaseMs: 10_000
+      })!;
+      expect(v2Lease).toMatchObject({ owner: 'ops_web', mode: 'v2', generation: lease.generation + 1 });
+      expect(
+        store.getDatabaseForBackup().prepare('SELECT state FROM alert_deliveries WHERE id = ?').get(sentAfterRollback.id)
+      ).toEqual({ state: 'handed_off' });
+      expect(
+        store.getDatabaseForBackup().prepare('SELECT state FROM alert_deliveries_v2 WHERE id = ?').get(pendingAfterRollback.id)
+      ).toEqual({ state: 'queued' });
+      const v2Claimed = secondStore.claimDueDeliveriesV2(
+        '2026-08-23T00:00:06.000Z',
+        1,
+        v2Lease
+      );
+      expect(v2Claimed).toHaveLength(1);
+      secondStore.completeDeliveryV2(v2Claimed[0]!.id, v2Lease, 'receipt-v2');
+      secondStore.releaseAlertSenderLease(v2Lease, '2026-08-23T00:00:07.000Z');
+      const legacyRollbackLease = store.acquireAlertSenderLease({
+        owner: 'ops_api',
+        mode: 'legacy',
+        now: '2026-08-23T00:00:08.000Z',
+        leaseMs: 10_000
+      })!;
+      expect(
+        store.getDatabaseForBackup().prepare('SELECT state, provider_message_id FROM alert_deliveries WHERE id = ?').get(v2Claimed[0]!.id)
+      ).toEqual({ state: 'sent', provider_message_id: 'receipt-v2' });
+      expect(
+        store.getDatabaseForBackup().prepare('SELECT state FROM alert_deliveries WHERE id = ?').get(pendingAfterRollback.id)
+      ).toEqual({ state: 'queued' });
+      expect(
+        secondStore.getDatabaseForBackup().prepare('SELECT state FROM alert_deliveries_v2 WHERE id = ?').get(pendingAfterRollback.id)
+      ).toEqual({ state: 'handed_off' });
+
+      store.disableZaloLink('ops-a', '2026-08-23T00:00:09.000Z');
+      expect(
+        store.checkCurrentRecipient({
+          principalId: 'ops-a',
+          principalNs: 'ops_user',
+          generation: recipient.linkGeneration!,
+          recipientHash: recipient.recipientHash
+        })
+      ).toBe('revoked');
+      store.releaseAlertSenderLease(legacyRollbackLease, '2026-08-23T00:00:09.000Z');
+      store.getDatabaseForBackup().close();
+      secondStore.getDatabaseForBackup().close();
     });
   });
 });

@@ -67,10 +67,12 @@ describe('Ops database migration runner', () => {
       '0027_dual_principal_actors',
       '0028_audit_ledger_v2',
       '0029_privileged_reservations',
-      '0030_ops_schema_admission',
-      '0031_ops_error_daily_expand',
-      '0032_ops_error_daily_dependencies',
-      '0033_ops_error_backfill_checkpoint'
+      '0030_ops_log_store',
+      '0031_ops_log_quota',
+      '0032_ops_schema_admission',
+      '0033_ops_error_daily_expand',
+      '0034_ops_error_daily_dependencies',
+      '0035_ops_alert_sender'
     ]);
     const migrationSql = executed.join('\n');
     for (const table of requiredTables) {
@@ -84,6 +86,11 @@ describe('Ops database migration runner', () => {
       /PRIMARY KEY \(bucket_date, ingest_client_id, idempotency_key\)/u
     );
     expect(migrationSql).toContain('ensure_realtime_metric_dedup_partitions');
+    expect(migrationSql).toContain('CREATE TABLE IF NOT EXISTS log_events');
+    expect(migrationSql).toContain('CREATE TABLE IF NOT EXISTS ops_schema_generation');
+    expect(migrationSql).toContain('CREATE TABLE IF NOT EXISTS ops_error_backfill_checkpoint');
+    expect(migrationSql).toContain('CREATE TABLE IF NOT EXISTS log_issue_links');
+    expect(migrationSql).toContain('CREATE TABLE IF NOT EXISTS alert_sender_lease');
   });
 
   it('upgrades a database with pinned 0022 applied through 0024', async () => {
@@ -117,10 +124,12 @@ describe('Ops database migration runner', () => {
       '0027_dual_principal_actors',
       '0028_audit_ledger_v2',
       '0029_privileged_reservations',
-      '0030_ops_schema_admission',
-      '0031_ops_error_daily_expand',
-      '0032_ops_error_daily_dependencies',
-      '0033_ops_error_backfill_checkpoint'
+      '0030_ops_log_store',
+      '0031_ops_log_quota',
+      '0032_ops_schema_admission',
+      '0033_ops_error_daily_expand',
+      '0034_ops_error_daily_dependencies',
+      '0035_ops_alert_sender'
     ]);
     expect(executed.join('\n')).toContain('ops_secret_elevations');
     expect(executed.join('\n')).toContain('database_pii_grants_binding');
@@ -164,10 +173,12 @@ describe('Ops database migration runner', () => {
       '0027_dual_principal_actors',
       '0028_audit_ledger_v2',
       '0029_privileged_reservations',
-      '0030_ops_schema_admission',
-      '0031_ops_error_daily_expand',
-      '0032_ops_error_daily_dependencies',
-      '0033_ops_error_backfill_checkpoint'
+      '0030_ops_log_store',
+      '0031_ops_log_quota',
+      '0032_ops_schema_admission',
+      '0033_ops_error_daily_expand',
+      '0034_ops_error_daily_dependencies',
+      '0035_ops_alert_sender'
     ]);
     expect(executed.join('\n')).toContain('realtime_metric_ingest_dedup');
     expect(executed.join('\n')).toContain('realtime_browser_metric_buckets');
@@ -205,10 +216,12 @@ describe('Ops database migration runner', () => {
       '0027_dual_principal_actors',
       '0028_audit_ledger_v2',
       '0029_privileged_reservations',
-      '0030_ops_schema_admission',
-      '0031_ops_error_daily_expand',
-      '0032_ops_error_daily_dependencies',
-      '0033_ops_error_backfill_checkpoint'
+      '0030_ops_log_store',
+      '0031_ops_log_quota',
+      '0032_ops_schema_admission',
+      '0033_ops_error_daily_expand',
+      '0034_ops_error_daily_dependencies',
+      '0035_ops_alert_sender'
     ]);
     expect(executed.join('\n')).toContain('pg_advisory_xact_lock');
   });

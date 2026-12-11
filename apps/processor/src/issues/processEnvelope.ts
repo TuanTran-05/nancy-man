@@ -5,6 +5,7 @@ import type { TelemetryEnvelopeV1 } from '../../../../packages/contracts/src/tel
 import { fingerprintEvent } from './fingerprint.js';
 import { normalizeEvent, type NormalizedEvent } from '../normalize/normalizeEvent.js';
 import type { ErrorClaimToken } from '../jobs/errorSchemaCutover.js';
+import type { LogIssueLinkStore } from './postgresLogIssueLinks.js';
 
 type IssueStatus = 'new' | 'acknowledged' | 'investigating' | 'resolved' | 'ignored' | 'regressed';
 
@@ -38,11 +39,19 @@ export type IssueProcessorOperations = {
     occurredAt: Date;
   }) => Promise<void>;
   markProcessed: (claimToken: ErrorClaimToken) => Promise<void>;
+  /** OM-25B: log<->issue relation store bound to the same connection/transaction; absent on fakes. */
+  logLinks?: LogIssueLinkStore;
 };
 
 export type IssueProcessorRepository = IssueProcessorOperations & {
   withTransaction: <T>(
     claimToken: ErrorClaimToken,
+    operation: (repository: IssueProcessorOperations) => Promise<T>
+  ) => Promise<T>;
+};
+
+export type LogIssueProcessorRepository = IssueProcessorOperations & {
+  withLogTransaction: <T>(
     operation: (repository: IssueProcessorOperations) => Promise<T>
   ) => Promise<T>;
 };
@@ -54,16 +63,14 @@ type SignedIdentity = {
   sessionHash: string;
 };
 
-export async function processEnvelope(
+export async function processEnvelopeInTransaction(
   input: {
-    envelopeId: string;
     receivedAt: Date;
-    claimToken: ErrorClaimToken;
     envelope: TelemetryEnvelopeV1;
     identity?: SignedIdentity;
     ingestClientId?: string;
   },
-  repository: IssueProcessorRepository,
+  transaction: IssueProcessorOperations,
   sourceMaps?: {
     symbolicate: (input: {
       serviceName: string;
@@ -103,51 +110,78 @@ export async function processEnvelope(
   }
   const fingerprint = fingerprintEvent(event);
 
-  return repository.withTransaction(input.claimToken, async (transaction) => {
-    let issue = await transaction.findIssue(fingerprint);
-    let stateChange: 'created' | 'regressed' | undefined;
-    if (!issue) {
-      const created = await transaction.createIssue({ fingerprint, event });
-      issue = created.issue;
-      if (created.created) stateChange = 'created';
-    }
+  let issue = await transaction.findIssue(fingerprint);
+  let stateChange: 'created' | 'regressed' | undefined;
+  if (!issue) {
+    const created = await transaction.createIssue({ fingerprint, event });
+    issue = created.issue;
+    if (created.created) stateChange = 'created';
+  }
 
-    const occurrence = await transaction.insertOccurrence({ issueId: issue.id, event });
-    if (!occurrence.inserted) {
-      await transaction.markProcessed(input.claimToken);
-      return {
-        issueId: issue.id,
-        fingerprint,
-        duplicate: true,
-        shouldNotify: false
-      };
-    }
-
-    const nextStatus: IssueStatus = issue.status === 'resolved' ? 'regressed' : issue.status;
-    if (nextStatus === 'regressed' && issue.status !== 'regressed') {
-      stateChange = 'regressed';
-      await transaction.appendActivity({
-        issueId: issue.id,
-        activityType: 'regressed',
-        occurredAt: event.occurredAt
-      });
-    }
-    await transaction.updateIssue({
-      issueId: issue.id,
-      status: nextStatus,
-      occurrenceCount: issue.occurrenceCount + 1,
-      affectedUserCount: issue.affectedUserCount + (occurrence.newAffectedUser ? 1 : 0),
-      lastSeenAt: event.occurredAt
-    });
-    await transaction.markProcessed(input.claimToken);
-
+  const occurrence = await transaction.insertOccurrence({ issueId: issue.id, event });
+  if (!occurrence.inserted) {
     return {
       issueId: issue.id,
       fingerprint,
-      duplicate: false,
-      ...(stateChange ? { stateChange } : {}),
-      shouldNotify:
-        nextStatus !== 'ignored' && (stateChange === 'created' || stateChange === 'regressed')
+      duplicate: true,
+      shouldNotify: false
     };
+  }
+
+  const nextStatus: IssueStatus = issue.status === 'resolved' ? 'regressed' : issue.status;
+  if (nextStatus === 'regressed' && issue.status !== 'regressed') {
+    stateChange = 'regressed';
+    await transaction.appendActivity({
+      issueId: issue.id,
+      activityType: 'regressed',
+      occurredAt: event.occurredAt
+    });
+  }
+  await transaction.updateIssue({
+    issueId: issue.id,
+    status: nextStatus,
+    occurrenceCount: issue.occurrenceCount + 1,
+    affectedUserCount: issue.affectedUserCount + (occurrence.newAffectedUser ? 1 : 0),
+    lastSeenAt: event.occurredAt
+  });
+
+  return {
+    issueId: issue.id,
+    fingerprint,
+    duplicate: false,
+    ...(stateChange ? { stateChange } : {}),
+    shouldNotify:
+      nextStatus !== 'ignored' && (stateChange === 'created' || stateChange === 'regressed')
+  };
+}
+
+export async function processEnvelope(
+  input: {
+    envelopeId: string;
+    receivedAt: Date;
+    claimToken: ErrorClaimToken;
+    envelope: TelemetryEnvelopeV1;
+    identity?: SignedIdentity;
+    ingestClientId?: string;
+  },
+  repository: IssueProcessorRepository,
+  sourceMaps?: {
+    symbolicate: (input: {
+      serviceName: string;
+      release: string;
+      stack?: string;
+    }) => Promise<{ stackFrames: string[] }>;
+  }
+): Promise<{
+  issueId: string;
+  fingerprint: string;
+  duplicate: boolean;
+  stateChange?: 'created' | 'regressed';
+  shouldNotify: boolean;
+}> {
+  return repository.withTransaction(input.claimToken, async (transaction) => {
+    const result = await processEnvelopeInTransaction(input, transaction, sourceMaps);
+    await transaction.markProcessed(input.claimToken);
+    return result;
   });
 }

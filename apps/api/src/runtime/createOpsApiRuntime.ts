@@ -47,6 +47,10 @@ import {
 } from '../modules/variables/postgresConfigChangeRepository.js';
 import { DatabaseExplorerService } from '../modules/database/databaseExplorerService.js';
 
+import { createLogBatchAcceptor, createLogBatchRouter } from '../modules/logs/logBatchRoutes.js';
+import { PostgresLogBatchRepository } from '../modules/logs/postgresLogBatchRepository.js';
+
+import { type LogBatchRuntimeInput } from './logBatchWiring.js';
 import { type TransactionalQueryDatabase } from './poolDatabase.js';
 import { type OpsRuntimeConfig } from './runtimeConfig.js';
 import type { RuntimeTelemetry } from '../telemetry/runtimeTelemetry.js';
@@ -70,6 +74,8 @@ export function createOpsApiRuntime(input: {
   telemetry?: RuntimeTelemetry;
   /** OM-19b: DB write-freeze admission shared by every legacy writer route. */
   writeAdmission?: WriteAdmission;
+  /** OM-21b: log batch receiver on the ingest listener; absent = POST /internal/v1/logs/batch not mounted. */
+  logBatch?: LogBatchRuntimeInput;
   resolveSecret: (reference: string) => Promise<string | null>;
 }): { app: ReturnType<typeof createOpsApi>; ingestApp: ReturnType<typeof createIngestOnlyApi> } {
   const ingestStore = new PostgresIngestStore(input.database);
@@ -392,6 +398,20 @@ export function createOpsApiRuntime(input: {
       ingest,
       releases,
       ...(input.telemetry ? { telemetry: input.telemetry } : {}),
+      ...(input.logBatch
+        ? {
+            logsBatch: createLogBatchRouter({
+              accept: createLogBatchAcceptor({
+                secret: input.logBatch.secret,
+                nonceStore: new PostgresNonceStore(input.database),
+                sources: input.logBatch.sources,
+                quota: input.config.logQuota,
+                repository: new PostgresLogBatchRepository(input.database),
+                readFreeBytes: input.logBatch.readFreeBytes
+              })
+            })
+          }
+        : {}),
       trustedProxy: 'loopback'
     }),
     app: createOpsApi({
