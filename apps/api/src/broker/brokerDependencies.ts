@@ -77,10 +77,23 @@ export type BrokerLogQueryService = {
   ): Promise<{ occurredAt: string; requestId?: string } | null>;
 };
 
+export type BrokerExportAudit = {
+  append(input: {
+    actor: OpsPrincipalRef;
+    action: string;
+    subjectType: string;
+    subjectId: string;
+    requestId?: string;
+    metadata: Record<string, unknown>;
+  }): Promise<unknown>;
+};
+
 export type BrokerDependencies = {
   authorize: BrokerAuthorizer;
   recheckSession?: BrokerSessionRecheck;
   logQueries?: BrokerLogQueryService;
+  /** Required for the streaming export routes; omitted only by older unit fixtures. */
+  exportAudit?: BrokerExportAudit;
   flags: FlagReader;
   issues: BrokerIssuesService;
   workflow: BrokerWorkflowService;

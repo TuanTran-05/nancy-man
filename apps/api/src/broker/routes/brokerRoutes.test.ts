@@ -18,7 +18,8 @@ const principal = { ref, sid: 'sess_1', deadline: new Date(Date.now() + 60_000) 
 const allow: BrokerAuthorizer = async () => ({ ok: true, principal, gate: OPEN_GATE });
 const ALL_ON = {
   console_read: true,
-  workflow_write: true
+  workflow_write: true,
+  log_export: true
 };
 
 type Spies = ReturnType<typeof makeDeps>;
@@ -365,6 +366,70 @@ describe('broker P1 routes', () => {
       { mutation: false, maxBodyBytes: 65_536 },
       { mutation: true, maxBodyBytes: 65_536 }
     ]);
+  });
+});
+
+describe('broker CSV export routes', () => {
+  const filter = {
+    kind: 'logs',
+    query: {
+      sourceIds: ['api'],
+      from: '2026-12-10T00:00:00.000Z',
+      to: '2026-12-11T00:00:00.000Z',
+      layer: 'indexed'
+    }
+  };
+
+  function exportDeps(overrides: Partial<BrokerDependencies> = {}, flags = ALL_ON) {
+    const queryIndexed = vi.fn(async () => ({
+      records: [{
+        id: 'a'.repeat(64), occurredAt: '2026-12-10T01:00:00.000Z', sourceId: 'api', unit: 'ops-api',
+        severity: 'error', message: 'redacted', requestId: 'REQ_1', self: false
+      }], gaps: [], nextCursor: null,
+      scanned: { from: filter.query.from, to: filter.query.to }, partial: false, reason: null
+    }));
+    const append = vi.fn(async () => ({ id: 'audit-id', entryHash: 'h'.repeat(64) }));
+    const authorize = vi.fn(async () => ({ ok: true as const, principal, gate: OPEN_GATE }));
+    const deps = makeDeps({
+      authorize,
+      recheckSession: vi.fn(async (value) => ({ ok: true as const, principal: value })),
+      logQueries: { queryIndexed, queryTail: vi.fn(), querySource: vi.fn(), resolveIssue: vi.fn() } as never,
+      exportAudit: { append },
+      ...overrides
+    }, flags);
+    return { ...deps, queryIndexed, append, authorize };
+  }
+
+  it('authorizes fresh, exports indexed data, audits before bytes and streams a no-store CSV download', async () => {
+    const value = exportDeps();
+    const response = await request(createBrokerApi(value.deps))
+      .post('/broker/v1/logs/export')
+      .set('content-type', 'application/json')
+      .send(JSON.stringify(filter));
+    expect(response.status).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.headers['content-type']).toContain('text/csv; charset=utf-8');
+    expect(response.headers['content-disposition']).toBe('attachment; filename="ops-logs.csv"');
+    expect(response.text).toContain('redacted');
+    expect(value.authorize).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ mutation: false, fresh: true, maxBodyBytes: 65_536 }));
+    expect(value.queryIndexed).toHaveBeenCalledTimes(1);
+    expect(value.append).toHaveBeenCalledTimes(2);
+  });
+
+  it('denies office and a disabled log_export flag without querying or starting audit', async () => {
+    const denied = exportDeps({ authorize: async () => ({ ok: false as const, status: 403 as const, code: 'NOT_ADMIN' }) });
+    const response = await request(createBrokerApi(denied.deps))
+      .post('/broker/v1/logs/export').set('content-type', 'application/json').send(JSON.stringify(filter));
+    expect(response.status).toBe(403);
+    expect(denied.queryIndexed).not.toHaveBeenCalled();
+    expect(denied.append).not.toHaveBeenCalled();
+
+    const disabled = exportDeps({}, { ...ALL_ON, log_export: false });
+    const off = await request(createBrokerApi(disabled.deps))
+      .post('/broker/v1/logs/export').set('content-type', 'application/json').send(JSON.stringify(filter));
+    expect(off.status).toBe(404);
+    expect(disabled.queryIndexed).not.toHaveBeenCalled();
+    expect(disabled.append).not.toHaveBeenCalled();
   });
 });
 
