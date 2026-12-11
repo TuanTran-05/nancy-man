@@ -7,11 +7,16 @@ describe('createPostgresFlagReader', () => {
     const query = vi.fn(async () => ({
       rows: [
         { key: 'console_read', enabled: true },
-        { key: 'workflow_write', enabled: false }
+        { key: 'workflow_write', enabled: false },
+        { key: 'alert_sender_pg', enabled: true }
       ]
     }));
     const reader = createPostgresFlagReader({ query: query as never });
-    expect(await reader.read()).toEqual({ console_read: true, workflow_write: false });
+    expect(await reader.read()).toEqual({
+      console_read: true,
+      workflow_write: false,
+      alert_sender_pg: true
+    });
     expect(query).toHaveBeenCalledWith('SELECT key, enabled FROM ops_feature_flags');
   });
 

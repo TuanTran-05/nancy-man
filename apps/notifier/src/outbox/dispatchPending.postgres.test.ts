@@ -1,8 +1,11 @@
-import { Client } from 'pg';
+import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { opsMigrationManifest } from '../../../../packages/db/src/migrationManifest.js';
+import { createPoolDatabase } from '../../../api/src/runtime/poolDatabase.js';
 import { createPostgresAlertDeliveryStore } from './dispatchPending.js';
+import { PostgresAlertOutbox } from './postgresAlertOutbox.js';
+import { PostgresAlertScheduler } from './postgresAlertScheduler.js';
 
 const adminUrl = process.env.OM28_TEST_ADMIN_URL;
 const databaseName = process.env.OM28_TEST_DATABASE_NAME;
@@ -19,6 +22,7 @@ describe.skipIf(!adminUrl)('OM-28 sender lease (real PostgreSQL)', () => {
   let admin: Client;
   let first: Client;
   let second: Client;
+  let pool: Pool;
 
   const database = (client: Client) => ({
     query: async <T>(sql: string, parameters: readonly unknown[] = []) => ({
@@ -35,6 +39,7 @@ describe.skipIf(!adminUrl)('OM-28 sender lease (real PostgreSQL)', () => {
     target.pathname = `/${databaseName}`;
     first = new Client({ connectionString: target.toString() });
     second = new Client({ connectionString: target.toString() });
+    pool = new Pool({ connectionString: target.toString() });
     await Promise.all([first.connect(), second.connect()]);
     for (const id of ['0001_ops_foundation', '0002_error_operations', '0009_alert_delivery_outbox']) {
       const migration = opsMigrationManifest.find((entry) => entry.id === id)!;
@@ -59,10 +64,11 @@ describe.skipIf(!adminUrl)('OM-28 sender lease (real PostgreSQL)', () => {
     );
     const migration = opsMigrationManifest.find((entry) => entry.id === '0035_ops_alert_sender')!;
     await first.query(migration.sql);
+    await first.query("UPDATE alert_rules SET enabled = false WHERE id = '22222222-2222-4222-8222-222222222222'");
   }, 120_000);
 
   afterAll(async () => {
-    await Promise.all([first?.end(), second?.end()]);
+    await Promise.all([pool?.end(), first?.end(), second?.end()]);
     if (admin) {
       await admin.query(`DROP DATABASE IF EXISTS ${databaseName}`);
       await admin.end();
@@ -99,5 +105,69 @@ describe.skipIf(!adminUrl)('OM-28 sender lease (real PostgreSQL)', () => {
     expect(nextLease?.generation).toBe(winnerLease.generation + 1);
     if (nextLease)
       await nextStore.releaseLease({ lease: nextLease, releasedAt: new Date(now.getTime() + 2_000) });
+  });
+
+  it('rolls back partial fanout so a later scheduler pass enqueues every recipient', async () => {
+    const transitionId = '44444444-4444-4444-8444-444444444444';
+    const issueId = '55555555-5555-4555-8555-555555555555';
+    const occurrence = await first.query<{ occurredAt: Date }>(
+      `INSERT INTO error_issues
+        (id, fingerprint, title, error_code, source, severity, first_seen_at, last_seen_at, occurrence_count)
+       VALUES ($1, 'om28-fanout-retry', 'safe fixture', 'FANOUT_RETRY', 'database', 'critical', now(), now(), 1)
+       RETURNING first_seen_at AS "occurredAt"`,
+      [issueId]
+    );
+    await first.query(
+      `INSERT INTO error_issue_activity (id, issue_id, activity_type, occurred_at)
+       VALUES ($1, $2, 'created', $3)`,
+      [transitionId, issueId, occurrence.rows[0]!.occurredAt]
+    );
+    await first.query(
+      `INSERT INTO alert_rules
+        (id, rule_name, minimum_severity, notification_channel, destination_reference)
+       VALUES
+        ('66666666-6666-4666-8666-666666666661', 'om28-fanout-zalo', 'critical', 'zalo', 'fixture-zalo-recipient'),
+        ('66666666-6666-4666-8666-666666666662', 'om28-fanout-email', 'critical', 'email', 'oncall@example.invalid')`
+    );
+    await first.query(`
+      CREATE FUNCTION om28_fail_after_first_fanout() RETURNS trigger
+      LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.transition_id = '${transitionId}' AND EXISTS (
+          SELECT 1 FROM alert_deliveries WHERE transition_id = NEW.transition_id
+        ) THEN
+          RAISE EXCEPTION 'injected fanout failure';
+        END IF;
+        RETURN NEW;
+      END;
+      $$
+    `);
+    await first.query(`
+      CREATE TRIGGER om28_fail_after_first_fanout
+      BEFORE INSERT ON alert_deliveries
+      FOR EACH ROW EXECUTE FUNCTION om28_fail_after_first_fanout()
+    `);
+
+    const database = createPoolDatabase(pool as never);
+    const outbox = new PostgresAlertOutbox(database);
+    const scheduler = new PostgresAlertScheduler({ database, outbox });
+    await expect(scheduler.schedule(new Date())).rejects.toThrow('injected fanout failure');
+    const afterFailure = await first.query<{ count: string }>(
+      'SELECT count(*)::text AS count FROM alert_deliveries WHERE transition_id = $1',
+      [transitionId]
+    );
+    expect(afterFailure.rows[0]?.count).toBe('0');
+
+    await first.query('DROP TRIGGER om28_fail_after_first_fanout ON alert_deliveries');
+    await first.query('DROP FUNCTION om28_fail_after_first_fanout()');
+    await scheduler.schedule(new Date());
+    const recovered = await first.query<{ recipient_ref: string }>(
+      'SELECT recipient_ref FROM alert_deliveries WHERE transition_id = $1 ORDER BY recipient_ref',
+      [transitionId]
+    );
+    expect(recovered.rows.map((row) => row.recipient_ref)).toEqual([
+      'fixture-zalo-recipient',
+      'oncall@example.invalid'
+    ]);
   });
 });

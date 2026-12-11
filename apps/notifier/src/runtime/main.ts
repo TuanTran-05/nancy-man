@@ -7,6 +7,7 @@ import { getOpsPool } from '../../../../packages/db/src/client.js';
 import { FileSecretResolver } from '../../../api/src/runtime/fileSecretResolver.js';
 import { createPoolDatabase } from '../../../api/src/runtime/poolDatabase.js';
 import { readOpsRuntimeConfig } from '../../../api/src/runtime/runtimeConfig.js';
+import { createPostgresFlagReader } from '../../../api/src/broker/postgresFlagReader.js';
 import {
   createRuntimeTelemetry,
   startRuntimeTelemetryMaintenance
@@ -96,6 +97,7 @@ export async function startOpsNotifier(
     const database = createPoolDatabase(runtimePool);
     await database.query('SELECT 1');
     const deliveryStore = createPostgresAlertDeliveryStore(database);
+    const featureFlags = createPostgresFlagReader(database);
     const scheduler = new PostgresAlertScheduler({
       database,
       outbox: new PostgresAlertOutbox(database)
@@ -119,12 +121,12 @@ export async function startOpsNotifier(
       (async () => {
         throw new Error('NOTIFIER_PROVIDER_NOT_CONFIGURED');
       });
-    const senderEnabled = environment.OPS_ALERT_SENDER_PG === '1';
     const finished = (async () => {
       while (!stopping) {
         const now = new Date();
         await partitionScheduler.schedule(now);
         await scheduler.schedule(now);
+        const senderEnabled = (await featureFlags.read()).alert_sender_pg === true;
         if (senderEnabled && !senderAbort.signal.aborted) {
           await dispatchPending({
             store: deliveryStore,
