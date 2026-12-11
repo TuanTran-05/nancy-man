@@ -46,6 +46,7 @@ const SECRET = 'SECRET_SENTINEL';
 
 type Topology = {
   units: string[];
+  sockets?: string[];
   nginx: {
     vhosts: Array<{ name: string; file: string; serverNames: string[]; retiredFlag?: string }>;
     externalVhosts: Array<{ serverNames: string[] }>;
@@ -116,6 +117,7 @@ function makeRelease(
   for (const file of [
     'apps/api/dist/apps/api/src/runtime/main.js',
     'apps/notifier/dist/apps/notifier/src/runtime/main.js',
+    'apps/notifier/dist/apps/notifier/src/runtime/opsAlertVerifierMain.js',
     'apps/processor/dist/apps/processor/src/runtime/main.js',
     'apps/sql-worker/dist/apps/sql-worker/src/index.js',
     'apps/web/dist/server/web-entry.js',
@@ -126,7 +128,8 @@ function makeRelease(
     writeFileSync(join(release, file), `// ${file}\n`);
   }
   const units = new Set([...CORE_UNITS, ...(topo?.units ?? [])]);
-  for (const unit of units) {
+  const sockets = new Set(topo?.sockets ?? []);
+  for (const unit of [...units, ...sockets]) {
     mkdirSync(join(release, 'deploy/ops/systemd'), { recursive: true });
     writeFileSync(join(release, 'deploy/ops/systemd', unit), `[Unit]\nDescription=${unit} ${sha.slice(0, 4)}\n`);
   }
@@ -273,6 +276,25 @@ const read = (path: string) => readFileSync(path, 'utf8');
 const reloads = (calls: string) => calls.split('\n').filter((line) => line === 'nginx -s reload').length;
 
 describe('topology-driven activate-release', () => {
+  it('installs and starts socket-activated runtime units without directly starting their service', () => {
+    const socket = 'edutrack-ops-alert-verifier.socket';
+    const verifier = 'edutrack-ops-alert-verifier.service';
+    const directory = 'edutrack-ops-alert-verifier-directory.service';
+    const target = topology({
+      units: [...CORE_UNITS, verifier, directory],
+      sockets: [socket]
+    });
+    const s = setup({ previous: topology(), target });
+    const result = runActivate(s);
+
+    expect(result.status).toBe(0);
+    expect(result.calls).toContain(`enable --now ${socket}`);
+    expect(result.calls).not.toContain(`enable --now ${verifier}`);
+    expect(result.calls).not.toContain(`enable --now ${directory}`);
+    expect(read(join(s.root, 'installed/systemd', socket))).toContain('Description');
+    expect(read(join(s.root, 'installed/systemd', verifier))).toContain('Description');
+  });
+
   it('installs units declared by target topology and stops units only in current topology', () => {
     const withIngest = topology({ units: [...CORE_UNITS, INGEST_UNIT] });
     const forward = setup({ previous: topology(), target: withIngest });

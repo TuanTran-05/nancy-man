@@ -186,7 +186,7 @@ const expectedTrustRoot = [
   [
     '0035_ops_alert_sender',
     '0035_ops_alert_sender.sql',
-    'bdeff74d0ccd1e6dbf4d3d9f61a3154773ea254bc9d01da3fd6608198f482598'
+    '69b8e5513de8669e01eaef934cc11ec8b7b45978ac5125b3377f04abb42c9cda'
   ]
 ] as const;
 
@@ -280,9 +280,17 @@ describe('Ops migration manifest', () => {
   });
 
   it('adds transition attribution, durable sender leases, and a post-cutover alert watermark in 0035', () => {
-    const sender = opsMigrationManifest.find((migration) => migration.id === '0035_ops_alert_sender');
+    const sender = opsMigrationManifest.find(
+      (migration) => migration.id === '0035_ops_alert_sender'
+    );
     expect(sender?.sql).toContain('transition_id');
-    expect(sender?.sql).toContain('recipient_generation');
+    expect(sender?.sql).toContain('link_generation');
+    expect(sender?.sql).toContain('principal_ns');
+    expect(sender?.sql).toContain('principal_id');
+    expect(sender?.sql).toContain('link_generation');
+    expect(sender?.sql).toContain('CREATE TABLE IF NOT EXISTS alert_dispatch_transitions');
+    expect(sender?.sql).not.toContain('recipient_ref');
+    expect(sender?.sql).toContain("metadata ?| ARRAY['recipientReference', 'recipientCiphertext']");
     expect(sender?.sql).toContain('CREATE TABLE IF NOT EXISTS alert_sender_lease');
     expect(sender?.sql).toContain('CREATE TABLE IF NOT EXISTS alert_sender_watermark');
     expect(sender?.sql).toContain("'PRE_CUTOVER_UNVERIFIED'");

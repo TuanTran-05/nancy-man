@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import { scheduleIssueAlerts, type AlertIssue, type AlertRule } from './scheduleAlerts.js';
 import type { SafeAlert } from '../channels/safeAlert.js';
@@ -16,7 +16,6 @@ type RuleRow = {
   source: string | null;
   errorCode: string | null;
   channel: 'zalo' | 'email';
-  recipientReference: string;
 };
 
 function safeCode(value: string, fallback: string, maximumLength: number): string {
@@ -55,58 +54,62 @@ export class PostgresAlertOutbox {
             minimum_severity AS "minimumSeverity",
             source,
             error_code AS "errorCode",
-            notification_channel AS channel,
-            destination_reference AS "recipientReference"
+            notification_channel AS channel
           FROM alert_rules
           WHERE enabled = true
-        `,
+        `
       );
       const rules: AlertRule[] = rows.map((rule) => ({
         id: rule.id,
         minimumSeverity: rule.minimumSeverity,
         ...(rule.source ? { source: rule.source } : {}),
         ...(rule.errorCode ? { errorCode: rule.errorCode } : {}),
-        channel: rule.channel,
-        recipientReference: rule.recipientReference
+        channel: rule.channel
       }));
-      const deliveries = scheduleIssueAlerts({ ...input, rules });
-      for (const delivery of deliveries) {
-        const dedupKey =
-          delivery.kind === 'digest'
-            ? `${delivery.dedupKey}:${delivery.channel}:${delivery.recipientReference}`
-            : `${input.transitionId}:${delivery.dedupKey}:${delivery.recipientReference}`;
+      const plannedTransitions = scheduleIssueAlerts({ ...input, rules }).filter(
+        (planned) => planned.channel === 'zalo'
+      );
+      const grouped = new Map<string, typeof plannedTransitions>();
+      for (const planned of plannedTransitions) {
+        const groupKey = `${planned.kind}:${planned.deliverAt.toISOString()}`;
+        const group = grouped.get(groupKey) ?? [];
+        group.push(planned);
+        grouped.set(groupKey, group);
+      }
+      for (const transitions of grouped.values()) {
+        const transition = transitions[0];
+        if (!transition) continue;
+        const dedupKey = createHash('sha256')
+          .update(
+            `${input.transitionId}:${transition.kind}:${transition.deliverAt.toISOString()}:zalo`
+          )
+          .digest('hex');
         await database.query(
           `
-            INSERT INTO alert_deliveries (
+            INSERT INTO alert_dispatch_transitions (
               id,
+              transition_id,
               issue_id,
               alert_rule_id,
               delivery_kind,
               notification_channel,
-              transition_id,
-              recipient_ref,
-              recipient_generation,
-              route_key,
               dispatch_state,
               requested_at,
               metadata,
               dedup_key
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, 'pending', $9, $10::jsonb, $11)
+            ) VALUES ($1, $2, $3, $4, $5, 'zalo', 'pending', $6, $7::jsonb, $8)
             ON CONFLICT (dedup_key) DO NOTHING
           `,
           [
             randomUUID(),
-            input.issue.id,
-            delivery.ruleId,
-            delivery.kind,
-            delivery.channel,
             input.transitionId,
-            delivery.recipientReference,
-            delivery.channel,
-            delivery.deliverAt,
+            input.issue.id,
+            transition.ruleId,
+            transition.kind,
+            transition.deliverAt,
             JSON.stringify({
-              recipientReference: delivery.recipientReference,
-              alert: safeAlert(input.issue)
+              alert: safeAlert(input.issue),
+              matchedRuleIds: [...new Set(transitions.map((planned) => planned.ruleId))].sort()
             }),
             dedupKey
           ]

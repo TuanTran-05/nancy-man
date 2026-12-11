@@ -17,7 +17,6 @@ export type AlertRule = {
   source?: string;
   errorCode?: string;
   channel: 'zalo' | 'email';
-  recipientReference: string;
 };
 
 export type AlertIssue = {
@@ -47,7 +46,6 @@ export function scheduleIssueAlerts(input: {
 }): Array<{
   ruleId: string;
   channel: 'zalo' | 'email';
-  recipientReference: string;
   kind: DeliveryKind;
   deliverAt: Date;
   dedupKey: string;
@@ -63,7 +61,6 @@ export function scheduleIssueAlerts(input: {
       .map((rule) => ({
         ruleId: rule.id,
         channel: rule.channel,
-        recipientReference: rule.recipientReference,
         kind: alert.kind,
         deliverAt: alert.deliverAt,
         dedupKey: `${alert.dedupKey}:${rule.id}`

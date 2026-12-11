@@ -1,0 +1,16 @@
+[Unit]
+Description=EduTrack Ops Alert Recipient Verifier Socket
+Requires=edutrack-ops-sql-worker.service edutrack-ops-alert-verifier-directory.service
+After=edutrack-ops-sql-worker.service edutrack-ops-alert-verifier-directory.service
+PartOf=edutrack-ops-sql-worker.service
+
+[Socket]
+ListenStream=/run/edutrack-ops/alert-recipient-verifier.sock
+FileDescriptorName=alert-recipient-verifier
+SocketUser=edutrack-ops-alert-verifier
+SocketGroup=edutrack-ops-notifier
+SocketMode=0660
+Service=edutrack-ops-alert-verifier.service
+
+[Install]
+WantedBy=sockets.target

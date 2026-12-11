@@ -6,9 +6,12 @@
     "edutrack-ops-collector-failed@.service",
     "edutrack-ops-processor.service",
     "edutrack-ops-notifier.service",
+    "edutrack-ops-alert-verifier.service",
+    "edutrack-ops-alert-verifier-directory.service",
     "edutrack-ops-sql-worker.service",
     "edutrack-ops-migrate.service"
   ],
+  "sockets": ["edutrack-ops-alert-verifier.socket"],
   "nginx": {
     "vhosts": [
       {
