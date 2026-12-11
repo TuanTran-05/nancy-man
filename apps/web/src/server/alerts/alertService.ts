@@ -16,10 +16,42 @@ export interface AlertServiceDeps {
   senderMode?: 'legacy' | 'v2';
   now?: () => Date;
   sender?: (config: ZaloSendConfig, text: string) => Promise<{ messageId: string }>;
+  /** Raw `OPS_CONSOLE_URL`; defaults to the process environment. Only a valid vps URL is ever sent. */
+  consoleUrl?: string;
 }
 
 const COOLDOWN_MS = 30 * 60 * 1000;
 const retryDelayMs = (attempt: number) => 60_000 * 2 ** Math.max(0, Math.min(4, attempt - 1));
+
+const CONSOLE_HOST = 'vps.thienuy.edu.vn';
+const SSH_GUIDANCE =
+  'Nếu man không truy cập được: SSH vào VPS và chạy: sudo -u edutrack-ops-api edutrack-ops status';
+
+/** Only an https URL on exactly `vps.thienuy.edu.vn` (no credentials, port, query or fragment) is accepted. */
+function safeConsoleUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (
+    url.protocol !== 'https:' ||
+    url.hostname !== CONSOLE_HOST ||
+    url.username ||
+    url.password ||
+    url.port
+  )
+    return null;
+  return `${url.origin}${url.pathname}`;
+}
+
+/** SSH fallback (always) plus the vps console link when `OPS_CONSOLE_URL` is a valid one (OM-2B). */
+export function opsAccessGuidance(consoleUrl: string | undefined): string {
+  const link = safeConsoleUrl(consoleUrl);
+  return [...(link ? [`Console vps: ${link}`] : []), SSH_GUIDANCE].join('\n');
+}
 
 export interface FormatAlertInput {
   level: 'warning' | 'critical';
@@ -31,6 +63,8 @@ export interface FormatAlertInput {
   recoveredAt?: string | null;
   dedupeKey?: string;
   safeSummary?: string;
+  /** Raw `OPS_CONSOLE_URL` (validated by `opsAccessGuidance`). */
+  consoleUrl?: string;
 }
 
 export interface ParsedAlertDetails {
@@ -230,7 +264,15 @@ export function formatAlertText(input: FormatAlertInput): string {
   }
 
   lines.push('https://man.thienuy.edu.vn');
+  lines.push(opsAccessGuidance(input.consoleUrl));
   return lines.join('\n');
+}
+
+function collectorStoppedText(consoleUrl: string | undefined): string {
+  return [
+    'CRITICAL: ops-collector stopped; open https://man.thienuy.edu.vn',
+    opsAccessGuidance(consoleUrl)
+  ].join('\n');
 }
 
 export function createAlertService(deps: AlertServiceDeps) {
@@ -265,6 +307,7 @@ export function createAlertService(deps: AlertServiceDeps) {
     senderMode === 'v2'
       ? deps.store.completeDeliveryV2(id, lease, receiptId)
       : deps.store.completeDelivery(id, lease, receiptId);
+  const consoleUrl = deps.consoleUrl ?? process.env.OPS_CONSOLE_URL;
 
   function openOrUpdateIncident(input: CollectorTransition): Incident {
     if (input.incidentId) {
@@ -339,8 +382,9 @@ export function createAlertService(deps: AlertServiceDeps) {
         : undefined;
       const text =
         delivery.kind === 'collector_failed'
-          ? 'CRITICAL: ops-collector stopped; open https://man.thienuy.edu.vn'
+          ? collectorStoppedText(consoleUrl)
           : formatAlertText({
+              consoleUrl,
               level: incident?.level ?? 'critical',
               monitor: incident?.monitor ?? 'collector',
               occurrenceCount: incident?.occurrenceCount ?? delivery.attemptCount,
@@ -446,12 +490,13 @@ export async function sendCollectorFailureNotice(
   config: Omit<ZaloSendConfig, 'recipientId'> & {
     recipients: ZaloRecipientRecord[];
     recipientKey: Buffer;
+    consoleUrl?: string;
     store: Pick<OpsStore, 'checkCurrentRecipient' | 'isAlertSenderLeaseCurrent'>;
     lease: AlertSenderLease;
   },
   fetchImpl?: typeof fetch
 ): Promise<void> {
-  const text = 'CRITICAL: ops-collector stopped; open https://man.thienuy.edu.vn';
+  const text = collectorStoppedText(config.consoleUrl ?? process.env.OPS_CONSOLE_URL);
   let delivered = 0;
   for (const recipient of config.recipients) {
     try {

@@ -7,7 +7,11 @@ import { registerOpsCommand, runOpsCli } from './ops.js';
 function io() {
   const out: string[] = [];
   const err: string[] = [];
-  return { out, err, io: { stdout: (l: string) => out.push(l), stderr: (l: string) => err.push(l) } };
+  return {
+    out,
+    err,
+    io: { stdout: (l: string) => out.push(l), stderr: (l: string) => err.push(l) }
+  };
 }
 
 describe('runOpsCli', () => {
@@ -16,6 +20,14 @@ describe('runOpsCli', () => {
     expect(await runOpsCli(['nope'], c.io)).toBe(2);
     expect(c.err.join('\n')).toContain('unknown command');
     expect(await runOpsCli([], c.io)).toBe(2);
+  });
+
+  it('registers the OM-2B status command by default and lists it in the usage', async () => {
+    const c = io();
+    expect(await runOpsCli(['nope'], c.io)).toBe(2);
+    expect(c.err.join('\n')).toMatch(/usage: edutrack-ops <[^>]*\bstatus\b/u);
+    const help = io();
+    expect(await runOpsCli(['status', '--help'], help.io)).toBe(0);
   });
 
   it('dispatches registered commands with the remaining args (freeze status)', async () => {
@@ -79,13 +91,18 @@ describe('flags', () => {
       query: async () => {
         throw new Error('outside tx');
       },
-      transaction: async <T>(op: (db: { query: <R>(sql: string, p?: readonly unknown[]) => Promise<{ rows: R[] }> }) => Promise<T>) => {
+      transaction: async <T>(
+        op: (db: {
+          query: <R>(sql: string, p?: readonly unknown[]) => Promise<{ rows: R[] }>;
+        }) => Promise<T>
+      ) => {
         txCount += 1;
         const tx = txCount;
         return op({
           query: async <R>(sql: string, params: readonly unknown[] = []) => {
             calls.push({ tx, sql, params });
-            if (/UPDATE ops_feature_flags/u.test(sql)) return { rows: [{ key: 'workflow_write' }] as R[] };
+            if (/UPDATE ops_feature_flags/u.test(sql))
+              return { rows: [{ key: 'workflow_write' }] as R[] };
             return { rows: [] as R[] };
           }
         });
@@ -116,7 +133,8 @@ describe('flags', () => {
     const run = createFlagsCommand({
       store: createPostgresFlagStore({
         database: database as never,
-        auditLedger: (tx) => new PostgresOpsAuditLedger({ database: { transaction: (op) => op(tx as never) } })
+        auditLedger: (tx) =>
+          new PostgresOpsAuditLedger({ database: { transaction: (op) => op(tx as never) } })
       })
     });
     const c = io();

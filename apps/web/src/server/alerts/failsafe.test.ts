@@ -81,10 +81,11 @@ describe('collector failsafe', () => {
           status: 200
         });
       });
-      expect(messages).toEqual([
+      const fixed = [
         'CRITICAL: ops-collector stopped; open https://man.thienuy.edu.vn',
-        'CRITICAL: ops-collector stopped; open https://man.thienuy.edu.vn'
-      ]);
+        'Nếu man không truy cập được: SSH vào VPS và chạy: sudo -u edutrack-ops-api edutrack-ops status'
+      ].join('\n');
+      expect(messages).toEqual([fixed, fixed]);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

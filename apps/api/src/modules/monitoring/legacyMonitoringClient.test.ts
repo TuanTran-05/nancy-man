@@ -137,6 +137,24 @@ describe('LegacyMonitoringClient', () => {
       );
     });
 
+    it('getProtocolStats and getOverview sign v2 GETs and forward the abort signal', async () => {
+      const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+      const client = clientWith(calls);
+      const controller = new AbortController();
+      await client.getProtocolStats(opsUser, { signal: controller.signal });
+      await client.getOverview(opsUser, { signal: controller.signal });
+      expect(calls.map((call) => call.url)).toEqual([
+        'http://127.0.0.1:3101/internal/v1/monitoring/protocol-stats',
+        'http://127.0.0.1:3101/internal/v1/monitoring/overview'
+      ]);
+      for (const call of calls) {
+        expect(call.init?.signal).toBe(controller.signal);
+        expect(new Headers(call.init?.headers).get('x-ops-principal')).toBe(
+          `ops_user:${opsUser.userId}`
+        );
+      }
+    });
+
     it('covers every method with the right route and an ops_user principal', async () => {
       const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
       const client = clientWith(calls);

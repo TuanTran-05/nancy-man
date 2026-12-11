@@ -8,6 +8,7 @@ import {
 import type { OpsPrincipalRef } from '../../../../../packages/contracts/src/opsPrincipal.js';
 
 type Principal = { userId: string; role: LegacyMonitoringRole };
+type RequestOptions = { signal?: AbortSignal };
 type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
 function assertLoopbackBaseUrl(baseUrl: string): string {
@@ -148,8 +149,13 @@ export class MonitoringClientV2 {
     this.secret = input.secret;
   }
 
-  getOverview(p: OpsPrincipalRef): Promise<unknown> {
-    return this.request('/internal/v1/monitoring/overview', 'GET', undefined, p);
+  getOverview(p: OpsPrincipalRef, options: RequestOptions = {}): Promise<unknown> {
+    return this.request('/internal/v1/monitoring/overview', 'GET', undefined, p, [], options);
+  }
+
+  /** OM-2B: per day/route/version call counts (`status --protocol`, OM-54 gate). */
+  getProtocolStats(p: OpsPrincipalRef, options: RequestOptions = {}): Promise<unknown> {
+    return this.request('/internal/v1/monitoring/protocol-stats', 'GET', undefined, p, [], options);
   }
 
   getInfrastructureHistory(
@@ -212,7 +218,8 @@ export class MonitoringClientV2 {
     method: 'GET' | 'POST',
     payload: Record<string, unknown> | undefined,
     principal: OpsPrincipalRef,
-    acceptedErrorStatuses: readonly number[] = []
+    acceptedErrorStatuses: readonly number[] = [],
+    options: RequestOptions = {}
   ): Promise<unknown> {
     const id = principal.kind === 'platform_staff' ? principal.authUid : principal.userId;
     const namespaced = `${principal.kind}:${id}`;
@@ -235,6 +242,7 @@ export class MonitoringClientV2 {
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
       ...(payload === undefined ? {} : { body: rawBody }),
+      ...(options.signal ? { signal: options.signal } : {}),
       headers: {
         accept: 'application/json',
         ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }),
