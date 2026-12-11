@@ -87,3 +87,22 @@ export type LogQueryPage = {
   partial: boolean;
   reason: 'limit' | 'timeout' | 'source-unavailable' | null;
 };
+
+/** A source-scoped cursor delivered as the SSE id for reconnecting a live tail. */
+export type LogTailQuery = { sourceId: SourceId; after?: string };
+
+export type LogTailEvent =
+  | { type: 'log'; record: LogRecord; cursor: string }
+  | { type: 'gap'; gap: LogGap; cursor: string };
+
+export type LogTailPage = { events: readonly LogTailEvent[]; nextCursor: string | null };
+
+/** Events emitted by GET /logs/tail. Control reasons contain only stable safe codes. */
+export type LogStreamEvent =
+  | LogTailEvent
+  | {
+      type: 'control';
+      code: 'opened' | 'session-ended' | 'stream-expired' | 'upstream-unavailable';
+      reason?: string;
+      cursor?: string;
+    };

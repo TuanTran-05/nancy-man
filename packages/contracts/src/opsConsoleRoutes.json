@@ -60,6 +60,22 @@
     "mutation": true
   },
   {
+    "method": "POST",
+    "pattern": "^logs/query$",
+    "suffix": "logs/query",
+    "mutation": false,
+    "maxBodyBytes": 65536,
+    "stream": false
+  },
+  {
+    "method": "GET",
+    "pattern": "^logs/tail$",
+    "suffix": "logs/tail",
+    "mutation": false,
+    "maxBodyBytes": 65536,
+    "stream": true
+  },
+  {
     "method": "GET",
     "pattern": "^zalo/link$",
     "suffix": "zalo/link",

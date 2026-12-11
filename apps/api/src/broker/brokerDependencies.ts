@@ -5,7 +5,13 @@ import type { OpsPrincipalRef } from '../../../../packages/contracts/src/opsPrin
 import type { WriteAdmission } from '../runtime/freezeGate.js';
 import type { RealtimeBrowserMetricsFilters } from '../modules/monitoring/realtimeBrowserMetrics.js';
 import type { IssueInboxFilter } from '../modules/issues/postgresIssueInbox.js';
-import type { BrokerAuthorizer } from './platformAuthorizer.js';
+import type {
+  LogQuery,
+  LogQueryPage,
+  LogTailPage
+} from '../../../../packages/contracts/src/opsLogs.js';
+import type { querySourceLogs } from '../logagent/reader.js';
+import type { BrokerAuthorizer, BrokerSessionRecheck } from './platformAuthorizer.js';
 
 /** Reads ops_feature_flags; every key of the §F catalogue is present (missing rows read as false). */
 export type FlagReader = { read(): Promise<Record<string, boolean>> };
@@ -21,7 +27,11 @@ export type BrokerIssuesService = {
 
 export type IssueStatus = 'acknowledged' | 'investigating' | 'resolved' | 'ignored';
 export type BrokerWorkflowService = {
-  transition(input: { issueId: string; status: IssueStatus; actor: OpsPrincipalRef }): Promise<boolean>;
+  transition(input: {
+    issueId: string;
+    status: IssueStatus;
+    actor: OpsPrincipalRef;
+  }): Promise<boolean>;
   assign(input: {
     issueId: string;
     actor: OpsPrincipalRef;
@@ -32,7 +42,10 @@ export type BrokerWorkflowService = {
 
 export type BrokerMonitoringService = {
   getOverview(principal: OpsPrincipalRef): Promise<unknown>;
-  getInfrastructureHistory(principal: OpsPrincipalRef, range: '1h' | '24h' | '7d'): Promise<unknown>;
+  getInfrastructureHistory(
+    principal: OpsPrincipalRef,
+    range: '1h' | '24h' | '7d'
+  ): Promise<unknown>;
   acknowledgeIncident(
     principal: OpsPrincipalRef,
     input: { incidentId: string; note: string }
@@ -54,8 +67,20 @@ export type BrokerIdentityStore = {
   upsert(authUid: string, displayName: string | null): Promise<void>;
 };
 
+export type BrokerLogQueryService = {
+  queryIndexed(query: LogQuery, signal: AbortSignal): Promise<LogQueryPage>;
+  queryTail(input: { sourceId: string; after?: string }, signal: AbortSignal): Promise<LogTailPage>;
+  querySource: typeof querySourceLogs;
+  resolveIssue(
+    issueId: string,
+    signal: AbortSignal
+  ): Promise<{ occurredAt: string; requestId?: string } | null>;
+};
+
 export type BrokerDependencies = {
   authorize: BrokerAuthorizer;
+  recheckSession?: BrokerSessionRecheck;
+  logQueries?: BrokerLogQueryService;
   flags: FlagReader;
   issues: BrokerIssuesService;
   workflow: BrokerWorkflowService;
