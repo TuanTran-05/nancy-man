@@ -99,6 +99,22 @@ describe('man.thienuy.edu.vn canonical dual-plane vhost', () => {
     expect(config).not.toMatch(/^\s*ssl_(?:protocols|session_timeout)\b/mu);
   });
 
+  it('writes the shared privacy-safe ops_safe log and overrides client request ids (OM-23)', () => {
+    const config = readFileSync(configPath, 'utf8');
+
+    // The format itself is defined once per host by the Platform include
+    // deploy/vps/ops-safe-log.conf (OM-05 manifest); this vhost only names it.
+    expect(config).not.toMatch(/^\s*(?:log_format|map)\s/mu);
+    const apiServer = config.slice(config.indexOf('listen 443'));
+    expect(apiServer).toMatch(
+      /^\s*access_log \/var\/log\/nginx\/edutrack-ops-safe\.log ops_safe;$/mu
+    );
+    expect(config).not.toMatch(/proxy_set_header X-Request-Id \$request_id;/u);
+    const proxied = config.match(/proxy_pass http:\/\/127\.0\.0\.1:310[01];/gu) ?? [];
+    const overrides = config.match(/proxy_set_header X-Request-Id REQ_\$request_id;/gu) ?? [];
+    expect(overrides.length).toBe(proxied.length);
+  });
+
   it('forwards each route namespace to only its designated loopback plane and canonicalizes HTTP redirects', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'ops-nginx-vhost-'));
     const httpPort = await freePort();
@@ -116,11 +132,12 @@ describe('man.thienuy.edu.vn canonical dual-plane vhost', () => {
       .replace(/ssl_certificate_key .+;/u, `ssl_certificate_key ${join(directory, 'key.pem')};`)
       .replace(/^\s*include \/etc\/letsencrypt\/options-ssl-nginx\.conf;\n/mu, '')
       .replace(/^\s*ssl_dhparam \/etc\/letsencrypt\/ssl-dhparams\.pem;\n/mu, '')
+      .replaceAll('/var/log/nginx/edutrack-ops-safe.log', join(directory, 'ops-safe.log'))
       .replaceAll('127.0.0.1:3100', `127.0.0.1:${apiPort}`)
       .replaceAll('127.0.0.1:3101', `127.0.0.1:${webPort}`);
     writeFileSync(
       join(directory, 'nginx.conf'),
-      `pid ${join(directory, 'nginx.pid')};\nerror_log ${join(directory, 'error.log')} notice;\nevents {}\nhttp {\naccess_log ${join(directory, 'access.log')};\n${source}\n}\n`
+      `pid ${join(directory, 'nginx.pid')};\nerror_log ${join(directory, 'error.log')} notice;\nevents {}\nhttp {\nlog_format ops_safe '-';\naccess_log ${join(directory, 'access.log')};\n${source}\n}\n`
     );
     execFileSync(
       'openssl',
@@ -177,7 +194,7 @@ describe('man.thienuy.edu.vn canonical dual-plane vhost', () => {
         expect(response.status, path).toBe(200);
         const body = JSON.parse(response.text) as Record<string, unknown>;
         expect(body).toMatchObject({ plane, path, forwardedProto: 'https' });
-        expect(body.requestId).toEqual(expect.any(String));
+        expect(body.requestId).toMatch(/^REQ_[0-9a-f]{32}$/u);
       }
 
       for (const path of ['/api/session', '/api/overview', '/api/unknown']) {
