@@ -110,6 +110,51 @@ describe('canonical Ops systemd assets', () => {
     expect(deploy).toContain('request_as_api inventory.read');
   });
 
+  it('defines an unprivileged host log writer: journal/adm groups only, private state, loopback ingest, no capabilities', async () => {
+    const writer = await readFile(
+      new URL('edutrack-ops-logagent-writer.service', systemdDirectory),
+      'utf8'
+    );
+
+    expect(setting(writer, 'User')).toEqual(['edutrack-ops-logagent']);
+    expect(setting(writer, 'Group')).toEqual(['edutrack-ops-logagent']);
+    expect(setting(writer, 'SupplementaryGroups')).toEqual(['adm systemd-journal']);
+    expect(setting(writer, 'ExecStart')).toEqual([
+      '/usr/bin/node /srv/edutrack-ops/current/apps/api/dist/apps/api/src/logagent/writer.js'
+    ]);
+    expect(setting(writer, 'StateDirectory')).toEqual(['edutrack-ops-logagent']);
+    expect(setting(writer, 'StateDirectoryMode')).toEqual(['0700']);
+    expect(setting(writer, 'ConditionPathExists')).toEqual([
+      '/etc/edutrack-ops/logagent/sources.json'
+    ]);
+    expect(setting(writer, 'LoadCredential')).toEqual([
+      'ops-log-writer-hmac:/etc/edutrack-ops/credentials/ops-log-writer-hmac'
+    ]);
+    expect(setting(writer, 'Environment')).toEqual([
+      'OPS_LOG_SOURCE_MANIFEST=/etc/edutrack-ops/logagent/sources.json',
+      'OPS_LOG_INGEST_URL=http://127.0.0.1:3102'
+    ]);
+    for (const [key, value] of [
+      ['NoNewPrivileges', 'true'],
+      ['ProtectSystem', 'strict'],
+      ['ProtectHome', 'true'],
+      ['PrivateTmp', 'true'],
+      ['RestrictAddressFamilies', 'AF_UNIX AF_INET AF_INET6'],
+      ['CapabilityBoundingSet', ''],
+      ['UMask', '0077']
+    ] as const) {
+      expect(setting(writer, key), key).toEqual([value]);
+    }
+    // read-only host: nothing but the state directory is writable, no secrets/env of other services
+    expect(setting(writer, 'ReadWritePaths')).toEqual([]);
+    expect(writer).not.toMatch(/api\.env|database-url|sql-worker|\/run\/edutrack-ops\b/u);
+    // not auto-enabled by the release topology: it needs host provisioning first
+    const topology = JSON.parse(
+      await readFile(new URL('../release-topology.json', import.meta.url), 'utf8')
+    ) as { units: string[] };
+    expect(topology.units).not.toContain('edutrack-ops-logagent-writer.service');
+  });
+
   it('defines a private config agent with an API-only socket boundary', async () => {
     const agent = await readFile(new URL('ops-config-agent.service', systemdDirectory), 'utf8');
     const api = await unit('api');
@@ -218,7 +263,9 @@ describe('canonical Ops systemd assets', () => {
       environment
         .split('\n')
         .filter((line) => line && !line.startsWith('#'))
-        .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)] as const)
+        .map(
+          (line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)] as const
+        )
     );
     expect(values.get('OPS_INGEST_PORT')).toBe('3102');
     expect(values.get('OPS_BROKER_PORT')).toBe('3103');

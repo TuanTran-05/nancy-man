@@ -10,6 +10,12 @@ import {
   type LogSegment
 } from '../../../../../packages/contracts/src/opsLogs.js';
 import { type NonceStore, verifyServerIngestRequest } from '../ingest/hmac.js';
+import {
+  HAS_CONTROL_CHARS,
+  redactLogMessage,
+  stripLogControlChars,
+  type LogRedactionPolicy
+} from '../../logagent/redact.js';
 import type { LogQuota } from './logQuota.js';
 import {
   LogBatchRejection,
@@ -20,59 +26,10 @@ export const LOG_BATCH_PATH = '/internal/v1/logs/batch';
 export const LOG_WRITER_KEY_ID = 'ops-log-writer-v1';
 const MAX_MESSAGE_CHARS = 8192;
 
-export type LogRedactionPolicy = 'standard' | 'strict';
 /** Sources the receiver accepts, with the redaction policy applied to each one. */
 export type LogSourceAllowlist = ReadonlyMap<string, { redaction: LogRedactionPolicy }>;
 
-const REDACTED = '[REDACTED]';
-const SECRET_WORDS =
-  'password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|cookie|session(?:[_-]?id)?|csrf|signature';
-// Key names match as a prefix/suffix family (access_token, client_secret, db_password, x-api-key...).
-// Matched in two steps (whole key run, then this test) so no regex has nested quantifiers: a long
-// token-like message must not be able to stall the receiver (ReDoS).
-const SECRET_KEY_TEST = new RegExp(SECRET_WORDS, 'iu');
-/** NUL and other C0 controls (except tab, LF, CR) plus DEL: PostgreSQL rejects 0x00 in text. */
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/gu;
-// eslint-disable-next-line no-control-regex
-const HAS_CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/u;
-
-/** Removes control characters; runs before redaction so a NUL cannot split a keyword. */
-export function stripLogControlChars(message: string): string {
-  return message.replace(CONTROL_CHARS, '');
-}
-
-/**
- * Receiver-side redaction applied before anything is stored, even when the writer already filtered:
- * a schema-valid record may still carry credentials. `strict` additionally masks e-mail addresses.
- * Control characters are removed first (a NUL would otherwise make PostgreSQL reject the segment
- * forever and block the source).
- */
-export function redactLogMessage(message: string, policy: LogRedactionPolicy): string {
-  let out = stripLogControlChars(message);
-  out = out.replace(
-    /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu,
-    REDACTED
-  );
-  out = out.replace(/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/gu, REDACTED);
-  // Header-style credentials: the whole value up to end of line, whatever the scheme or separators.
-  out = out.replace(
-    /\b((?:Proxy-)?Authorization|Set-Cookie|Cookie)(\s*[=:]\s*)[^\r\n]*/giu,
-    `$1$2${REDACTED}`
-  );
-  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, `$1 ${REDACTED}`);
-  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/giu, `$1${REDACTED}@`);
-  // key=value, key: value and JSON/quoted forms ("key":"value", 'key': 'value'), escaped quotes included.
-  out = out.replace(
-    /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]+)(["']?\s*[=:]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s&;,"']+)/gu,
-    (match: string, key: string, separator: string) =>
-      SECRET_KEY_TEST.test(key) ? `${key}${separator}${REDACTED}` : match
-  );
-  if (policy === 'strict') {
-    out = out.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu, REDACTED);
-  }
-  return out;
-}
+export { redactLogMessage, stripLogControlChars, type LogRedactionPolicy };
 
 const hex64 = z.string().regex(/^[0-9a-f]{64}$/u);
 const isoUtc = z

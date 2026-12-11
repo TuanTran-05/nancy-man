@@ -340,7 +340,10 @@ describe('redactLogMessage', () => {
     ['Authorization: Digest username="u", response="abc123SECRET"', 'abc123SECRET'],
     ['authorization=Token abc123SECRET', 'abc123SECRET'],
     ['X-Api-Key: abc123SECRET', 'abc123SECRET'],
-    ['db_password=abc123SECRET&x=1', 'abc123SECRET']
+    ['db_password=abc123SECRET&x=1', 'abc123SECRET'],
+    // double-stringified JSON (OM-21B review r1 observation, closed in OM-22 with the shared redactor)
+    ['{\\"password\\":\\"abc123SECRET\\",\\"ok\\":1}', 'abc123SECRET'],
+    ['{\\"access_token\\":\\"abc123SECRET\\"}', 'abc123SECRET']
   ])('removes the secret from %j', (message, secret) => {
     const out = redactLogMessage(message, 'standard');
     expect(out).not.toContain(secret);
@@ -359,6 +362,45 @@ describe('redactLogMessage', () => {
     const started = Date.now();
     for (const message of hostile) redactLogMessage(message, 'strict');
     expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it.each([
+    ['GET /receipt/RCPTTOKEN111 HTTP/1.1', 'RCPTTOKEN111'],
+    ['GET /api/v1/receipt-public/RCPTTOKEN222/docx', 'RCPTTOKEN222'],
+    ['GET /result/RESTOKEN333', 'RESTOKEN333'],
+    [
+      'open() failed "/var/www/receipt/RCPTTOKEN444" request: "GET /receipt/RCPTTOKEN444"',
+      'RCPTTOKEN444'
+    ],
+    ["DETAIL:  parameters: $1 = 'SECRETBIND', $2 = 'x'", 'SECRETBIND'],
+    ["STATEMENT:  INSERT INTO t VALUES ('SECRETLIT')", 'SECRETLIT'],
+    ['DETAIL:  Key (email)=(a@b.com) already exists.', 'a@b.com'],
+    ['DETAIL:  Failing row contains (1, SECRETROW).', 'SECRETROW'],
+    ['retry with token tok4Bare99xyz now', 'tok4Bare99xyz'],
+    ['password hunter2abc rejected', 'hunter2abc']
+  ])('F1 (standard policy) removes %j', (message, secret) => {
+    expect(redactLogMessage(message, 'standard')).not.toContain(secret);
+  });
+
+  it.each([
+    ['GET /lookup?name=Nguyen Van A&phone=0987654321', ['Nguyen Van A', '0987654321']],
+    ['call +84 912 345 678 or 0987.654.321', ['912 345 678', '0987.654.321']],
+    ['user a.b@example.com failed', ['a.b@example.com']]
+  ])('F1 (strict policy) masks PII in %j', (message, secrets) => {
+    const out = redactLogMessage(message, 'strict');
+    for (const secret of secrets) expect(out).not.toContain(secret);
+  });
+
+  it('F1 keeps ordinary text, hostnames and short numbers readable', () => {
+    for (const text of [
+      'upstream timed out (110) while reading response',
+      'hostname=web1 unit name check ok',
+      'token expired for request',
+      'GET /resultado/list 200 12ms',
+      'pid 12345 exited with code 0'
+    ]) {
+      expect(redactLogMessage(text, 'strict')).toBe(text);
+    }
   });
 
   it('leaves ordinary messages untouched and masks e-mail addresses only under the strict policy', () => {
