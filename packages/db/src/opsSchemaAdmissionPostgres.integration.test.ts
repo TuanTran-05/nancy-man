@@ -35,7 +35,8 @@ const JOB_ROLE = 'ops_partition_job';
 const migrationIds = [
   '0030_ops_schema_admission',
   '0031_ops_error_daily_expand',
-  '0032_ops_error_daily_dependencies'
+  '0032_ops_error_daily_dependencies',
+  '0033_ops_error_backfill_checkpoint'
 ];
 
 describe.skipIf(!adminUrl)('OM-27a schema admission and daily partitions (real PostgreSQL)', () => {
