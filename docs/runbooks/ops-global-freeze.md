@@ -18,6 +18,8 @@ edutrack-ops freeze status
 
 The freeze blocks mutable Ops workflows, including Zalo link creation and link completion. It leaves reads available, keeps exact ingest and release metadata producer routes available, and does not stop the outbound alert sender. The webhook returns a safe HTTP 200 while frozen so Zalo does not retry a link event indefinitely.
 
+Config Agent and SQL worker check their open reservation through the Ops API's authenticated Unix verifier sockets under `/run/edutrack-ops-api/`. The API uses its existing database pool and each worker's existing HMAC key; no worker receives a database or freeze-write credential. A missing, closed, unreadable, or timed-out reservation is denied before a worker side effect. The query uses `ops_privileged_reservations` from migration `0029`; if that relation is absent in an environment, keep mutations unavailable and hand the schema gap to OM-37 rather than creating a parallel table here.
+
 ## Roll back and verify
 
 Use the normal release activation command only after the freeze is on and drained. Activation verifies the active release floor, the external `/etc/nginx/edutrack-freeze.d/*.conf` include, and effective Nginx configuration before each reload. It verifies again after reload.

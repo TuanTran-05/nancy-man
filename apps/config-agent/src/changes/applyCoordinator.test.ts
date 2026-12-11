@@ -54,6 +54,7 @@ function dependencies(overrides: Partial<ApplyCoordinatorDependencies> = {}) {
     restoreSnapshot: async () => calls.push('restore'),
     persistEvent: async (event) => calls.push(event.state),
     onRollbackFailed: async () => calls.push('blocked'),
+    verifyReservation: async () => 'allowed',
     ...overrides
   };
   return { deps, calls };
@@ -131,5 +132,40 @@ describe('config-agent apply coordinator', () => {
     ).resolves.toMatchObject({ state: 'ROLLED_BACK', outcome: 'rolled_back' });
     expect(calls).not.toContain('restore');
     expect(calls).toContain('ROLLING_BACK');
+  });
+
+  test('fails closed before snapshot or config writes when the reservation is unavailable', async () => {
+    const { deps, calls } = dependencies({
+      verifyReservation: async () => 'unavailable'
+    });
+    await expect(
+      createApplyCoordinator(deps).apply({
+        changeId: staged.changeId,
+        runId: 'RUN_APPLY_FENCED',
+        changeDigest: staged.changeDigest
+      })
+    ).rejects.toMatchObject({ code: 'APPLY_PRECONDITION_FAILED' });
+
+    expect(calls).not.toContain('snapshot');
+    expect(calls).not.toContain('write');
+    expect(calls).not.toContain('action');
+  });
+
+  test('checks the same reservation before rollback side effects', async () => {
+    const decisions = ['allowed', 'allowed', 'allowed', 'allowed', 'allowed', 'denied'] as const;
+    let index = 0;
+    const { deps, calls } = dependencies({
+      verifyReservation: async () => decisions[index++] ?? 'unavailable',
+      runHealth: async () => ({ passed: false, reasonCode: 'READINESS_FAILED' })
+    });
+
+    const result = await createApplyCoordinator(deps).apply({
+      changeId: staged.changeId,
+      runId: 'RUN_APPLY_ROLLBACK_FENCED',
+      changeDigest: staged.changeDigest
+    });
+
+    expect(result).toMatchObject({ state: 'ROLLBACK_FAILED', outcome: 'rollback_failed' });
+    expect(calls).not.toContain('restore');
   });
 });

@@ -9,12 +9,13 @@ StartLimitBurst=5
 Type=simple
 User=edutrack-config-agent
 Group=edutrack-config-api
-SupplementaryGroups=edutrack-config-agent edutrack-ops deploy
+SupplementaryGroups=edutrack-config-agent edutrack-ops edutrack-ops-api deploy
 WorkingDirectory=/srv/edutrack-ops/config-agent/current
 EnvironmentFile=/etc/edutrack-ops/config-agent.env
 Environment=OPS_CONFIG_AGENT_SOCKET_PATH=/run/edutrack-config-agent/agent.sock
 Environment=OPS_CONFIG_AGENT_SOCKET_MODE=0660
 Environment=OPS_CONFIG_AGENT_SOCKET_GROUP=edutrack-config-api
+Environment=OPS_CONFIG_AGENT_FREEZE_VERIFIER_SOCKET_PATH=/run/edutrack-ops-api/config-agent-freeze.sock
 Environment=OPS_CONFIG_AGENT_PROTOCOL_KEY_PATH=%d/config-agent-protocol-hmac
 Environment=OPS_CONFIG_AGENT_PROTOCOL_KEY_ID=config-agent-2026-08-31
 Environment=OPS_CONFIG_AGENT_FINGERPRINT_KEY_PATH=%d/config-agent-fingerprint-hmac
