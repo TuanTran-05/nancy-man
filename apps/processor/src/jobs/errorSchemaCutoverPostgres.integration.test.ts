@@ -14,6 +14,7 @@ import {
   createPostgresAlertDeliveryStore,
   dispatchPending
 } from '../../../notifier/src/outbox/dispatchPending.js';
+import type { OpsAlertRecipientVerifier } from '../../../notifier/src/outbox/opsAlertRecipientVerifier.js';
 import type { SafeAlert } from '../../../notifier/src/channels/safeAlert.js';
 import { PostgresIssueRepository } from '../issues/postgresIssueRepository.js';
 import { PostgresProcessorQueue } from '../queue/postgresProcessorQueue.js';
@@ -156,16 +157,16 @@ describe.skipIf(!adminUrl)('OM-27d error schema cutover fence (real PostgreSQL)'
       await query(
         `INSERT INTO alert_deliveries
           (id, issue_id, alert_rule_id, delivery_kind, notification_channel, dedup_key,
-           requested_at, metadata, transition_id, recipient_ref, recipient_generation, route_key,
+           requested_at, metadata, transition_id, principal_ns, principal_id, link_generation, route_key,
            dispatch_state)
-         VALUES ($1, $2, $3, 'new', 'zalo', $4, $5, $6::jsonb, $7, $8, 7, 'zalo', 'pending')`,
+         VALUES ($1, $2, $3, 'new', 'zalo', $4, $5, $6::jsonb, $7, 'platform_staff', $8, 7, 'zalo', 'pending')`,
         [
           randomUUID(),
           senderIssueId,
           senderRuleId,
           `om27d-s-${recipientReference}`,
           senderNow,
-          JSON.stringify({ recipientReference, alert }),
+          JSON.stringify({ alert }),
           `om27d-transition-${recipientReference}`,
           recipientReference
         ]
@@ -174,9 +175,19 @@ describe.skipIf(!adminUrl)('OM-27d error schema cutover fence (real PostgreSQL)'
     const senderStore = createPostgresAlertDeliveryStore(database);
     const recipientChecks: string[] = [];
     const sentRecipients: string[] = [];
-    const recipientVerifierStub = async (recipientId: string, generation: number) => {
-      recipientChecks.push(`${recipientId}:${generation}`);
-      return 'allowed' as const;
+    const recipientVerifierStub: OpsAlertRecipientVerifier = {
+      listCurrentAdminRecipients: async () => ({
+        status: 'available',
+        recipients: ['ambiguous-ref', 'receipt-ref'].map((principalId) => ({
+          principalNs: 'platform_staff',
+          principalId,
+          linkGeneration: 7
+        }))
+      }),
+      authorizeForSend: async ({ principalId, linkGeneration }) => {
+        recipientChecks.push(`${principalId}:${linkGeneration}`);
+        return { status: 'allowed', recipientReference: principalId };
+      }
     };
     const providerStub = async (_message: SafeAlert, recipient: string) => {
       sentRecipients.push(recipient);
@@ -186,7 +197,7 @@ describe.skipIf(!adminUrl)('OM-27d error schema cutover fence (real PostgreSQL)'
     const dispatch = () =>
       dispatchPending({
         store: senderStore,
-        recipientCheck: recipientVerifierStub,
+        verifier: recipientVerifierStub,
         send: providerStub,
         now: new Date(),
         signal: new AbortController().signal,
@@ -199,8 +210,8 @@ describe.skipIf(!adminUrl)('OM-27d error schema cutover fence (real PostgreSQL)'
         provider_message_id: string | null;
         failure_code: string | null;
       }>(
-        `SELECT recipient_ref, dispatch_state, provider_message_id, failure_code
-         FROM alert_deliveries WHERE issue_id = $1 ORDER BY recipient_ref`,
+        `SELECT principal_id AS recipient_ref, dispatch_state, provider_message_id, failure_code
+         FROM alert_deliveries WHERE issue_id = $1 ORDER BY principal_id`,
         [senderIssueId]
       );
     const expectedSenderOutcomes = [

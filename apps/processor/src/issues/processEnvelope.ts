@@ -64,6 +64,14 @@ type SignedIdentity = {
   sessionHash: string;
 };
 
+export type ProcessorSymbolicator = {
+  symbolicate: (input: {
+    serviceName: string;
+    release: string;
+    stack?: string;
+  }) => Promise<{ status: SymbolicationStatus; stackFrames: string[] }>;
+};
+
 export async function processEnvelopeInTransaction(
   input: {
     receivedAt: Date;
@@ -72,13 +80,7 @@ export async function processEnvelopeInTransaction(
     ingestClientId?: string;
   },
   transaction: IssueProcessorOperations,
-  sourceMaps?: {
-    symbolicate: (input: {
-      serviceName: string;
-      release: string;
-      stack?: string;
-    }) => Promise<{ status: SymbolicationStatus; stackFrames: string[] }>;
-  }
+  sourceMaps?: ProcessorSymbolicator
 ): Promise<{
   issueId: string;
   fingerprint: string;
@@ -172,13 +174,7 @@ export async function processEnvelope(
     ingestClientId?: string;
   },
   repository: IssueProcessorRepository,
-  sourceMaps?: {
-    symbolicate: (input: {
-      serviceName: string;
-      release: string;
-      stack?: string;
-    }) => Promise<{ stackFrames: string[] }>;
-  }
+  sourceMaps?: ProcessorSymbolicator
 ): Promise<{
   issueId: string;
   fingerprint: string;

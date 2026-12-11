@@ -499,8 +499,8 @@ export function createPostgresAlertDeliveryStore(database: QueryDatabase): Alert
         `
           UPDATE alert_deliveries AS delivery
           SET dispatch_state = CASE WHEN attempt_count < 5 THEN 'retryable' ELSE 'quarantined' END,
-              requested_at = $4,
-              failed_at = CASE WHEN attempt_count < 5 THEN NULL ELSE $3 END,
+              requested_at = $4::timestamptz,
+              failed_at = CASE WHEN attempt_count < 5 THEN NULL ELSE $3::timestamptz END,
               failure_code = CASE WHEN attempt_count < 5 THEN 'PROVIDER_REJECTED' ELSE 'RETRY_LIMIT_REACHED' END,
               dispatch_lease_token = NULL, dispatch_lease_generation = NULL
           WHERE delivery.id = $1 AND delivery.dispatch_state = 'in_flight'
@@ -517,7 +517,8 @@ export function createPostgresAlertDeliveryStore(database: QueryDatabase): Alert
         `
           UPDATE alert_deliveries
           SET dispatch_state = CASE WHEN attempt_count < 5 THEN 'retryable' ELSE 'quarantined' END,
-              requested_at = $4, failed_at = CASE WHEN attempt_count < 5 THEN NULL ELSE $3 END,
+              requested_at = $4::timestamptz,
+              failed_at = CASE WHEN attempt_count < 5 THEN NULL ELSE $3::timestamptz END,
               failure_code = $5, dispatch_lease_token = NULL, dispatch_lease_generation = NULL
           WHERE id = $1 AND dispatch_state IN ('authorizing', 'in_flight')
             AND dispatch_lease_generation = $2 AND dispatch_lease_token = $6::uuid

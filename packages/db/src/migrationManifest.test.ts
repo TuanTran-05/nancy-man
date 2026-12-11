@@ -274,7 +274,11 @@ describe('Ops migration manifest', () => {
     const links = dependencies;
     expect(links).toContain('CREATE TABLE IF NOT EXISTS log_issue_links');
     expect(links).toContain('REFERENCES error_issues(id)');
-    const linksCode = links.replace(/--.*$/gmu, '');
+    const linksStart = links.indexOf('CREATE TABLE IF NOT EXISTS log_issue_links');
+    const retentionStart = links.indexOf('ALTER TABLE error_issues', linksStart);
+    expect(linksStart).toBeGreaterThanOrEqual(0);
+    expect(retentionStart).toBeGreaterThan(linksStart);
+    const linksCode = links.slice(linksStart, retentionStart).replace(/--.*$/gmu, '');
     expect(linksCode).not.toMatch(/\bDROP\b|\bTRIGGER\b/iu);
     expect(linksCode).not.toMatch(/\bmessage\b/iu); // the relation row never stores log text
   });

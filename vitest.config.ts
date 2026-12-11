@@ -8,6 +8,8 @@ export default defineConfig({
       'apps/sql-worker/src/security/databaseExplorerPostgres.integration.test.ts',
       'apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts',
       'apps/api/src/modules/logs/logBatchPostgres.integration.test.ts',
+      'apps/processor/src/issues/postgresLogIssueLinks.postgres.test.ts',
+      'apps/notifier/src/outbox/dispatchPending.postgres.test.ts',
       'apps/api/src/modules/issues/postgresIssueInbox.postgres.test.ts',
       'packages/db/src/opsLogStoreMigration.postgres.test.ts',
       'packages/db/src/opsSchemaAdmissionPostgres.integration.test.ts',

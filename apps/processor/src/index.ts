@@ -2,7 +2,7 @@ import { captureOpsException } from './telemetry/runtimeTelemetry.js';
 
 import type { TelemetryEnvelopeV1 } from '../../../packages/contracts/src/telemetry.js';
 
-import type { IssueProcessorRepository } from './issues/processEnvelope.js';
+import type { IssueProcessorRepository, ProcessorSymbolicator } from './issues/processEnvelope.js';
 import { processEnvelope } from './issues/processEnvelope.js';
 import type { ErrorClaimToken } from './jobs/errorSchemaCutover.js';
 
@@ -32,13 +32,7 @@ export async function runProcessorOnce(input: {
     }) => Promise<void>;
   };
   repository: IssueProcessorRepository;
-  sourceMaps?: {
-    symbolicate: (input: {
-      serviceName: string;
-      release: string;
-      stack?: string;
-    }) => Promise<{ status: 'symbolicated' | 'unavailable' | 'checksum_mismatch'; stackFrames: string[] }>;
-  };
+  sourceMaps?: ProcessorSymbolicator;
   telemetry?: {
     captureException: (
       error: unknown,

@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import type { LogRecord } from '../../../../packages/contracts/src/opsLogs.js';
 import { migrateOpsDatabase } from '../../../../packages/db/src/migrate.js';
+import { readOpsGeneration, type OpsGeneration } from '../../../../packages/db/src/opsSchemaAdmission.js';
 import { PostgresIssueInbox } from '../../../api/src/modules/issues/postgresIssueInbox.js';
 import { PostgresIssueRepository } from './postgresIssueRepository.js';
 import { processLogRecord } from './processLogRecord.js';
@@ -28,6 +29,7 @@ const requestId = 'REQ_01K3ZABCDEF0123456789ABCDE';
 describe.skipIf(!adminUrl)('OM-25B log<->issue relation (real PostgreSQL)', () => {
   let admin: Client;
   let client: Client;
+  let generation: OpsGeneration;
   const clientId = randomUUID();
   const q = async <T = Record<string, unknown>>(sql: string, parameters: unknown[] = []) =>
     (await client.query(sql, parameters)).rows as T[];
@@ -77,6 +79,7 @@ describe.skipIf(!adminUrl)('OM-25B log<->issue relation (real PostgreSQL)', () =
     await client.connect();
     await client.query(`SET ROLE ${OWNER_ROLE}`);
     await migrateOpsDatabase({ query: database.query });
+    generation = await readOpsGeneration(database);
     await q(
       `INSERT INTO ingest_clients (id, client_name, client_kind, service_name) VALUES ($1, 'om25b-client', 'server', 'api')`,
       [clientId]
@@ -91,7 +94,7 @@ describe.skipIf(!adminUrl)('OM-25B log<->issue relation (real PostgreSQL)', () =
   });
 
   it('promoted: production path creates the issue occurrence AND the relation; issue detail and index lookup show it', async () => {
-    const repository = new PostgresIssueRepository(database);
+    const repository = new PostgresIssueRepository(database, generation);
     const record = logAt('1'.repeat(64));
     const result = await processLogRecord(
       {
@@ -202,8 +205,8 @@ describe.skipIf(!adminUrl)('OM-25B log<->issue relation (real PostgreSQL)', () =
           repo
         );
       const results = await Promise.all([
-        run(new PostgresIssueRepository(database)),
-        run(new PostgresIssueRepository(secondDatabase))
+        run(new PostgresIssueRepository(database, generation)),
+        run(new PostgresIssueRepository(secondDatabase, generation))
       ]);
       expect(results.map((r) => (r as { duplicate: boolean }).duplicate).sort()).toEqual([
         false,
@@ -226,7 +229,7 @@ describe.skipIf(!adminUrl)('OM-25B log<->issue relation (real PostgreSQL)', () =
   });
 
   it('merged: relation resolves the issue from the stored structured event; unknown event records nothing', async () => {
-    const repository = new PostgresIssueRepository(database);
+    const repository = new PostgresIssueRepository(database, generation);
     const issueId = randomUUID();
     await q(
       `INSERT INTO error_issues (id, fingerprint, title, source, severity, status, first_seen_at, last_seen_at)

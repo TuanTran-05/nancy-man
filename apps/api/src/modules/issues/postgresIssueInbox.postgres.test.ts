@@ -5,9 +5,16 @@ import { Client } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { migrateOpsDatabase } from '../../../../../packages/db/src/migrate.js';
+import {
+  readOpsGeneration,
+  type OpsGeneration,
+  type OpsRuntimeDatabase,
+  type OpsTransaction
+} from '../../../../../packages/db/src/opsSchemaAdmission.js';
 import type { TelemetryEnvelopeV1 } from '../../../../../packages/contracts/src/telemetry.js';
 import { PostgresIssueRepository } from '../../../../processor/src/issues/postgresIssueRepository.js';
 import { processEnvelope } from '../../../../processor/src/issues/processEnvelope.js';
+import { PostgresProcessorQueue } from '../../../../processor/src/queue/postgresProcessorQueue.js';
 import { PostgresIssueInbox } from './postgresIssueInbox.js';
 
 // Real PostgreSQL, OM-16. Only the shared test cluster and a private orch_om16_* DB are accepted.
@@ -28,6 +35,8 @@ describe.skipIf(!adminUrl)('OM-16 issue inbox (real PostgreSQL)', () => {
   let admin: Client;
   let client: Client;
   let inbox: PostgresIssueInbox;
+  let runtimeDatabase: OpsRuntimeDatabase;
+  let generation: OpsGeneration;
   const q = async <T = Record<string, unknown>>(sql: string, parameters: unknown[] = []) =>
     (await client.query(sql, parameters)).rows as T[];
   const clientId = randomUUID();
@@ -79,24 +88,62 @@ describe.skipIf(!adminUrl)('OM-16 issue inbox (real PostgreSQL)', () => {
 
   const ids = (page: { issues: Array<{ id: string }> }) => page.issues.map((i) => i.id);
 
+  const queryDatabase: OpsRuntimeDatabase['query'] = async <T>(
+    sql: string,
+    parameters: readonly unknown[] = []
+  ) => ({
+    rows: (await client.query(sql, [...parameters] as never[])).rows as T[]
+  });
+
+  async function transact<T>(operation: (transaction: OpsTransaction) => Promise<T>): Promise<T> {
+    await client.query('BEGIN');
+    try {
+      const result = await operation({ query: queryDatabase });
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    }
+  }
+
   function processorRepository(): PostgresIssueRepository {
-    const query = async <T>(sql: string, parameters: readonly unknown[] = []) => ({
-      rows: (await client.query(sql, [...parameters] as never[])).rows as T[]
-    });
-    return new PostgresIssueRepository({
-      query,
-      transaction: async <T>(operation: (database: { query: typeof query }) => Promise<T>) => {
-        await client.query('BEGIN');
-        try {
-          const result = await operation({ query });
-          await client.query('COMMIT');
-          return result;
-        } catch (error) {
-          await client.query('ROLLBACK');
-          throw error;
-        }
-      }
-    });
+    return new PostgresIssueRepository(runtimeDatabase, generation);
+  }
+
+  async function enqueueAndClaim(envelope: TelemetryEnvelopeV1, receivedAt: Date) {
+    const envelopeId = randomUUID();
+    const payloadHash = 'a'.repeat(64);
+    await q(
+      `INSERT INTO ingest_idempotency (ingest_client_id, idempotency_key, event_id, payload_hash)
+       VALUES ($1, $2, $3, $4)`,
+      [clientId, envelope.idempotencyKey, envelope.eventId, payloadHash]
+    );
+    await q(
+      `INSERT INTO ingest_envelopes
+        (id, received_at, ingest_client_id, idempotency_key, event_id, source, payload, payload_hash)
+       VALUES ($1, $2, $3, $4, $5, 'api', $6::jsonb, $7)`,
+      [
+        envelopeId,
+        receivedAt,
+        clientId,
+        envelope.idempotencyKey,
+        envelope.eventId,
+        JSON.stringify({ envelope }),
+        payloadHash
+      ]
+    );
+    await q(
+      `INSERT INTO ingest_processing (envelope_id, envelope_received_at, received_at)
+       VALUES ($1, $2, $2)`,
+      [envelopeId, receivedAt]
+    );
+    const claim = await new PostgresProcessorQueue(runtimeDatabase, generation).claimNext(
+      'om16-inbox-test',
+      new Date(receivedAt.getTime() + 1_000)
+    );
+    if (!claim) throw new Error('OM16_TEST_ENVELOPE_NOT_CLAIMED');
+    return claim;
   }
 
   function telemetryEnvelope(input: { eventId: string; safeMessage: string }): TelemetryEnvelopeV1 {
@@ -138,11 +185,9 @@ describe.skipIf(!adminUrl)('OM-16 issue inbox (real PostgreSQL)', () => {
         await q<{ rolsuper: boolean }>('SELECT rolsuper FROM pg_roles WHERE rolname = current_user')
       )[0]!.rolsuper
     ).toBe(false);
-    await migrateOpsDatabase({
-      query: async <T>(sql: string, parameters: readonly unknown[] = []) => ({
-        rows: (await client.query(sql, [...parameters] as never[])).rows as T[]
-      })
-    });
+    await migrateOpsDatabase({ query: queryDatabase });
+    runtimeDatabase = { query: queryDatabase, transaction: transact };
+    generation = await readOpsGeneration(runtimeDatabase);
     await q(
       `INSERT INTO ingest_clients (id, client_name, client_kind, service_name) VALUES ($1, 'om16-client', 'server', 'api')`,
       [clientId]
@@ -151,11 +196,10 @@ describe.skipIf(!adminUrl)('OM-16 issue inbox (real PostgreSQL)', () => {
       `INSERT INTO releases (id, service_name, release_sha, build_id, deployed_at) VALUES ($1, 'api', $2, 'build-77', now())`,
       [releaseId, 'a'.repeat(40)]
     );
-    inbox = new PostgresIssueInbox({
-      query: async <T>(sql: string, parameters: readonly unknown[] = []) => ({
-        rows: (await client.query(sql, [...parameters] as never[])).rows as T[]
-      })
-    });
+    inbox = new PostgresIssueInbox(
+      runtimeDatabase,
+      () => new Date('2026-09-11T00:00:00.000Z')
+    );
   }, 120_000);
 
   afterAll(async () => {
@@ -238,7 +282,7 @@ describe.skipIf(!adminUrl)('OM-16 issue inbox (real PostgreSQL)', () => {
       source: 'browser',
       severity: 'critical',
       status: 'regressed',
-      lastSeen: '2026-01-01 00:00:00+00',
+      lastSeen: '2026-08-30 00:00:00+00',
       releaseId
     });
     await issue({
@@ -321,15 +365,18 @@ describe.skipIf(!adminUrl)('OM-16 issue inbox (real PostgreSQL)', () => {
   it('persists symbolicated frames and unavailable status through the production repository into issue detail', async () => {
     const repository = processorRepository();
     const receivedAt = new Date();
+    const symbolicatedEnvelope = telemetryEnvelope({
+      eventId: `EVT_${randomUUID()}`,
+      safeMessage: 'symbolicated occurrence'
+    });
+    const symbolicatedClaim = await enqueueAndClaim(symbolicatedEnvelope, receivedAt);
     const symbolicated = await processEnvelope(
       {
-        envelopeId: randomUUID(),
-        receivedAt,
-        ingestClientId: clientId,
-        envelope: telemetryEnvelope({
-          eventId: `EVT_${randomUUID()}`,
-          safeMessage: 'symbolicated occurrence'
-        })
+        envelopeId: symbolicatedClaim.envelopeId,
+        receivedAt: symbolicatedClaim.receivedAt,
+        claimToken: symbolicatedClaim.claimToken,
+        ingestClientId: symbolicatedClaim.ingestClientId,
+        envelope: symbolicatedClaim.envelope
       },
       repository,
       {
@@ -345,15 +392,18 @@ describe.skipIf(!adminUrl)('OM-16 issue inbox (real PostgreSQL)', () => {
       symbolication: 'symbolicated'
     });
 
+    const unavailableEnvelope = telemetryEnvelope({
+      eventId: `EVT_${randomUUID()}`,
+      safeMessage: 'map unavailable occurrence'
+    });
+    const unavailableClaim = await enqueueAndClaim(unavailableEnvelope, receivedAt);
     const unavailable = await processEnvelope(
       {
-        envelopeId: randomUUID(),
-        receivedAt,
-        ingestClientId: clientId,
-        envelope: telemetryEnvelope({
-          eventId: `EVT_${randomUUID()}`,
-          safeMessage: 'map unavailable occurrence'
-        })
+        envelopeId: unavailableClaim.envelopeId,
+        receivedAt: unavailableClaim.receivedAt,
+        claimToken: unavailableClaim.claimToken,
+        ingestClientId: unavailableClaim.ingestClientId,
+        envelope: unavailableClaim.envelope
       },
       repository,
       {

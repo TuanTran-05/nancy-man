@@ -10,6 +10,7 @@ import type { TelemetryEnvelopeV1 } from '../../../../packages/contracts/src/tel
 import { FileObjectStore } from '../../../api/src/modules/releases/fileObjectStore.js';
 import type { NormalizedEvent } from '../normalize/normalizeEvent.js';
 import { processEnvelope, type IssueProcessorRepository } from '../issues/processEnvelope.js';
+import type { ErrorClaimToken } from '../jobs/errorSchemaCutover.js';
 
 import { PostgresSourceMapStorage } from './postgresSourceMapStorage.js';
 import { createProcessorSymbolicator } from './releaseSymbolication.js';
@@ -18,6 +19,18 @@ const release = '0123456789abcdef0123456789abcdef01234567';
 const stack = 'TypeError: boom\n    at run (https://vps.thienuy.edu.vn/assets/app-abc123.js:1:10)';
 const generatedFrame = 'run (https://vps.thienuy.edu.vn/assets/app-abc123.js:1:10)';
 const temporaryDirectories: string[] = [];
+
+function claimToken(envelopeId: string): ErrorClaimToken {
+  const timestamp = new Date('2026-08-22T08:00:00.000Z');
+  return {
+    envelopeId,
+    envelopeTimestamp: timestamp,
+    workerId: 'processor-test',
+    claimedAt: timestamp,
+    schemaVersion: 1,
+    epoch: 1n
+  };
+}
 
 function sha(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
@@ -51,7 +64,7 @@ function capturingRepository(): IssueProcessorRepository & { events: NormalizedE
   const events: NormalizedEvent[] = [];
   const store: IssueProcessorRepository & { events: NormalizedEvent[] } = {
     events,
-    withTransaction: async (operation) => operation(store),
+    withTransaction: async (_claimToken, operation) => operation(store),
     findIssue: async () => null,
     createIssue: async () => ({
       issue: { id: 'ISS_1', status: 'new', occurrenceCount: 0, affectedUserCount: 0 },
@@ -101,7 +114,12 @@ describe('release symbolication from the private object store', () => {
     const repository = capturingRepository();
 
     await processEnvelope(
-      { envelopeId: 'env-1', receivedAt: new Date('2026-08-22T08:00:01.000Z'), envelope: envelope() },
+      {
+        envelopeId: 'env-1',
+        receivedAt: new Date('2026-08-22T08:00:01.000Z'),
+        claimToken: claimToken('env-1'),
+        envelope: envelope()
+      },
       repository,
       symbolicator
     );
@@ -116,7 +134,12 @@ describe('release symbolication from the private object store', () => {
     const repository = capturingRepository();
 
     await processEnvelope(
-      { envelopeId: 'env-1', receivedAt: new Date('2026-08-22T08:00:01.000Z'), envelope: envelope() },
+      {
+        envelopeId: 'env-1',
+        receivedAt: new Date('2026-08-22T08:00:01.000Z'),
+        claimToken: claimToken('env-1'),
+        envelope: envelope()
+      },
       repository,
       createProcessorSymbolicator({
         readMap: (query, signal) => storage.find(query, signal),

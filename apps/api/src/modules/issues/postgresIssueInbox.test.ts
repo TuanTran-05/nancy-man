@@ -54,7 +54,7 @@ describe('PostgresIssueInbox', () => {
 
     expect(observed).toMatchObject({
       sql: expect.stringContaining('FROM error_issues'),
-      parameters: [11],
+      parameters: [expect.any(Date), 11],
       signal: controller.signal,
       timeoutMs: 4321
     });
@@ -117,7 +117,10 @@ describe('PostgresIssueInbox', () => {
     const eventQuery = calls.find(({ sql }) => sql.includes('FROM error_events'));
     expect(eventQuery?.sql).toContain('LIMIT 50');
     expect(eventQuery?.sql).toContain('first_indexed_at >= $2');
-    expect(eventQuery?.sql).not.toContain(' context');
+    const eventProjection = eventQuery?.sql.slice(0, eventQuery.sql.indexOf('FROM (')) ?? '';
+    expect(eventProjection).toContain("COALESCE(context->'frames', '[]'::jsonb) AS frames");
+    expect(eventProjection).toContain("COALESCE(context->>'symbolication', 'unavailable') AS symbolication");
+    expect(eventProjection).not.toMatch(/(?:^|[, ])context(?:\s*,|\s+AS\b)/iu);
     expect(eventQuery?.parameters).toEqual(['issue-id', new Date('2026-07-23T03:03:00.000Z')]);
     const activityQuery = calls.find(({ sql }) => sql.includes('FROM error_issue_activity'));
     expect(activityQuery?.sql).toContain('LEFT JOIN ops_users AS actor');

@@ -219,6 +219,7 @@ describe('alert outbox', () => {
         join(directory, 'ops.sqlite'),
         () => new Date('2026-08-23T00:00:00Z')
       );
+      linkRecipient(store, 'ops-a');
       const texts: string[] = [];
       const service = createAlertService({
         store,
@@ -239,6 +240,10 @@ describe('alert outbox', () => {
         store.enqueueDelivery({
           incidentId: incident.id,
           recipientCiphertext: recipient('ops-a').recipientCiphertext,
+          recipientHash: recipient('ops-a').recipientHash,
+          recipientPrincipalId: 'ops-a',
+          recipientPrincipalNs: 'ops_user',
+          recipientGeneration: 1,
           kind: 'collector_failed',
           nextAttemptAt: '2026-08-23T00:00:00.000Z',
           lastErrorCode: null
