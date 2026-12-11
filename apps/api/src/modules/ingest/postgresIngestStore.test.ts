@@ -30,13 +30,24 @@ function metricsRecord(receivedAt = new Date('2026-08-24T00:00:01.000Z')) {
 
 type Query = <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
 
+function admissionAwareQuery(query: Query): Query {
+  return async <T>(sql: string, parameters?: readonly unknown[]) => {
+    if (sql.includes('SELECT admission, schema_version, epoch')) {
+      return {
+        rows: [{ admission: 'open', schema_version: 1, epoch: '1' }] as T[]
+      };
+    }
+    return query<T>(sql, parameters);
+  };
+}
+
 function transactionalDatabase(query: Query) {
   return {
     query,
     transaction: async <T>(operation: (database: { query: Query }) => Promise<T>) => {
       await query('BEGIN');
       try {
-        const result = await operation({ query });
+        const result = await operation({ query: admissionAwareQuery(query) });
         await query('COMMIT');
         return result;
       } catch (error) {
@@ -60,7 +71,7 @@ describe('PostgreSQL ingest store', () => {
       query: escapedRootQuery,
       transaction: async <T>(operation: (database: { query: Query }) => Promise<T>) => {
         transactions += 1;
-        return operation({ query: storeQuery });
+        return operation({ query: admissionAwareQuery(storeQuery) });
       }
     });
 

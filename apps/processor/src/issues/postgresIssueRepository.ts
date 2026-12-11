@@ -1,14 +1,17 @@
 import { randomUUID } from 'node:crypto';
 
+import {
+  OpsAdmissionError,
+  withOpsGeneration,
+  type OpsGeneration,
+  type OpsRuntimeDatabase
+} from '../../../../packages/db/src/opsSchemaAdmission.js';
+import type { ErrorClaimToken } from '../jobs/errorSchemaCutover.js';
 import type { NormalizedEvent } from '../normalize/normalizeEvent.js';
 import type { IssueProcessorOperations, IssueProcessorRepository } from './processEnvelope.js';
 
 type QueryDatabase = {
   query: <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
-};
-
-type TransactionalDatabase = QueryDatabase & {
-  transaction: <T>(operation: (database: QueryDatabase) => Promise<T>) => Promise<T>;
 };
 
 type IssueRow = {
@@ -33,7 +36,11 @@ function mapIssue(row: IssueRow): {
 }
 
 class PostgresIssueOperations implements IssueProcessorOperations {
-  constructor(private readonly database: QueryDatabase) {}
+  constructor(
+    private readonly database: QueryDatabase,
+    protected readonly generation: OpsGeneration,
+    private readonly claimToken?: ErrorClaimToken
+  ) {}
 
   async findIssue(fingerprint: string) {
     const { rows } = await this.database.query<IssueRow>(
@@ -109,9 +116,10 @@ class PostgresIssueOperations implements IssueProcessorOperations {
     if (!event.ingestClientId) {
       throw new Error('Normalized event is missing its ingest client identity');
     }
+    const eventTable = this.generation.schemaVersion === 1 ? 'error_events' : 'error_events_v2';
     const { rows } = await this.database.query<{ inserted: boolean }>(
       `
-        INSERT INTO error_events (
+        INSERT INTO ${eventTable} (
           id,
           occurred_at,
           received_at,
@@ -212,15 +220,42 @@ class PostgresIssueOperations implements IssueProcessorOperations {
     );
   }
 
-  async markProcessed(envelopeId: string): Promise<void> {
-    await this.database.query(
+  async markProcessed(claimToken: ErrorClaimToken): Promise<void> {
+    if (
+      !this.claimToken ||
+      claimToken.envelopeId !== this.claimToken.envelopeId ||
+      claimToken.workerId !== this.claimToken.workerId ||
+      claimToken.epoch !== this.claimToken.epoch ||
+      claimToken.schemaVersion !== this.claimToken.schemaVersion ||
+      claimToken.claimedAt.getTime() !== this.claimToken.claimedAt.getTime() ||
+      claimToken.envelopeTimestamp.getTime() !== this.claimToken.envelopeTimestamp.getTime()
+    ) {
+      throw new OpsAdmissionError('OPS_SCHEMA_GENERATION_MISMATCH');
+    }
+    const processing =
+      this.generation.schemaVersion === 1 ? 'ingest_processing' : 'ingest_processing_v2';
+    const processingTimestamp =
+      this.generation.schemaVersion === 1 ? 'envelope_received_at' : 'envelope_first_indexed_at';
+    const { rows } = await this.database.query<{ envelopeId: string }>(
       `
-        UPDATE ingest_processing
+        UPDATE ${processing}
         SET state = 'processed', processed_at = now(), completed_at = now(), claimed_by = NULL
-        WHERE envelope_id = $1 AND state = 'claimed'
+        WHERE envelope_id = $1 AND ${processingTimestamp} = $2
+          AND claimed_by = $3 AND claimed_at = $4 AND state = 'claimed'
+        RETURNING envelope_id AS "envelopeId"
       `,
-      [envelopeId]
+      [
+        claimToken.envelopeId,
+        claimToken.envelopeTimestamp,
+        claimToken.workerId,
+        claimToken.claimedAt
+      ]
     );
+    if (rows.length !== 1) {
+      const error = new Error('OPS_PROCESSOR_CLAIM_STALE') as Error & { code: string };
+      error.code = 'OPS_PROCESSOR_CLAIM_STALE';
+      throw error;
+    }
   }
 }
 
@@ -228,15 +263,52 @@ export class PostgresIssueRepository
   extends PostgresIssueOperations
   implements IssueProcessorRepository
 {
-  constructor(private readonly transactionDatabase: TransactionalDatabase) {
-    super(transactionDatabase);
+  constructor(
+    private readonly transactionDatabase: OpsRuntimeDatabase,
+    generation: OpsGeneration
+  ) {
+    super(transactionDatabase, generation);
   }
 
   async withTransaction<T>(
+    claimToken: ErrorClaimToken,
     operation: (repository: IssueProcessorOperations) => Promise<T>
   ): Promise<T> {
-    return this.transactionDatabase.transaction((database) =>
-      operation(new PostgresIssueOperations(database))
-    );
+    if (
+      claimToken.schemaVersion !== this.generation.schemaVersion ||
+      claimToken.epoch !== this.generation.epoch
+    ) {
+      throw new OpsAdmissionError('OPS_SCHEMA_GENERATION_MISMATCH');
+    }
+    const processing =
+      claimToken.schemaVersion === 1 ? 'ingest_processing' : 'ingest_processing_v2';
+    const processingTimestamp =
+      claimToken.schemaVersion === 1 ? 'envelope_received_at' : 'envelope_first_indexed_at';
+    return withOpsGeneration({
+      database: this.transactionDatabase,
+      schemaVersion: this.generation.schemaVersion,
+      epoch: this.generation.epoch,
+      allowClosed: true,
+      work: async (database) => {
+        const claim = await database.query(
+          `SELECT 1 FROM ${processing}
+            WHERE envelope_id = $1 AND ${processingTimestamp} = $2
+              AND claimed_by = $3 AND claimed_at = $4 AND state = 'claimed'
+            FOR UPDATE`,
+          [
+            claimToken.envelopeId,
+            claimToken.envelopeTimestamp,
+            claimToken.workerId,
+            claimToken.claimedAt
+          ]
+        );
+        if (claim.rows.length !== 1) {
+          const error = new Error('OPS_PROCESSOR_CLAIM_STALE') as Error & { code: string };
+          error.code = 'OPS_PROCESSOR_CLAIM_STALE';
+          throw error;
+        }
+        return operation(new PostgresIssueOperations(database, this.generation, claimToken));
+      }
+    });
   }
 }

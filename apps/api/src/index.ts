@@ -13,6 +13,7 @@ import { createAccountRouter } from './modules/accounts/accountRoutes.js';
 import { createMonitoringRouter } from './modules/monitoring/monitoringRoutes.js';
 import { createVariablesRouter } from './modules/variables/variablesRoutes.js';
 import { createConfigChangeRouter } from './modules/variables/configChangeRoutes.js';
+import { OpsAdmissionError } from '../../../packages/db/src/opsSchemaAdmission.js';
 
 export function createOpsApi(input: {
   ingest: Parameters<typeof createIngestRouter>[0];
@@ -80,6 +81,8 @@ export function createOpsApi(input: {
   }
 
   const errorHandler: ErrorRequestHandler = (error, request, response, next) => {
+    const admissionClosed =
+      error instanceof OpsAdmissionError && error.code === 'OPS_ADMISSION_CLOSED';
     const databaseExplorerPath =
       request.path === '/api/v1/database/targets' ||
       request.path === '/api/v1/database/pii-reveal' ||
@@ -124,6 +127,11 @@ export function createOpsApi(input: {
     }
     if (response.headersSent) {
       next(error);
+      return;
+    }
+    if (admissionClosed) {
+      response.setHeader('Retry-After', '1');
+      response.status(503).json({ accepted: false, code: 'OPS_ADMISSION_CLOSED' });
       return;
     }
     response.status(500).json({ accepted: false, code: 'INTERNAL_ERROR' });

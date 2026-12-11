@@ -1,16 +1,30 @@
 import { describe, expect, it } from 'vitest';
 
 import { runProcessorOnce } from './index.js';
+import type { ErrorClaimToken } from './jobs/errorSchemaCutover.js';
+
+function claimToken(envelopeId: string): ErrorClaimToken {
+  const timestamp = new Date('2026-08-22T08:00:00.000Z');
+  return {
+    envelopeId,
+    envelopeTimestamp: timestamp,
+    workerId: 'processor-1',
+    claimedAt: timestamp,
+    schemaVersion: 1,
+    epoch: 1n
+  };
+}
 
 describe('runProcessorOnce', () => {
   it('returns an error envelope to retry when processing fails', async () => {
-    const retried: string[] = [];
+    const retried: ErrorClaimToken[] = [];
     const result = await runProcessorOnce({
       workerId: 'processor-1',
       queue: {
         claimNext: async () => ({
           envelopeId: 'env-1',
           receivedAt: new Date('2026-08-22T08:00:00.000Z'),
+          claimToken: claimToken('env-1'),
           ingestClientId: 'client-1',
           envelope: {
             schemaVersion: 1,
@@ -49,7 +63,7 @@ describe('runProcessorOnce', () => {
     });
 
     expect(result).toEqual({ processed: false, retried: true });
-    expect(retried).toEqual(['env-1']);
+    expect(retried).toEqual([claimToken('env-1')]);
   });
 
   it('reports the original processor failure and dead-letters it at the retry limit', async () => {
@@ -61,6 +75,7 @@ describe('runProcessorOnce', () => {
         claimNext: async () => ({
           envelopeId: 'env-2',
           receivedAt: new Date('2026-09-04T00:00:00.000Z'),
+          claimToken: claimToken('env-2'),
           ingestClientId: 'client-1',
           attemptCount: 9,
           envelope: {
@@ -107,7 +122,7 @@ describe('runProcessorOnce', () => {
     expect(captured).toEqual([expect.objectContaining({ message: 'database unavailable' })]);
     expect(deadLetters).toEqual([
       expect.objectContaining({
-        envelopeId: 'env-2',
+        claimToken: expect.objectContaining({ envelopeId: 'env-2' }),
         attemptCount: 10,
         failureCode: 'PROCESSING_FAILED'
       })

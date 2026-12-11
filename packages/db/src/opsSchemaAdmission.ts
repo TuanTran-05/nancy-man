@@ -55,16 +55,43 @@ export async function withOpsAdmission<T>(input: {
   epoch: bigint;
   work: (transaction: OpsTransaction) => Promise<T>;
 }): Promise<T> {
+  return withOpsGeneration({ ...input, allowClosed: false });
+}
+
+/** Read the active generation under the shared fence for writers that route by current schema. */
+export async function withCurrentOpsAdmission<T>(input: {
+  database: OpsRuntimeDatabase;
+  work: (transaction: OpsTransaction, generation: OpsGeneration) => Promise<T>;
+}): Promise<T> {
   return input.database.transaction(async (transaction) => {
     // Held until this transaction commits or rolls back.
+    await transaction.query('SELECT pg_advisory_xact_lock_shared(ops_admission_lock_key())');
+    const generation = await readOpsGeneration(transaction);
+    if (generation.admission !== 'open') {
+      throw new OpsAdmissionError('OPS_ADMISSION_CLOSED');
+    }
+    return input.work(transaction, generation);
+  });
+}
+
+/** Hold the shared fence while enforcing a worker's startup generation. Claim completion may
+ * finish while admission is closed, but never after the schema epoch changes. */
+export async function withOpsGeneration<T>(input: {
+  database: OpsRuntimeDatabase;
+  schemaVersion: OpsSchemaVersion;
+  epoch: bigint;
+  allowClosed?: boolean;
+  work: (transaction: OpsTransaction, generation: OpsGeneration) => Promise<T>;
+}): Promise<T> {
+  return input.database.transaction(async (transaction) => {
     await transaction.query('SELECT pg_advisory_xact_lock_shared(ops_admission_lock_key())');
     const generation = await readOpsGeneration(transaction);
     if (generation.schemaVersion !== input.schemaVersion || generation.epoch !== input.epoch) {
       throw new OpsAdmissionError('OPS_SCHEMA_GENERATION_MISMATCH');
     }
-    if (generation.admission !== 'open') {
+    if (generation.admission !== 'open' && !input.allowClosed) {
       throw new OpsAdmissionError('OPS_ADMISSION_CLOSED');
     }
-    return input.work(transaction);
+    return input.work(transaction, generation);
   });
 }

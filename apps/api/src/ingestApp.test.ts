@@ -2,6 +2,7 @@ import express from 'express';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 
+import { OpsAdmissionError } from '../../../packages/db/src/opsSchemaAdmission.js';
 import { createIngestOnlyApi } from './ingestApp.js';
 import { createOpsApi } from './index.js';
 
@@ -136,6 +137,25 @@ describe('createIngestOnlyApi', () => {
       .send('{}');
     expect(response.status).toBe(500);
     expect(response.body).toEqual({ accepted: false, code: 'INTERNAL_ERROR' });
+  });
+
+  it('returns a retryable 503 when the schema admission gate is closed', async () => {
+    const blocked = {
+      ...ingest,
+      server: {
+        ...ingest.server,
+        ingest: async () => {
+          throw new OpsAdmissionError('OPS_ADMISSION_CLOSED');
+        }
+      }
+    };
+    const response = await request(createIngestOnlyApi({ ingest: blocked as never }))
+      .post('/api/v1/ingest/server')
+      .send('{}');
+
+    expect(response.status).toBe(503);
+    expect(response.headers['retry-after']).toBe('1');
+    expect(response.body).toEqual({ accepted: false, code: 'OPS_ADMISSION_CLOSED' });
   });
 
   it('F2: /healthz is 503 degraded when telemetry is unhealthy, like the legacy app', async () => {

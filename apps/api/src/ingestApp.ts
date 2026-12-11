@@ -7,6 +7,7 @@ import { createIngestRouter } from './modules/ingest/ingestRoutes.js';
 import { createReleaseRouter } from './modules/releases/releaseRoutes.js';
 import type { createOpsApi } from './index.js';
 import { captureOpsException } from './telemetry/runtimeTelemetry.js';
+import { OpsAdmissionError } from '../../../packages/db/src/opsSchemaAdmission.js';
 
 type IngestTelemetry = NonNullable<Parameters<typeof createOpsApi>[0]['telemetry']>;
 
@@ -42,6 +43,8 @@ export function createIngestOnlyApi(input: {
   if (input.releases) app.use('/api/v1/releases', createReleaseRouter(input.releases));
   if (input.logsBatch) app.use('/internal/v1/logs', input.logsBatch);
   const errorHandler: ErrorRequestHandler = (error, request, response, next) => {
+    const admissionClosed =
+      error instanceof OpsAdmissionError && error.code === 'OPS_ADMISSION_CLOSED';
     try {
       input.telemetry?.captureException(error, {
         code: 'API_UNHANDLED_EXCEPTION',
@@ -69,6 +72,11 @@ export function createIngestOnlyApi(input: {
     }
     if (response.headersSent) {
       next(error);
+      return;
+    }
+    if (admissionClosed) {
+      response.setHeader('Retry-After', '1');
+      response.status(503).json({ accepted: false, code: 'OPS_ADMISSION_CLOSED' });
       return;
     }
     response.status(500).json({ accepted: false, code: 'INTERNAL_ERROR' });

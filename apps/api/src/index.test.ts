@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import request from 'supertest';
 
+import { OpsAdmissionError } from '../../../packages/db/src/opsSchemaAdmission.js';
 import { createOpsApi } from './index.js';
 import type { DatabaseExplorerService } from './modules/database/databaseExplorerService.js';
 
@@ -208,6 +209,26 @@ describe('createOpsApi', () => {
         server.close((error) => (error ? reject(error) : resolve()))
       );
     }
+  });
+
+  it('returns a retryable 503 when schema admission closes on the legacy listener', async () => {
+    const app = createOpsApi({
+      ingest: {
+        ...unusedIngest,
+        server: {
+          ...unusedIngest.server,
+          ingest: async () => {
+            throw new OpsAdmissionError('OPS_ADMISSION_CLOSED');
+          }
+        }
+      }
+    });
+
+    const response = await request(app).post('/api/v1/ingest/server').send('{}');
+
+    expect(response.status).toBe(503);
+    expect(response.headers['retry-after']).toBe('1');
+    expect(response.body).toEqual({ accepted: false, code: 'OPS_ADMISSION_CLOSED' });
   });
 
   it('degrades health when required telemetry is unavailable', async () => {
