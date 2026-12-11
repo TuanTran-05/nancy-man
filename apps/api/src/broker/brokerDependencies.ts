@@ -8,6 +8,7 @@ import type { IssueInboxFilter } from '../modules/issues/postgresIssueInbox.js';
 import type {
   LogQuery,
   LogQueryPage,
+  LogSourceCoverage,
   LogTailPage
 } from '../../../../packages/contracts/src/opsLogs.js';
 import type { querySourceLogs } from '../logagent/reader.js';
@@ -69,6 +70,7 @@ export type BrokerIdentityStore = {
 
 export type BrokerLogQueryService = {
   queryIndexed(query: LogQuery, signal: AbortSignal): Promise<LogQueryPage>;
+  queryCoverage(signal: AbortSignal): Promise<readonly LogSourceCoverage[]>;
   queryTail(input: { sourceId: string; after?: string }, signal: AbortSignal): Promise<LogTailPage>;
   querySource: typeof querySourceLogs;
   resolveIssue(

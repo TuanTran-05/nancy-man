@@ -7,6 +7,7 @@ import type {
   LogQuery,
   LogQueryPage,
   LogRecord,
+  LogSourceCoverage,
   LogStreamEvent
 } from '../../../../../packages/contracts/src/opsLogs.js';
 import { createBrokerApi } from '../../broker/brokerApp.js';
@@ -41,6 +42,17 @@ const page: LogQueryPage = {
   partial: false,
   reason: null
 };
+const coverage: readonly LogSourceCoverage[] = [
+  {
+    sourceId: 'nginx-access',
+    lastIngestedAt: '2026-12-01T09:59:30.000Z',
+    lagSeconds: 30,
+    droppedCount: 3,
+    gapCount: 1,
+    partial: false,
+    reason: null
+  }
+];
 const indexedQuery: LogQuery = {
   sourceIds: ['nginx-access'],
   from: '2026-12-01T09:00:00.000Z',
@@ -55,11 +67,13 @@ function setup(
     recheckSession?: ReturnType<typeof vi.fn>;
     queryIndexed?: ReturnType<typeof vi.fn>;
     queryTail?: ReturnType<typeof vi.fn>;
+    queryCoverage?: ReturnType<typeof vi.fn>;
     querySource?: ReturnType<typeof vi.fn>;
     resolveIssue?: ReturnType<typeof vi.fn>;
     mountInBroker?: boolean;
     sessionRecheckIntervalMs?: number;
     streamTtlMs?: number;
+    coverageDeadlineMs?: number;
     stallFirstLogWrite?: (response: ExpressResponse) => void;
   } = {}
 ) {
@@ -69,10 +83,11 @@ function setup(
     overrides.recheckSession ?? vi.fn(async () => ({ ok: true as const, principal }));
   const queryIndexed = overrides.queryIndexed ?? vi.fn(async () => page);
   const queryTail = overrides.queryTail ?? vi.fn(async () => ({ events: [], nextCursor: null }));
+  const queryCoverage = overrides.queryCoverage ?? vi.fn(async () => coverage);
   const querySource = overrides.querySource ?? vi.fn(async () => page);
   const resolveIssue = overrides.resolveIssue ?? vi.fn(async () => null);
   const flags = { read: async () => overrides.flags ?? { console_read: true, log_reader: true } };
-  const logQueries = { queryIndexed, queryTail, querySource, resolveIssue };
+  const logQueries = { queryIndexed, queryTail, queryCoverage, querySource, resolveIssue };
   const router = createOpsLogQueryRouter({
     authorize,
     recheckSession,
@@ -81,7 +96,10 @@ function setup(
     now: () => NOW,
     pollIntervalMs: 2,
     sessionRecheckIntervalMs: overrides.sessionRecheckIntervalMs ?? 2,
-    streamTtlMs: overrides.streamTtlMs ?? 100
+    streamTtlMs: overrides.streamTtlMs ?? 100,
+    ...(overrides.coverageDeadlineMs === undefined
+      ? {}
+      : { coverageDeadlineMs: overrides.coverageDeadlineMs })
   });
   const app = overrides.mountInBroker
     ? createBrokerApi({
@@ -131,10 +149,56 @@ function setup(
     }
     app.use('/broker/v1/logs', router);
   }
-  return { app, authorize, recheckSession, queryIndexed, queryTail, querySource, resolveIssue };
+  return { app, authorize, recheckSession, queryIndexed, queryTail, queryCoverage, querySource, resolveIssue };
 }
 
 describe('broker log query routes', () => {
+  it('authorizes source coverage before the bounded query and returns no-store metrics', async () => {
+    const state = setup();
+    const response = await request(state.app).get('/broker/v1/logs/coverage');
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual(coverage);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(state.authorize).toHaveBeenCalledWith(expect.anything(), {
+      mutation: false,
+      maxBodyBytes: 65_536
+    });
+    expect(state.queryCoverage).toHaveBeenCalledWith(expect.any(AbortSignal));
+  });
+
+  it('returns a bounded timeout and aborts coverage work that exceeds its deadline', async () => {
+    let signal: AbortSignal | undefined;
+    const queryCoverage = vi.fn((activeSignal: AbortSignal) => {
+      signal = activeSignal;
+      return new Promise<readonly LogSourceCoverage[]>(() => undefined);
+    });
+    const state = setup({ queryCoverage, coverageDeadlineMs: 5 });
+    const response = await request(state.app).get('/broker/v1/logs/coverage');
+
+    expect(response.status).toBe(503);
+    expect(response.body.code).toBe('LOG_COVERAGE_TIMEOUT');
+    expect(signal?.aborted).toBe(true);
+    expect(response.headers['cache-control']).toBe('no-store');
+  });
+
+  it('does not query source coverage when the broker denies the principal', async () => {
+    const queryCoverage = vi.fn(async () => coverage);
+    const state = setup({
+      authorize: vi.fn(async () => ({
+        ok: false as const,
+        status: 403 as const,
+        code: 'NOT_ADMIN'
+      })),
+      queryCoverage
+    });
+    const response = await request(state.app).get('/broker/v1/logs/coverage');
+
+    expect(response.status).toBe(403);
+    expect(response.body.code).toBe('NOT_ADMIN');
+    expect(queryCoverage).not.toHaveBeenCalled();
+  });
+
   it('mounts the exact log routes on the broker listener', async () => {
     const state = setup({ mountInBroker: true });
     const response = await request(state.app).post('/broker/v1/logs/query').send(indexedQuery);

@@ -69,6 +69,7 @@ export function createBrokerRuntime(input: {
     }),
     logQueries: {
       queryIndexed: (query, signal) => logQueries.queryIndexed(query, signal),
+      queryCoverage: (signal) => logQueries.queryCoverage(signal),
       queryTail: (query, signal) => logQueries.queryTail(query, signal),
       querySource: querySourceLogs,
       resolveIssue: (issueId, signal) => logQueries.resolveIssue(issueId, signal)

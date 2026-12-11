@@ -40,6 +40,7 @@ export const BROKER_ROUTES: ReadonlyArray<BrokerRouteEntry> = Object.freeze([
   entry('POST', `^issues/${ID}/assign$`, 'issues/:issueId/assign'),
   entry('POST', `^incidents/${ID}/ack$`, 'incidents/:incidentId/ack'),
   { ...entry('POST', '^logs/query$', 'logs/query'), mutation: false, stream: false },
+  entry('GET', '^logs/coverage$', 'logs/coverage'),
   { ...entry('GET', '^logs/tail$', 'logs/tail'), mutation: false, stream: true },
   entry('GET', '^zalo/link$', 'zalo/link'),
   entry('POST', '^zalo/link-code$', 'zalo/link-code'),

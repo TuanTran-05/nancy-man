@@ -88,6 +88,26 @@ export type LogQueryPage = {
   reason: 'limit' | 'timeout' | 'source-unavailable' | null;
 };
 
+/** Fixed window used by the source overview metrics. */
+export const LOG_SOURCE_COVERAGE_WINDOW_SECONDS = 60 * 60;
+
+export type LogCoveragePartialReason =
+  | 'cursor-unavailable'
+  | 'dropped-count-unknown'
+  | 'count-out-of-range'
+  | 'lag-unavailable';
+
+/** Source health computed by the broker over the preceding one-hour window. */
+export type LogSourceCoverage = {
+  sourceId: SourceId;
+  lastIngestedAt: IsoUtc | null;
+  lagSeconds: number | null;
+  droppedCount: number | null;
+  gapCount: number | null;
+  partial: boolean;
+  reason: LogCoveragePartialReason | null;
+};
+
 /** A source-scoped cursor delivered as the SSE id for reconnecting a live tail. */
 export type LogTailQuery = { sourceId: SourceId; after?: string };
 

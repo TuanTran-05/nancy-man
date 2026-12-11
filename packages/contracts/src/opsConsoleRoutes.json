@@ -69,6 +69,12 @@
   },
   {
     "method": "GET",
+    "pattern": "^logs/coverage$",
+    "suffix": "logs/coverage",
+    "mutation": false
+  },
+  {
+    "method": "GET",
     "pattern": "^logs/tail$",
     "suffix": "logs/tail",
     "mutation": false,

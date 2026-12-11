@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type {
   LogQuery,
   LogQueryPage,
+  LogSourceCoverage,
   LogStreamEvent,
   LogTailPage
 } from '../../../../../packages/contracts/src/opsLogs.js';
@@ -59,12 +60,14 @@ type TailQuery = (
   input: { sourceId: string; after?: string },
   signal: AbortSignal
 ) => Promise<LogTailPage>;
+type CoverageQuery = (signal: AbortSignal) => Promise<readonly LogSourceCoverage[]>;
 
 export type OpsLogQueryRouterInput = {
   authorize: BrokerAuthorizer;
   recheckSession: BrokerSessionRecheck;
   flags: { read(): Promise<Record<string, boolean>> };
   queryIndexed: IndexedQuery;
+  queryCoverage: CoverageQuery;
   queryTail: TailQuery;
   querySource: typeof querySourceLogs;
   resolveIssue: IssueWindowResolver;
@@ -72,6 +75,7 @@ export type OpsLogQueryRouterInput = {
   pollIntervalMs?: number;
   sessionRecheckIntervalMs?: number;
   streamTtlMs?: number;
+  coverageDeadlineMs?: number;
 };
 
 function sendError(response: Response, requestId: string, status: number, code: string): void {
@@ -291,10 +295,45 @@ export function createOpsLogQueryRouter(input: OpsLogQueryRouterInput): Router {
     1,
     Math.min(input.streamTtlMs ?? MAX_TAIL_LIFETIME_MS, MAX_TAIL_LIFETIME_MS)
   );
+  const coverageDeadlineMs = Math.max(1, Math.min(input.coverageDeadlineMs ?? 5_000, 5_000));
 
   router.use((_request, response, next) => {
     response.setHeader('Cache-Control', 'no-store');
     next();
+  });
+
+  router.get('/coverage', async (request: Request, response: Response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    const requestId = randomUUID();
+    const { controller, cleanup } = requestController(request, response);
+    const auth = await authorize(input, request, response, requestId, false);
+    if (!auth.ok || response.headersSent || controller.signal.aborted) {
+      cleanup();
+      return;
+    }
+    if (!(await requireLogFlags(input.flags, response, requestId))) {
+      cleanup();
+      return;
+    }
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, coverageDeadlineMs);
+    try {
+      const result = await raceWithAbort(input.queryCoverage(controller.signal), controller.signal);
+      if (timedOut) {
+        sendError(response, requestId, 503, 'LOG_COVERAGE_TIMEOUT');
+        return;
+      }
+      if (!controller.signal.aborted && result !== undefined) response.status(200).json(result);
+    } catch {
+      if (!controller.signal.aborted) sendError(response, requestId, 503, 'LOG_COVERAGE_UNAVAILABLE');
+    } finally {
+      clearTimeout(timer);
+      cleanup();
+    }
   });
 
   router.post(
