@@ -10,6 +10,7 @@ import { PostgresLogQueryRepository } from '../modules/logs/logQueryRepository.j
 import { MonitoringClientV2 } from '../modules/monitoring/legacyMonitoringClient.js';
 import { PostgresRealtimeBrowserMetricsRepository } from '../modules/monitoring/postgresRealtimeBrowserMetricsRepository.js';
 import { createRealtimeBrowserMetricsService } from '../modules/monitoring/realtimeBrowserMetrics.js';
+import type { PlatformGrantService } from '../modules/auth/platformGrantService.js';
 import type { WriteAdmission } from '../runtime/freezeGate.js';
 import type { TransactionalQueryDatabase } from '../runtime/poolDatabase.js';
 import { createBrokerApi } from './brokerApp.js';
@@ -43,6 +44,8 @@ export function createBrokerRuntime(input: {
   legacyMonitoring: { secret: string; baseUrl?: string };
   /** OM-19b write admission (present when the freeze verifier credential is configured). */
   admission?: WriteAdmission;
+  /** Server-side factor/grant service shared by direct TOTP and later broker operations. */
+  platformGrants?: PlatformGrantService;
   /** Platform database DSN for role ops_broker_verifier; omitted only by tests that inject a pool. */
   verifierDatabaseUrl?: string;
   createVerifierPool?: (connectionString: string) => VerifierPool;
@@ -58,6 +61,7 @@ export function createBrokerRuntime(input: {
   });
   const nonces = createPostgresAssertionNonceStore({ pool: input.nonceDatabase });
   nonces.start();
+  const flags = createPostgresFlagReader(input.database);
   const app = createBrokerApi({
     authorize: createPlatformAuthorizer({
       secrets: { [PLATFORM_CONSOLE_KID]: input.consoleSecret },
@@ -77,7 +81,7 @@ export function createBrokerRuntime(input: {
       resolveIssue: (issueId, signal) => logQueries.resolveIssue(issueId, signal)
     },
     exportAudit: new PostgresOpsAuditLedger({ database: input.database }),
-    flags: createPostgresFlagReader(input.database),
+    flags,
     issues: new PostgresIssueInbox(input.database),
     workflow: new PostgresIssueWorkflow(input.database),
     monitoring: legacyClient,
@@ -89,7 +93,18 @@ export function createBrokerRuntime(input: {
       upsert: (authUid, displayName) =>
         upsertPlatformStaffIdentity(input.database, authUid, displayName)
     },
-    ...(input.admission ? { admission: input.admission } : {})
+    ...(input.admission ? { admission: input.admission } : {}),
+    ...(input.platformGrants
+      ? {
+          platformTotp: {
+            verifyStaffCookie: (tokenHash) => verifier.verifyCookie(tokenHash),
+            readSystemGate: verifier.readSystemGate,
+            flags,
+            grants: input.platformGrants,
+            ...(input.admission ? { admission: input.admission } : {})
+          }
+        }
+      : {})
   });
   let closing: Promise<void> | undefined;
   return {

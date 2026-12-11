@@ -31,6 +31,9 @@ export type StaffSessionVerification = {
   mustChangePassword: boolean;
 };
 export type StaffSessionVerify = (sid: string, sub: string) => Promise<StaffSessionVerification | null>;
+/** Cookie path used only by the direct same-origin TOTP routes on the broker listener. */
+export type StaffCookieVerification = StaffSessionVerification & { authUid: string; sid: string };
+export type StaffCookieVerify = (tokenHash: string) => Promise<StaffCookieVerification | null>;
 
 type Failure = { ok: false; status: 401 | 403 | 503; code: string };
 

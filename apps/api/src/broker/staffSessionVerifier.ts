@@ -2,7 +2,11 @@
 // The pool connects as role ops_broker_verifier (USAGE on schema ops_bridge + EXECUTE only).
 import pg from 'pg';
 
-import type { ReadSystemGate, StaffSessionVerification } from './platformAuthorizer.js';
+import type {
+  ReadSystemGate,
+  StaffCookieVerification,
+  StaffSessionVerification
+} from './platformAuthorizer.js';
 
 export const STAFF_SESSION_POOL_MAX = 2;
 export const STAFF_SESSION_QUERY_TIMEOUT_MS = 1500;
@@ -13,6 +17,7 @@ export type VerifierQueryable = {
 
 export type StaffSessionVerifier = {
   verify(sid: string, sub: string): Promise<StaffSessionVerification | null>;
+  verifyCookie(tokenHash: string): Promise<StaffCookieVerification | null>;
   readSystemGate: ReadSystemGate;
 };
 
@@ -32,8 +37,31 @@ function asDate(value: unknown, column: string): Date {
   return date;
 }
 
+function asString(value: unknown, column: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error(`ops_bridge column ${column} is not a non-empty string`);
+  }
+  return value;
+}
+
 export function createStaffSessionVerifier(input: { pool: VerifierQueryable }): StaffSessionVerifier {
   return {
+    async verifyCookie(tokenHash) {
+      const result = await input.pool.query(
+        'SELECT sub, sid, active, is_admin, deadline, must_change_password FROM ops_bridge.verify_staff_cookie($1)',
+        [tokenHash]
+      );
+      if (result.rows.length === 0) return null;
+      const row = asRecord(result.rows[0]);
+      return {
+        authUid: asString(row.sub, 'sub'),
+        sid: asString(row.sid, 'sid'),
+        active: asBoolean(row.active, 'active'),
+        isAdmin: asBoolean(row.is_admin, 'is_admin'),
+        deadline: asDate(row.deadline, 'deadline'),
+        mustChangePassword: asBoolean(row.must_change_password, 'must_change_password')
+      };
+    },
     async verify(sid, sub) {
       const result = await input.pool.query(
         'SELECT active, is_admin, deadline, must_change_password FROM ops_bridge.verify_staff_session($1, $2)',

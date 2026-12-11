@@ -396,6 +396,7 @@ export async function startOpsApi(
             secret: credentials.legacyMonitoringHmacSecret,
             ...(overrides.legacyMonitoringBaseUrl ? { baseUrl: overrides.legacyMonitoringBaseUrl } : {})
           },
+          platformGrants: runtime.platformGrants,
           ...(freeze ? { admission: freeze.admission } : {})
         })
       : undefined;

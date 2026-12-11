@@ -46,6 +46,12 @@ import {
   configFingerprint
 } from '../modules/variables/postgresConfigChangeRepository.js';
 import { DatabaseExplorerService } from '../modules/database/databaseExplorerService.js';
+import {
+  createPlatformGrantService,
+  opsGrantDigest,
+  PostgresPlatformGrantRepository,
+  type PlatformGrantService
+} from '../modules/auth/platformGrantService.js';
 
 import { createLogBatchAcceptor, createLogBatchRouter } from '../modules/logs/logBatchRoutes.js';
 import { PostgresLogBatchRepository } from '../modules/logs/postgresLogBatchRepository.js';
@@ -77,13 +83,48 @@ export function createOpsApiRuntime(input: {
   /** OM-21b: log batch receiver on the ingest listener; absent = POST /internal/v1/logs/batch not mounted. */
   logBatch?: LogBatchRuntimeInput;
   resolveSecret: (reference: string) => Promise<string | null>;
-}): { app: ReturnType<typeof createOpsApi>; ingestApp: ReturnType<typeof createIngestOnlyApi> } {
+}): {
+  app: ReturnType<typeof createOpsApi>;
+  ingestApp: ReturnType<typeof createIngestOnlyApi>;
+  platformGrants: PlatformGrantService;
+} {
   const ingestStore = new PostgresIngestStore(input.database);
   const sessionRepository = new OpsSessionRepository(input.database, input.authSessionPepper);
   const stepUpRepository = new PostgresStepUpRepository(input.database);
   const stepUpService = new StepUpService({
     repository: stepUpRepository,
     encryptionKey: input.mfaEncryptionKey
+  });
+  const platformGrants = createPlatformGrantService({
+    repository: new PostgresPlatformGrantRepository(input.database),
+    encryptionKey: input.mfaEncryptionKey,
+    rateLimitPepper: input.rateLimitPepper,
+    resolveSubject: async (_context, requested) => {
+      if (requested.capability === 'variables_reveal' && requested.targetKey === 'inventory') {
+        return {
+          subject: {
+            capability: requested.capability,
+            targetKey: requested.targetKey,
+            subjectDigest: opsGrantDigest('ops-grant-subject-v1\nvariables_reveal\ninventory\npolicy=1')
+          },
+          targetLabel: 'Variables inventory'
+        };
+      }
+      if (
+        requested.capability === 'database_pii' &&
+        (requested.targetKey === 'edutrack_production' || requested.targetKey === 'ops')
+      ) {
+        return {
+          subject: {
+            capability: requested.capability,
+            targetKey: requested.targetKey,
+            subjectDigest: opsGrantDigest(`ops-grant-subject-v1\ndatabase_pii\n${requested.targetKey}\npolicy=1`)
+          },
+          targetLabel: requested.targetKey === 'ops' ? 'Ops database PII' : 'Production database PII'
+        };
+      }
+      throw new Error('Platform grant subject is not available until its owner task is integrated');
+    }
   });
   const accountAuthorization = new Map<
     string,
@@ -393,6 +434,7 @@ export function createOpsApiRuntime(input: {
 
   const ingest = { browser, server, browserCorsOrigins: input.config.browserCorsOrigins };
   return {
+    platformGrants,
     // Dedicated ingest-only listener (3102): same services as the legacy app, no other route.
     ingestApp: createIngestOnlyApi({
       ingest,

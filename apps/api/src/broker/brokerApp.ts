@@ -1,7 +1,7 @@
 // Express app for the Platform broker listener (default 127.0.0.1:3103, ops-merge c10 §D).
-// Only /broker/v1/*; there is no /api/v1, no /healthz and no session cookie auth on this listener.
-// Every request must carry a valid Platform assertion; routes come from BROKER_ROUTES (OM-12d) and each one is
-// authorized with its own mutation flag and body limit.
+// The only cookie-authenticated exception is the exact direct TOTP route set under /ops-auth/v1.
+// Every /broker/v1/* request carries a Platform assertion, with routes from BROKER_ROUTES (OM-12d) and each one
+// authorized with its own mutation flag and body limit. There is no /api/v1 or /healthz on this listener.
 import { randomUUID } from 'node:crypto';
 
 import express, {
@@ -19,6 +19,7 @@ import { createOverviewRoutes } from './routes/overviewRoutes.js';
 import { createZaloRoutes } from './routes/zaloRoutes.js';
 import { createOpsLogQueryRouter } from '../modules/logs/logQueryRoutes.js';
 import { createExportOpsCsv, createOpsCsvExportRouter } from '../modules/logs/logExportRoutes.js';
+import { createPlatformTotpRouter } from '../modules/auth/platformTotpRoutes.js';
 import { sendError, type BrokerHandlerMap } from './routes/context.js';
 import {
   BROKER_DEFAULT_MAX_BODY_BYTES,
@@ -46,6 +47,9 @@ export function createBrokerApi(input: BrokerDependencies): express.Express {
     ...createIssuesRoutes(input),
     ...createZaloRoutes(input)
   };
+  if (input.platformTotp) {
+    app.use('/ops-auth/v1', createPlatformTotpRouter(input.platformTotp));
+  }
   if (input.logQueries && input.recheckSession) {
     if (input.exportAudit) {
       const exporters = createOpsCsvExportRouter({
