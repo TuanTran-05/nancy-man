@@ -18,6 +18,7 @@ import { createIssuesRoutes } from './routes/issuesRoutes.js';
 import { createOverviewRoutes } from './routes/overviewRoutes.js';
 import { createZaloRoutes } from './routes/zaloRoutes.js';
 import { createOpsLogQueryRouter } from '../modules/logs/logQueryRoutes.js';
+import { createExportOpsCsv, createOpsCsvExportRouter } from '../modules/logs/logExportRoutes.js';
 import { sendError, type BrokerHandlerMap } from './routes/context.js';
 import {
   BROKER_DEFAULT_MAX_BODY_BYTES,
@@ -46,6 +47,21 @@ export function createBrokerApi(input: BrokerDependencies): express.Express {
     ...createZaloRoutes(input)
   };
   if (input.logQueries && input.recheckSession) {
+    if (input.exportAudit) {
+      const exporters = createOpsCsvExportRouter({
+        authorize: input.authorize,
+        recheckSession: input.recheckSession,
+        flags: input.flags,
+        exportCsv: createExportOpsCsv({
+          flags: input.flags,
+          queryIndexed: input.logQueries.queryIndexed,
+          listIssues: (value) => input.issues.list(value),
+          audit: input.exportAudit
+        })
+      });
+      app.use('/broker/v1/logs', exporters.logs);
+      app.use('/broker/v1/issues', exporters.issues);
+    }
     app.use(
       '/broker/v1/logs',
       createOpsLogQueryRouter({

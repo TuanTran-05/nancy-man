@@ -4,6 +4,7 @@ import type { Express } from 'express';
 import { upsertPlatformStaffIdentity } from '../modules/identity/platformStaffIdentity.js';
 import { PostgresIssueInbox } from '../modules/issues/postgresIssueInbox.js';
 import { PostgresIssueWorkflow } from '../modules/issues/postgresIssueWorkflow.js';
+import { PostgresOpsAuditLedger } from '../modules/audit/postgresAuditLedger.js';
 import { querySourceLogs } from '../logagent/reader.js';
 import { PostgresLogQueryRepository } from '../modules/logs/logQueryRepository.js';
 import { MonitoringClientV2 } from '../modules/monitoring/legacyMonitoringClient.js';
@@ -28,6 +29,7 @@ export const PLATFORM_CONSOLE_KID = 'platform-console-v1';
 
 type ServiceDatabase = {
   query: <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
+  transaction: <T>(operation: (database: { query: ServiceDatabase['query'] }) => Promise<T>) => Promise<T>;
 };
 type VerifierPool = VerifierQueryable & { end(): Promise<void> };
 
@@ -73,6 +75,7 @@ export function createBrokerRuntime(input: {
       querySource: querySourceLogs,
       resolveIssue: (issueId, signal) => logQueries.resolveIssue(issueId, signal)
     },
+    exportAudit: new PostgresOpsAuditLedger({ database: input.database }),
     flags: createPostgresFlagReader(input.database),
     issues: new PostgresIssueInbox(input.database),
     workflow: new PostgresIssueWorkflow(input.database),

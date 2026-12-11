@@ -42,7 +42,7 @@ describe('BROKER_ROUTES', () => {
 
   it('the fixture is the byte-identical copy Platform pins (sha256)', () => {
     expect(createHash('sha256').update(readFileSync(FIXTURE_PATH)).digest('hex')).toBe(
-      '0ed59efcb68cf89fc538b6029752bacef92ceb4688d3cb0a60a7b2bfa1a53913'
+      'dbde603c1ac58dda29d36034624f359c54959f1691cba8d61bc255adbc686d6b'
     );
   });
 

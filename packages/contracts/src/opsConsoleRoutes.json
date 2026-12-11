@@ -55,6 +55,14 @@
   },
   {
     "method": "POST",
+    "pattern": "^issues/export$",
+    "suffix": "issues/export",
+    "mutation": false,
+    "maxBodyBytes": 65536,
+    "stream": true
+  },
+  {
+    "method": "POST",
     "pattern": "^incidents/([A-Za-z0-9_-]{1,128})/ack$",
     "suffix": "incidents/:incidentId/ack",
     "mutation": true
@@ -71,6 +79,14 @@
     "method": "GET",
     "pattern": "^logs/tail$",
     "suffix": "logs/tail",
+    "mutation": false,
+    "maxBodyBytes": 65536,
+    "stream": true
+  },
+  {
+    "method": "POST",
+    "pattern": "^logs/export$",
+    "suffix": "logs/export",
     "mutation": false,
     "maxBodyBytes": 65536,
     "stream": true
