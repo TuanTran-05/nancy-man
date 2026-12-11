@@ -106,3 +106,6 @@ export type LogStreamEvent =
       reason?: string;
       cursor?: string;
     };
+
+export const LOG_ISSUE_RELATIONS = ['merged', 'promoted'] as const;
+export type LogIssueRelation = (typeof LOG_ISSUE_RELATIONS)[number];
