@@ -36,13 +36,16 @@ const slowChunkMs = 2_000;
 const fastChunkMs = 500;
 const lockTimeoutMs = 2_000;
 const utcFormat = `'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'`;
-const legacySources = `('browser','api','database','job','provider','process','synthetic')`;
+export const legacySources = `('browser','api','database','job','provider','process','synthetic')`;
 
-type StreamName = 'envelopes' | 'events';
+export type StreamName = 'envelopes' | 'events';
 const streams: readonly StreamName[] = ['envelopes', 'events'];
 
-type Side = { table: string; ts: string };
-function sides(stream: StreamName, direction: BackfillDirection): { source: Side; target: Side } {
+export type Side = { table: string; ts: string };
+export function sides(
+  stream: StreamName,
+  direction: BackfillDirection
+): { source: Side; target: Side } {
   const legacy: Side =
     stream === 'envelopes'
       ? { table: 'ingest_envelopes', ts: 'received_at' }
@@ -56,7 +59,7 @@ function sides(stream: StreamName, direction: BackfillDirection): { source: Side
     : { source: daily, target: legacy };
 }
 
-const envelopeColumns = [
+export const envelopeColumns = [
   'id',
   'received_at',
   'ingest_client_id',
@@ -70,7 +73,7 @@ const envelopeColumns = [
   'payload_hash',
   'redacted'
 ];
-const eventColumns = [
+export const eventColumns = [
   'id',
   'occurred_at',
   'received_at',
@@ -95,7 +98,7 @@ const eventColumns = [
   'context',
   'breadcrumbs'
 ];
-const processingColumns = [
+export const processingColumns = [
   'received_at',
   'state',
   'attempt_count',
