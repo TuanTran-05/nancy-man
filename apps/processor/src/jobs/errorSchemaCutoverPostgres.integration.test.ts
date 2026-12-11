@@ -10,6 +10,11 @@ import {
 } from '../../../../packages/db/src/opsSchemaAdmission.js';
 import { PostgresIngestStore } from '../../../api/src/modules/ingest/postgresIngestStore.js';
 import { createPoolDatabase } from '../../../api/src/runtime/poolDatabase.js';
+import {
+  createPostgresAlertDeliveryStore,
+  dispatchPending
+} from '../../../notifier/src/outbox/dispatchPending.js';
+import type { SafeAlert } from '../../../notifier/src/channels/safeAlert.js';
 import { PostgresIssueRepository } from '../issues/postgresIssueRepository.js';
 import { PostgresProcessorQueue } from '../queue/postgresProcessorQueue.js';
 import {
@@ -121,6 +126,98 @@ describe.skipIf(!adminUrl)('OM-27d error schema cutover fence (real PostgreSQL)'
     expect(firstClaim?.claimToken).toBeDefined();
     expect(secondClaim?.claimToken).toBeDefined();
 
+    const senderIssueId = randomUUID();
+    const senderRuleId = randomUUID();
+    const senderNow = new Date();
+    await query(
+      `INSERT INTO error_issues
+        (id, fingerprint, title, source, severity, first_seen_at, last_seen_at)
+       VALUES ($1, $2, 'cutover sender fixture', 'api', 'critical', $3, $3)`,
+      [senderIssueId, `om27d-s-${senderIssueId}`, senderNow]
+    );
+    await query(
+      `INSERT INTO alert_rules
+        (id, rule_name, minimum_severity, notification_channel, destination_reference)
+       VALUES ($1, $2, 'critical', 'zalo', 'fixture-recipient')`,
+      [senderRuleId, `om27d-s-${senderRuleId}`]
+    );
+    for (const recipientReference of ['receipt-ref', 'ambiguous-ref']) {
+      const alert = {
+        severity: 'critical',
+        issueId: senderIssueId,
+        title: 'Cutover sender fixture',
+        service: 'ops-test',
+        release: 'fixture',
+        occurrenceCount: 1,
+        firstSeenAt: senderNow.toISOString(),
+        lastSeenAt: senderNow.toISOString(),
+        issueUrl: 'https://example.invalid/issues/fixture'
+      };
+      await query(
+        `INSERT INTO alert_deliveries
+          (id, issue_id, alert_rule_id, delivery_kind, notification_channel, dedup_key,
+           requested_at, metadata, transition_id, recipient_ref, recipient_generation, route_key,
+           dispatch_state)
+         VALUES ($1, $2, $3, 'new', 'zalo', $4, $5, $6::jsonb, $7, $8, 7, 'zalo', 'pending')`,
+        [
+          randomUUID(),
+          senderIssueId,
+          senderRuleId,
+          `om27d-s-${recipientReference}`,
+          senderNow,
+          JSON.stringify({ recipientReference, alert }),
+          `om27d-transition-${recipientReference}`,
+          recipientReference
+        ]
+      );
+    }
+    const senderStore = createPostgresAlertDeliveryStore(database);
+    const recipientChecks: string[] = [];
+    const sentRecipients: string[] = [];
+    const recipientVerifierStub = async (recipientId: string, generation: number) => {
+      recipientChecks.push(`${recipientId}:${generation}`);
+      return 'allowed' as const;
+    };
+    const providerStub = async (_message: SafeAlert, recipient: string) => {
+      sentRecipients.push(recipient);
+      if (recipient === 'ambiguous-ref') throw new Error('provider timeout after dispatch');
+      return { receiptId: 'provider-stub-receipt-1' };
+    };
+    const dispatch = () =>
+      dispatchPending({
+        store: senderStore,
+        recipientCheck: recipientVerifierStub,
+        send: providerStub,
+        now: new Date(),
+        signal: new AbortController().signal,
+        owner: 'om27d-s-test'
+      });
+    const senderOutcomes = () =>
+      query<{
+        recipient_ref: string;
+        dispatch_state: string;
+        provider_message_id: string | null;
+        failure_code: string | null;
+      }>(
+        `SELECT recipient_ref, dispatch_state, provider_message_id, failure_code
+         FROM alert_deliveries WHERE issue_id = $1 ORDER BY recipient_ref`,
+        [senderIssueId]
+      );
+    const expectedSenderOutcomes = [
+      {
+        recipient_ref: 'ambiguous-ref',
+        dispatch_state: 'ambiguous',
+        provider_message_id: null,
+        failure_code: 'DELIVERY_AMBIGUOUS'
+      },
+      {
+        recipient_ref: 'receipt-ref',
+        dispatch_state: 'sent',
+        provider_message_id: 'provider-stub-receipt-1',
+        failure_code: null
+      }
+    ];
+
     let release!: () => void;
     const barrier = new Promise<void>((resolve) => {
       release = resolve;
@@ -154,6 +251,10 @@ describe.skipIf(!adminUrl)('OM-27d error schema cutover fence (real PostgreSQL)'
     try {
       await new Promise((resolve) => setTimeout(resolve, 150));
       expect(closeResolved).toBe(false);
+      await expect(dispatch()).resolves.toEqual({ sent: 1, ambiguous: 1, skipped: 0 });
+      expect(recipientChecks.sort()).toEqual(['ambiguous-ref:7', 'receipt-ref:7']);
+      expect(sentRecipients.sort()).toEqual(['ambiguous-ref', 'receipt-ref']);
+      await expect(senderOutcomes()).resolves.toEqual(expectedSenderOutcomes);
     } finally {
       release();
     }
@@ -209,6 +310,10 @@ describe.skipIf(!adminUrl)('OM-27d error schema cutover fence (real PostgreSQL)'
         watermark: watermark(1n)
       })
     ).resolves.toEqual({ epoch: 2n });
+    await expect(senderOutcomes()).resolves.toEqual(expectedSenderOutcomes);
+    await expect(dispatch()).resolves.toEqual({ sent: 0, ambiguous: 0, skipped: 0 });
+    expect(sentRecipients).toEqual(['ambiguous-ref', 'receipt-ref']);
+    expect(recipientChecks).toHaveLength(2);
     await expect(
       issueRepository.withTransaction(firstClaim!.claimToken, (transaction) =>
         transaction.markProcessed(firstClaim!.claimToken)
@@ -244,6 +349,10 @@ describe.skipIf(!adminUrl)('OM-27d error schema cutover fence (real PostgreSQL)'
         watermark: watermark(2n)
       })
     ).resolves.toEqual({ epoch: 3n });
+    await expect(senderOutcomes()).resolves.toEqual(expectedSenderOutcomes);
+    await expect(dispatch()).resolves.toEqual({ sent: 0, ambiguous: 0, skipped: 0 });
+    expect(sentRecipients).toEqual(['ambiguous-ref', 'receipt-ref']);
+    expect(recipientChecks).toHaveLength(2);
     await expect(
       issueRepository2.withTransaction(v2Claim!.claimToken, (transaction) =>
         transaction.markProcessed(v2Claim!.claimToken)

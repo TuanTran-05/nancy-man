@@ -96,7 +96,19 @@ export type ZaloLinkConsumeResult =
 export interface ZaloRecipientRecord {
   recipientHash: string;
   recipientCiphertext: string;
+  principalId?: string;
+  principalNs?: 'ops_user' | 'platform_staff';
+  linkGeneration?: number;
 }
+
+export type AlertSenderLease = {
+  owner: 'ops_web' | 'ops_api';
+  mode: 'legacy' | 'v2';
+  generation: number;
+  token: string;
+};
+
+export type CurrentRecipientStatus = 'allowed' | 'revoked' | 'unavailable';
 
 export interface OpsStore {
   recordSample(sample: MonitorSample): void;
@@ -112,15 +124,53 @@ export interface OpsStore {
   enqueueDelivery(
     input: Omit<AlertDelivery, 'id' | 'attemptCount' | 'state'> & {
       recipientCiphertext: string;
+      recipientHash?: string;
+      recipientPrincipalId?: string;
+      recipientPrincipalNs?: 'ops_user' | 'platform_staff';
+      recipientGeneration?: number;
     }
   ): AlertDelivery;
   hasDelivery(input: { incidentId: string; kind: AlertDelivery['kind']; since?: string }): boolean;
-  claimDueDeliveries(now: string, limit: number): AlertDeliveryRecord[];
-  completeDelivery(id: string): void;
+  hasDeliveryV2(input: { incidentId: string; kind: AlertDelivery['kind']; since?: string }): boolean;
+  enqueueDeliveryV2(
+    input: Omit<AlertDelivery, 'id' | 'attemptCount' | 'state'> & {
+      recipientCiphertext: string;
+      recipientHash?: string;
+      recipientPrincipalId?: string;
+      recipientPrincipalNs?: 'ops_user' | 'platform_staff';
+      recipientGeneration?: number;
+    }
+  ): AlertDelivery;
+  claimDueDeliveries(now: string, limit: number, lease: AlertSenderLease): AlertDeliveryRecord[];
+  claimDueDeliveriesV2(now: string, limit: number, lease: AlertSenderLease): AlertDeliveryRecord[];
+  completeDelivery(id: string, lease: AlertSenderLease, providerMessageId?: string): void;
+  completeDeliveryV2(id: string, lease: AlertSenderLease, providerMessageId?: string): void;
   failDelivery(
     id: string,
+    lease: AlertSenderLease,
     input: { state: 'failed' | 'delivery_ambiguous'; errorCode: string; nextAttemptAt: string }
   ): void;
+  failDeliveryV2(
+    id: string,
+    lease: AlertSenderLease,
+    input: { state: 'failed' | 'delivery_ambiguous'; errorCode: string; nextAttemptAt: string }
+  ): void;
+  quarantineDelivery(id: string, lease: AlertSenderLease, errorCode: string): void;
+  quarantineDeliveryV2(id: string, lease: AlertSenderLease, errorCode: string): void;
+  acquireAlertSenderLease(input: {
+    owner: AlertSenderLease['owner'];
+    mode: AlertSenderLease['mode'];
+    now: string;
+    leaseMs: number;
+  }): AlertSenderLease | null;
+  isAlertSenderLeaseCurrent(lease: AlertSenderLease, now: string): boolean;
+  releaseAlertSenderLease(lease: AlertSenderLease, now: string): void;
+  checkCurrentRecipient(input: {
+    principalId: string;
+    principalNs: 'ops_user' | 'platform_staff';
+    generation: number;
+    recipientHash: string;
+  }): CurrentRecipientStatus;
   recordAuditEvent(input: {
     actorId: string | null;
     action: string;
@@ -196,6 +246,10 @@ export interface OpsStore {
 
 export interface AlertDeliveryRecord extends AlertDelivery {
   recipientCiphertext: string;
+  recipientHash: string | null;
+  recipientPrincipalId: string | null;
+  recipientPrincipalNs: 'ops_user' | 'platform_staff' | null;
+  recipientGeneration: number | null;
 }
 
 const cap = (value: string | null, max: number): string | null =>
@@ -242,7 +296,12 @@ const deliveryFromRow = (row: Record<string, unknown>): AlertDelivery => ({
 
 const deliveryRecordFromRow = (row: Record<string, unknown>): AlertDeliveryRecord => ({
   ...deliveryFromRow(row),
-  recipientCiphertext: row.recipient_ciphertext as string
+  recipientCiphertext: row.recipient_ciphertext as string,
+  recipientHash: (row.recipient_hash as string | null) ?? null,
+  recipientPrincipalId: (row.recipient_principal_id as string | null) ?? null,
+  recipientPrincipalNs: (row.recipient_principal_ns as 'ops_user' | 'platform_staff' | null) ?? null,
+  recipientGeneration:
+    (row.recipient_generation as number | null) ?? (row.link_generation as number | null) ?? null
 });
 
 function migrateDeliveryRecipients(
@@ -357,6 +416,327 @@ function ensureZaloLinkPrincipalColumns(db: SqliteDatabase): void {
     db.exec("ALTER TABLE zalo_links ADD COLUMN principal_ns TEXT NOT NULL DEFAULT 'ops_user'");
 }
 
+function ensureColumn(db: SqliteDatabase, table: string, name: string, definition: string): void {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === name))
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+}
+
+function ensureAlertSenderSchema(db: SqliteDatabase, nowIso: string): void {
+  for (const [name, definition] of [
+    ['recipient_hash', 'TEXT'],
+    ['recipient_principal_id', 'TEXT'],
+    ['recipient_principal_ns', 'TEXT'],
+    ['recipient_generation', 'INTEGER'],
+    ['attempt_started_at', 'TEXT'],
+    ['provider_message_id', 'TEXT'],
+    ['sender_generation', 'INTEGER'],
+    ['sender_lease_token', 'TEXT']
+  ] as const)
+    ensureColumn(db, 'alert_deliveries', name, definition);
+  for (const [name, definition] of [
+    ['recipient_principal_id', 'TEXT'],
+    ['recipient_hash', 'TEXT'],
+    ['link_generation', 'INTEGER'],
+    ['attempt_started_at', 'TEXT'],
+    ['provider_message_id', 'TEXT'],
+    ['sender_generation', 'INTEGER'],
+    ['sender_lease_token', 'TEXT']
+  ] as const)
+    ensureColumn(db, 'alert_deliveries_v2', name, definition);
+  ensureColumn(db, 'sender_owner', 'generation', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'sender_owner', 'lease_until', 'TEXT');
+  ensureColumn(db, 'sender_owner', 'lease_token', 'TEXT');
+  ensureColumn(
+    db,
+    'sender_owner',
+    'sender_mode',
+    "TEXT NOT NULL DEFAULT 'legacy' CHECK (sender_mode IN ('legacy', 'v2'))"
+  );
+  db.prepare(
+    `UPDATE alert_deliveries
+     SET state = 'quarantined', last_error_code = 'RECIPIENT_UNVERIFIED'
+     WHERE state IN ('queued', 'failed', 'delivery_ambiguous')
+       AND (recipient_principal_id IS NULL OR recipient_principal_ns IS NULL
+         OR recipient_generation IS NULL OR recipient_hash IS NULL)`
+  ).run();
+  db.prepare(
+    `UPDATE alert_deliveries_v2
+     SET state = 'quarantined', last_error_code = 'RECIPIENT_UNVERIFIED'
+     WHERE state IN ('queued', 'failed', 'delivery_ambiguous')
+       AND (recipient_principal_id IS NULL OR recipient_principal_ns IS NULL
+         OR link_generation IS NULL OR recipient_hash IS NULL)`
+  ).run();
+  db.prepare(
+    `INSERT OR IGNORE INTO sender_owner (singleton, owner, changed_at, generation, sender_mode)
+     VALUES (1, 'ops_api', ?, 1, 'legacy')`
+  ).run(nowIso);
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_deliveries_v2_due ON alert_deliveries_v2 (state, next_attempt_at)'
+  );
+}
+
+type EnqueueAlertInput = Omit<AlertDelivery, 'id' | 'attemptCount' | 'state'> & {
+  recipientCiphertext: string;
+  recipientHash?: string;
+  recipientPrincipalId?: string;
+  recipientPrincipalNs?: 'ops_user' | 'platform_staff';
+  recipientGeneration?: number;
+};
+
+function enqueueAlertRow(
+  db: SqliteDatabase,
+  table: 'alert_deliveries' | 'alert_deliveries_v2',
+  input: EnqueueAlertInput,
+  createdAt: string
+): AlertDelivery {
+  const id = randomUUID();
+  if (table === 'alert_deliveries') {
+    db.prepare(
+      `INSERT INTO alert_deliveries
+        (id, incident_id, recipient_ciphertext, recipient_hash, recipient_principal_id,
+         recipient_principal_ns, recipient_generation, kind, state, attempt_count,
+         next_attempt_at, last_error_code, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, NULL, ?)`
+    ).run(
+      id,
+      input.incidentId,
+      input.recipientCiphertext,
+      input.recipientHash ?? null,
+      input.recipientPrincipalId ?? null,
+      input.recipientPrincipalNs ?? null,
+      input.recipientGeneration ?? null,
+      input.kind,
+      input.nextAttemptAt,
+      createdAt
+    );
+  } else {
+    db.prepare(
+      `INSERT INTO alert_deliveries_v2
+        (id, incident_id, recipient_principal_ns, recipient_principal_id, recipient_hash,
+         link_generation, recipient_ciphertext, kind, state, attempt_count,
+         next_attempt_at, last_error_code, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, NULL, ?)`
+    ).run(
+      id,
+      input.incidentId,
+      input.recipientPrincipalNs ?? 'ops_user',
+      input.recipientPrincipalId ?? null,
+      input.recipientHash ?? null,
+      input.recipientGeneration ?? null,
+      input.recipientCiphertext,
+      input.kind,
+      input.nextAttemptAt,
+      createdAt
+    );
+  }
+  const row = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(id) as Record<string, unknown>;
+  return deliveryFromRow(row);
+}
+
+function claimAlertRows(
+  db: SqliteDatabase,
+  table: 'alert_deliveries' | 'alert_deliveries_v2',
+  nowIso: string,
+  limit: number,
+  lease: AlertSenderLease
+): AlertDeliveryRecord[] {
+  const boundedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+  const transaction = db.transaction(() => {
+    const sender = db
+      .prepare(
+        `SELECT owner, sender_mode, generation, lease_until, lease_token
+         FROM sender_owner WHERE singleton = 1`
+      )
+      .get() as
+      | {
+          owner: string;
+          sender_mode: string;
+          generation: number;
+          lease_until: string | null;
+          lease_token: string | null;
+        }
+      | undefined;
+    if (
+      !sender ||
+      sender.owner !== lease.owner ||
+      sender.sender_mode !== lease.mode ||
+      sender.generation !== lease.generation ||
+      sender.lease_token !== lease.token ||
+      !sender.lease_until ||
+      sender.lease_until <= nowIso
+    )
+      return [];
+    const rows = db
+      .prepare(
+        `SELECT * FROM ${table}
+         WHERE next_attempt_at <= ?
+           AND ((state = 'queued') OR (state = 'failed' AND attempt_count < 5))
+         ORDER BY next_attempt_at ASC, id ASC LIMIT ?`
+      )
+      .all(nowIso, boundedLimit) as Array<Record<string, unknown>>;
+    const claimed: AlertDeliveryRecord[] = [];
+    for (const row of rows) {
+      const result = db
+        .prepare(
+          `UPDATE ${table}
+           SET state = 'sending', attempt_count = attempt_count + 1,
+               attempt_started_at = ?, sender_generation = ?, sender_lease_token = ?
+           WHERE id = ? AND ((state = 'queued') OR (state = 'failed' AND attempt_count < 5))`
+        )
+        .run(nowIso, lease.generation, lease.token, row.id);
+      if (result.changes !== 1) continue;
+      claimed.push(
+        deliveryRecordFromRow(
+          db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(row.id) as Record<string, unknown>
+        )
+      );
+    }
+    return claimed;
+  });
+  return transaction.immediate();
+}
+
+function completeAlertRow(
+  db: SqliteDatabase,
+  table: 'alert_deliveries' | 'alert_deliveries_v2',
+  id: string,
+  lease: AlertSenderLease,
+  providerMessageId?: string
+): void {
+  db.prepare(
+    `UPDATE ${table}
+     SET state = 'sent', last_error_code = NULL, provider_message_id = ?,
+         sender_lease_token = NULL
+     WHERE id = ? AND state = 'sending' AND sender_generation = ? AND sender_lease_token = ?
+       AND EXISTS (
+         SELECT 1 FROM sender_owner WHERE singleton = 1 AND owner = ? AND sender_mode = ?
+           AND generation = ? AND lease_token = ?
+       )`
+  ).run(providerMessageId ?? null, id, lease.generation, lease.token, lease.owner, lease.mode, lease.generation, lease.token);
+}
+
+function failAlertRow(
+  db: SqliteDatabase,
+  table: 'alert_deliveries' | 'alert_deliveries_v2',
+  id: string,
+  lease: AlertSenderLease,
+  input: { state: 'failed' | 'delivery_ambiguous'; errorCode: string; nextAttemptAt: string }
+): void {
+  db.prepare(
+    `UPDATE ${table}
+     SET state = ?, last_error_code = ?, next_attempt_at = ?, sender_lease_token = NULL
+     WHERE id = ? AND state = 'sending' AND sender_generation = ? AND sender_lease_token = ?
+       AND EXISTS (
+         SELECT 1 FROM sender_owner WHERE singleton = 1 AND owner = ? AND sender_mode = ?
+           AND generation = ? AND lease_token = ?
+       )`
+  ).run(
+    input.state,
+    cap(input.errorCode, 120),
+    input.nextAttemptAt,
+    id,
+    lease.generation,
+    lease.token,
+    lease.owner,
+    lease.mode,
+    lease.generation,
+    lease.token
+  );
+}
+
+function quarantineAlertRow(
+  db: SqliteDatabase,
+  table: 'alert_deliveries' | 'alert_deliveries_v2',
+  id: string,
+  lease: AlertSenderLease,
+  errorCode: string
+): void {
+  db.prepare(
+    `UPDATE ${table}
+     SET state = 'quarantined', last_error_code = ?, next_attempt_at = ?, sender_lease_token = NULL
+     WHERE id = ? AND state = 'sending' AND sender_generation = ? AND sender_lease_token = ?
+       AND EXISTS (
+         SELECT 1 FROM sender_owner WHERE singleton = 1 AND owner = ? AND sender_mode = ?
+           AND generation = ? AND lease_token = ?
+       )`
+  ).run(
+    cap(errorCode, 120),
+    '9999-12-31T23:59:59.999Z',
+    id,
+    lease.generation,
+    lease.token,
+    lease.owner,
+    lease.mode,
+    lease.generation,
+    lease.token
+  );
+}
+
+function handoffLegacyDeliveriesToV2(db: SqliteDatabase): void {
+  db.prepare(
+    `INSERT OR IGNORE INTO alert_deliveries_v2
+      (id, incident_id, recipient_principal_ns, recipient_principal_id, recipient_hash,
+       link_generation, recipient_ciphertext, kind, state, attempt_count, next_attempt_at,
+       last_error_code, created_at, attempt_started_at, provider_message_id)
+     SELECT id, incident_id, COALESCE(recipient_principal_ns, 'ops_user'), recipient_principal_id,
+       recipient_hash, recipient_generation, recipient_ciphertext, kind, state, attempt_count,
+       next_attempt_at, last_error_code, created_at, attempt_started_at, provider_message_id
+     FROM alert_deliveries
+     WHERE state IN ('queued', 'failed', 'delivery_ambiguous')`
+  ).run();
+  db.prepare(
+    `UPDATE alert_deliveries SET state = 'handed_off', sender_lease_token = NULL
+     WHERE state IN ('queued', 'failed', 'delivery_ambiguous')
+       AND id IN (SELECT id FROM alert_deliveries_v2)`
+  ).run();
+}
+
+function handoffV2DeliveriesToLegacy(db: SqliteDatabase): void {
+  db.prepare(
+    `INSERT OR IGNORE INTO alert_deliveries
+      (id, incident_id, recipient_ciphertext, recipient_hash, recipient_principal_id,
+       recipient_principal_ns, recipient_generation, kind, state, attempt_count,
+       next_attempt_at, last_error_code, created_at, attempt_started_at, provider_message_id)
+     SELECT id, incident_id, recipient_ciphertext, recipient_hash, recipient_principal_id,
+       recipient_principal_ns, link_generation, kind, state, attempt_count, next_attempt_at,
+       last_error_code, created_at, attempt_started_at, provider_message_id
+     FROM alert_deliveries_v2
+     WHERE state IN ('queued', 'failed', 'delivery_ambiguous')`
+  ).run();
+  db.prepare(
+    `UPDATE alert_deliveries AS legacy
+     SET recipient_ciphertext = (SELECT current.recipient_ciphertext FROM alert_deliveries_v2 AS current WHERE current.id = legacy.id),
+         recipient_hash = (SELECT current.recipient_hash FROM alert_deliveries_v2 AS current WHERE current.id = legacy.id),
+         recipient_principal_id = (SELECT current.recipient_principal_id FROM alert_deliveries_v2 AS current WHERE current.id = legacy.id),
+         recipient_principal_ns = (SELECT current.recipient_principal_ns FROM alert_deliveries_v2 AS current WHERE current.id = legacy.id),
+         recipient_generation = (SELECT current.link_generation FROM alert_deliveries_v2 AS current WHERE current.id = legacy.id),
+         state = (SELECT current.state FROM alert_deliveries_v2 AS current WHERE current.id = legacy.id),
+         attempt_count = (SELECT current.attempt_count FROM alert_deliveries_v2 AS current WHERE current.id = legacy.id),
+         next_attempt_at = (SELECT current.next_attempt_at FROM alert_deliveries_v2 AS current WHERE current.id = legacy.id),
+         last_error_code = (SELECT current.last_error_code FROM alert_deliveries_v2 AS current WHERE current.id = legacy.id),
+         attempt_started_at = (SELECT current.attempt_started_at FROM alert_deliveries_v2 AS current WHERE current.id = legacy.id),
+         provider_message_id = (SELECT current.provider_message_id FROM alert_deliveries_v2 AS current WHERE current.id = legacy.id)
+     WHERE legacy.state = 'handed_off'
+       AND legacy.id IN (
+         SELECT id FROM alert_deliveries_v2 WHERE state IN ('queued', 'failed', 'delivery_ambiguous')
+       )`
+  ).run();
+  db.prepare(
+    `UPDATE alert_deliveries AS legacy
+     SET state = 'sent', attempt_count = current.attempt_count,
+         provider_message_id = current.provider_message_id, last_error_code = NULL,
+         sender_lease_token = NULL
+     FROM alert_deliveries_v2 AS current
+     WHERE legacy.id = current.id AND legacy.state = 'handed_off' AND current.state = 'sent'`
+  ).run();
+  db.prepare(
+    `UPDATE alert_deliveries_v2 SET state = 'handed_off', sender_lease_token = NULL
+     WHERE state IN ('queued', 'failed', 'delivery_ambiguous')
+       AND id IN (SELECT id FROM alert_deliveries)`
+  ).run();
+}
+
 export function createOpsStore(
   path: string,
   now: () => Date = () => new Date(),
@@ -391,6 +771,7 @@ export function createOpsStore(
         db.prepare('UPDATE schema_version SET version = ?').run(SCHEMA_VERSION);
     }
     ensureZaloLinkPrincipalColumns(db);
+    ensureAlertSenderSchema(db, now().toISOString());
     db.exec(
       'CREATE INDEX IF NOT EXISTS idx_zalo_link_codes_principal_expiry ON zalo_link_codes (principal_id, expires_at)'
     );
@@ -532,77 +913,160 @@ export function createOpsStore(
     },
 
     enqueueDelivery(input) {
-      const id = randomUUID();
-      const createdAt = now().toISOString();
-      db.prepare(
-        `INSERT INTO alert_deliveries
-          (id, incident_id, recipient_ciphertext, kind, state, attempt_count, next_attempt_at, last_error_code, created_at)
-         VALUES (?, ?, ?, ?, 'queued', 0, ?, NULL, ?)`
-      ).run(
-        id,
-        input.incidentId,
-        input.recipientCiphertext,
-        input.kind,
-        input.nextAttemptAt,
-        createdAt
-      );
-      return deliveryFromRow(
-        db.prepare('SELECT * FROM alert_deliveries WHERE id = ?').get(id) as Record<string, unknown>
-      );
+      return enqueueAlertRow(db, 'alert_deliveries', input, now().toISOString());
+    },
+
+    enqueueDeliveryV2(input) {
+      return enqueueAlertRow(db, 'alert_deliveries_v2', input, now().toISOString());
     },
 
     hasDelivery(input) {
       const row = db
         .prepare(
-          `SELECT 1 FROM alert_deliveries WHERE incident_id = ? AND kind = ? ${input.since ? 'AND created_at >= ?' : ''} LIMIT 1`
+          `SELECT 1 FROM alert_deliveries WHERE incident_id = ? AND kind = ? ${input.since ? 'AND created_at >= ?' : ''}
+           UNION ALL
+           SELECT 1 FROM alert_deliveries_v2 WHERE incident_id = ? AND kind = ? ${input.since ? 'AND created_at >= ?' : ''}
+           LIMIT 1`
         )
         .get(
           ...(input.since
-            ? [input.incidentId, input.kind, input.since]
-            : [input.incidentId, input.kind])
+            ? [input.incidentId, input.kind, input.since, input.incidentId, input.kind, input.since]
+            : [input.incidentId, input.kind, input.incidentId, input.kind])
         );
       return Boolean(row);
     },
 
-    claimDueDeliveries(nowIso, limit) {
-      const boundedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    hasDeliveryV2(input) {
+      const row = db
+        .prepare(
+          `SELECT 1 FROM alert_deliveries_v2 WHERE incident_id = ? AND kind = ? ${input.since ? 'AND created_at >= ?' : ''}
+           UNION ALL
+           SELECT 1 FROM alert_deliveries WHERE incident_id = ? AND kind = ? ${input.since ? 'AND created_at >= ?' : ''}
+           LIMIT 1`
+        )
+        .get(
+          ...(input.since
+            ? [input.incidentId, input.kind, input.since, input.incidentId, input.kind, input.since]
+            : [input.incidentId, input.kind, input.incidentId, input.kind])
+        );
+      return Boolean(row);
+    },
+
+    claimDueDeliveries(nowIso, limit, lease) {
+      if (lease.mode !== 'legacy') return [];
+      return claimAlertRows(db, 'alert_deliveries', nowIso, limit, lease);
+    },
+
+    claimDueDeliveriesV2(nowIso, limit, lease) {
+      if (lease.mode !== 'v2') return [];
+      return claimAlertRows(db, 'alert_deliveries_v2', nowIso, limit, lease);
+    },
+
+    completeDelivery(id, lease, providerMessageId) {
+      if (lease.mode !== 'legacy') return;
+      completeAlertRow(db, 'alert_deliveries', id, lease, providerMessageId);
+    },
+
+    completeDeliveryV2(id, lease, providerMessageId) {
+      if (lease.mode !== 'v2') return;
+      completeAlertRow(db, 'alert_deliveries_v2', id, lease, providerMessageId);
+    },
+
+    failDelivery(id, lease, input) {
+      if (lease.mode !== 'legacy') return;
+      failAlertRow(db, 'alert_deliveries', id, lease, input);
+    },
+
+    failDeliveryV2(id, lease, input) {
+      if (lease.mode !== 'v2') return;
+      failAlertRow(db, 'alert_deliveries_v2', id, lease, input);
+    },
+
+    quarantineDelivery(id, lease, errorCode) {
+      if (lease.mode !== 'legacy') return;
+      quarantineAlertRow(db, 'alert_deliveries', id, lease, errorCode);
+    },
+
+    quarantineDeliveryV2(id, lease, errorCode) {
+      if (lease.mode !== 'v2') return;
+      quarantineAlertRow(db, 'alert_deliveries_v2', id, lease, errorCode);
+    },
+
+    acquireAlertSenderLease(input) {
+      if (!Number.isSafeInteger(input.leaseMs) || input.leaseMs < 1 || input.leaseMs > 120_000)
+        throw new Error('Invalid alert sender lease duration');
       const transaction = db.transaction(() => {
-        const rows = db
+        const current = db
           .prepare(
-            `SELECT * FROM alert_deliveries
-             WHERE next_attempt_at <= ? AND ((state = 'queued') OR (state IN ('failed', 'delivery_ambiguous') AND attempt_count < 5))
-             ORDER BY next_attempt_at ASC LIMIT ?`
+            `SELECT owner, sender_mode, generation, lease_until
+             FROM sender_owner WHERE singleton = 1`
           )
-          .all(nowIso, boundedLimit) as Array<Record<string, unknown>>;
-        const claimed: AlertDeliveryRecord[] = [];
-        for (const row of rows) {
+          .get() as
+          | { owner: 'ops_web' | 'ops_api'; sender_mode: 'legacy' | 'v2'; generation: number; lease_until: string | null }
+          | undefined;
+        if (!current || (current.lease_until !== null && current.lease_until > input.now)) return null;
+        const generation = current.generation + 1;
+        const token = randomUUID();
+        const leaseUntil = new Date(Date.parse(input.now) + input.leaseMs).toISOString();
+        db.prepare(
+          `UPDATE sender_owner SET owner = ?, sender_mode = ?, generation = ?,
+             lease_until = ?, lease_token = ?, changed_at = ? WHERE singleton = 1`
+        ).run(input.owner, input.mode, generation, leaseUntil, token, input.now);
+        for (const table of ['alert_deliveries', 'alert_deliveries_v2'] as const) {
           db.prepare(
-            "UPDATE alert_deliveries SET state = 'sending', attempt_count = attempt_count + 1 WHERE id = ?"
-          ).run(row.id);
-          claimed.push(
-            deliveryRecordFromRow(
-              db.prepare('SELECT * FROM alert_deliveries WHERE id = ?').get(row.id) as Record<
-                string,
-                unknown
-              >
-            )
-          );
+            `UPDATE ${table}
+             SET state = 'delivery_ambiguous', last_error_code = 'SENDER_LEASE_EXPIRED',
+                 next_attempt_at = '9999-12-31T23:59:59.999Z', sender_lease_token = NULL
+             WHERE state = 'sending' AND sender_lease_token IS NOT NULL
+               AND sender_lease_token <> ?`
+          ).run(token);
         }
-        return claimed;
+        if (input.mode === 'v2') handoffLegacyDeliveriesToV2(db);
+        else handoffV2DeliveriesToLegacy(db);
+        return { owner: input.owner, mode: input.mode, generation, token };
       });
-      return transaction();
+      return transaction.immediate();
     },
 
-    completeDelivery(id) {
-      db.prepare(
-        "UPDATE alert_deliveries SET state = 'sent', last_error_code = NULL WHERE id = ?"
-      ).run(id);
+    isAlertSenderLeaseCurrent(lease, nowIso) {
+      const row = db
+        .prepare(
+          `SELECT 1 FROM sender_owner WHERE singleton = 1 AND owner = ? AND sender_mode = ?
+           AND generation = ? AND lease_token = ? AND lease_until > ?`
+        )
+        .get(lease.owner, lease.mode, lease.generation, lease.token, nowIso);
+      return Boolean(row);
     },
 
-    failDelivery(id, input) {
+    releaseAlertSenderLease(lease, releasedAt) {
       db.prepare(
-        'UPDATE alert_deliveries SET state = ?, last_error_code = ?, next_attempt_at = ? WHERE id = ?'
-      ).run(input.state, cap(input.errorCode, 120), input.nextAttemptAt, id);
+        `UPDATE sender_owner SET lease_until = NULL, lease_token = NULL, changed_at = ?
+         WHERE singleton = 1 AND owner = ? AND sender_mode = ? AND generation = ? AND lease_token = ?`
+      ).run(releasedAt, lease.owner, lease.mode, lease.generation, lease.token);
+    },
+
+    checkCurrentRecipient(input) {
+      if (input.principalNs === 'platform_staff') return 'unavailable';
+      if (input.principalNs !== 'ops_user') return 'unavailable';
+      const link = db
+        .prepare(
+          `SELECT chat_id_hash, disabled_at, link_generation FROM zalo_links
+           WHERE principal_id = ? AND principal_ns = 'ops_user'`
+        )
+        .get(input.principalId) as
+        | { chat_id_hash: string; disabled_at: string | null; link_generation: number }
+        | undefined;
+      if (
+        !link ||
+        link.disabled_at !== null ||
+        link.chat_id_hash !== input.recipientHash ||
+        link.link_generation !== input.generation
+      )
+        return 'revoked';
+      const account = db
+        .prepare('SELECT disabled_at FROM accounts WHERE id = ?')
+        .get(input.principalId) as { disabled_at: string | null } | undefined;
+      return account && account.disabled_at === null ? 'allowed' : 'revoked';
     },
 
     recordAuditEvent(input) {
@@ -1212,7 +1676,8 @@ export function createOpsStore(
              chat_id_ciphertext = excluded.chat_id_ciphertext,
              linked_at = excluded.linked_at,
              last_seen_at = excluded.last_seen_at,
-             disabled_at = NULL`
+             disabled_at = NULL,
+             link_generation = zalo_links.link_generation + 1`
         ).run(
           code.principal_id,
           input.chatIdHash,
@@ -1250,7 +1715,7 @@ export function createOpsStore(
 
     disableZaloLink(principalId, disabledAt) {
       db.prepare(
-        'UPDATE zalo_links SET disabled_at = ?, last_seen_at = ? WHERE principal_id = ? AND disabled_at IS NULL'
+        'UPDATE zalo_links SET disabled_at = ?, last_seen_at = ?, link_generation = link_generation + 1 WHERE principal_id = ? AND disabled_at IS NULL'
       ).run(disabledAt, disabledAt, principalId);
     },
 
@@ -1258,13 +1723,22 @@ export function createOpsStore(
       return (
         db
           .prepare(
-            `SELECT chat_id_hash, chat_id_ciphertext
+            `SELECT chat_id_hash, chat_id_ciphertext, principal_id, principal_ns, link_generation
              FROM zalo_links WHERE disabled_at IS NULL ORDER BY linked_at ASC`
           )
-          .all() as Array<{ chat_id_hash: string; chat_id_ciphertext: string }>
+          .all() as Array<{
+          chat_id_hash: string;
+          chat_id_ciphertext: string;
+          principal_id: string;
+          principal_ns: 'ops_user' | 'platform_staff';
+          link_generation: number;
+        }>
       ).map((row) => ({
         recipientHash: row.chat_id_hash,
-        recipientCiphertext: row.chat_id_ciphertext
+        recipientCiphertext: row.chat_id_ciphertext,
+        principalId: row.principal_id,
+        principalNs: row.principal_ns,
+        linkGeneration: row.link_generation
       }));
     },
 

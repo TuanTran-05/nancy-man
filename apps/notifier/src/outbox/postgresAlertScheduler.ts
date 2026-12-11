@@ -39,6 +39,7 @@ export class PostgresAlertScheduler {
         enqueue: (input: {
           issue: AlertIssue;
           event: 'created' | 'regressed' | 'resolved' | 'tick';
+        transitionId: string;
           occurredAt: Date;
         }) => Promise<void>;
       };
@@ -64,15 +65,13 @@ export class PostgresAlertScheduler {
         JOIN error_issues AS issue ON issue.id = activity.issue_id
         WHERE activity.activity_type IN ('created', 'regressed', 'resolved')
           AND issue.status <> 'ignored'
+          AND activity.occurred_at >= (
+            SELECT started_at FROM alert_sender_watermark WHERE singleton = true
+          )
           AND NOT EXISTS (
             SELECT 1
             FROM alert_deliveries AS delivery
-            WHERE delivery.issue_id = issue.id
-              AND (
-                (activity.activity_type = 'created' AND delivery.delivery_kind IN ('new', 'digest'))
-                OR (activity.activity_type = 'regressed' AND delivery.delivery_kind = 'regressed')
-                OR (activity.activity_type = 'resolved' AND delivery.delivery_kind = 'resolved')
-              )
+            WHERE delivery.transition_id = activity.id::text
           )
         ORDER BY activity.occurred_at DESC
         LIMIT 100
@@ -82,6 +81,7 @@ export class PostgresAlertScheduler {
       await this.input.outbox.enqueue({
         issue: issue(activity),
         event: activity.event,
+        transitionId: activity.id,
         occurredAt: new Date(activity.occurredAt)
       });
     }
@@ -98,13 +98,22 @@ export class PostgresAlertScheduler {
           issue.last_seen_at AS "lastSeenAt",
           issue.occurrence_count AS "occurrenceCount"
         FROM error_issues AS issue
-        WHERE issue.severity = 'critical' AND issue.status = 'new'
+        WHERE issue.severity = 'critical'
+          AND issue.status = 'new'
+          AND issue.first_seen_at >= (
+            SELECT started_at FROM alert_sender_watermark WHERE singleton = true
+          )
         ORDER BY issue.first_seen_at ASC
         LIMIT 100
       `
     );
     for (const candidate of critical.rows) {
-      await this.input.outbox.enqueue({ issue: issue(candidate), event: 'tick', occurredAt: now });
+      await this.input.outbox.enqueue({
+        issue: issue(candidate),
+        event: 'tick',
+        transitionId: `tick:${candidate.issueId}:${Math.floor(now.getTime() / 60_000)}`,
+        occurredAt: now
+      });
     }
   }
 }

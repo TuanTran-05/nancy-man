@@ -9,7 +9,11 @@ import {
 import type { ErrorClaimToken } from '../jobs/errorSchemaCutover.js';
 import type { NormalizedEvent } from '../normalize/normalizeEvent.js';
 import { PostgresLogIssueLinks } from './postgresLogIssueLinks.js';
-import type { IssueProcessorOperations, IssueProcessorRepository } from './processEnvelope.js';
+import type {
+  IssueProcessorOperations,
+  IssueProcessorRepository,
+  LogIssueProcessorRepository
+} from './processEnvelope.js';
 
 type QueryDatabase = {
   query: <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
@@ -272,7 +276,7 @@ class PostgresIssueOperations implements IssueProcessorOperations {
 
 export class PostgresIssueRepository
   extends PostgresIssueOperations
-  implements IssueProcessorRepository
+  implements IssueProcessorRepository, LogIssueProcessorRepository
 {
   constructor(
     private readonly transactionDatabase: OpsRuntimeDatabase,
@@ -320,6 +324,17 @@ export class PostgresIssueRepository
         }
         return operation(new PostgresIssueOperations(database, this.generation, claimToken));
       }
+    });
+  }
+
+  async withLogTransaction<T>(
+    operation: (repository: IssueProcessorOperations) => Promise<T>
+  ): Promise<T> {
+    return withOpsGeneration({
+      database: this.transactionDatabase,
+      schemaVersion: this.generation.schemaVersion,
+      epoch: this.generation.epoch,
+      work: (database) => operation(new PostgresIssueOperations(database, this.generation))
     });
   }
 }

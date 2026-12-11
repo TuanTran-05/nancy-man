@@ -31,7 +31,7 @@ describe('scheduleIssueAlerts', () => {
           minimumSeverity: 'high',
           source: 'database',
           channel: 'email',
-          recipientReference: 'on-call@thienuy.edu.vn'
+          recipientReference: 'oncall@example.invalid'
         },
         {
           id: 'rule-not-matched',
@@ -55,7 +55,7 @@ describe('scheduleIssueAlerts', () => {
       {
         ruleId: 'rule-email',
         channel: 'email',
-        recipientReference: 'on-call@thienuy.edu.vn',
+        recipientReference: 'oncall@example.invalid',
         kind: 'new',
         deliverAt: issue.firstSeenAt,
         dedupKey: `${issue.id}:new:rule-email`
@@ -63,7 +63,7 @@ describe('scheduleIssueAlerts', () => {
     ]);
   });
 
-  it('retains the five-minute High aggregation window and stable delivery key', () => {
+  it('retains the approved fifteen-minute High aggregation window and stable delivery key', () => {
     const highIssue = { ...issue, severity: 'high' as const, source: 'api' };
     const [delivery] = scheduleIssueAlerts({
       issue: highIssue,
@@ -74,7 +74,7 @@ describe('scheduleIssueAlerts', () => {
           id: 'rule-email',
           minimumSeverity: 'high',
           channel: 'email',
-          recipientReference: 'on-call@thienuy.edu.vn'
+          recipientReference: 'oncall@example.invalid'
         }
       ]
     });
@@ -82,10 +82,10 @@ describe('scheduleIssueAlerts', () => {
     expect(delivery).toEqual({
       ruleId: 'rule-email',
       channel: 'email',
-      recipientReference: 'on-call@thienuy.edu.vn',
+      recipientReference: 'oncall@example.invalid',
       kind: 'digest',
-      deliverAt: new Date('2026-08-22T08:05:00.000Z'),
-      dedupKey: `${issue.id}:digest:2026-08-22T08:05:rule-email`
+      deliverAt: new Date('2026-08-22T08:15:00.000Z'),
+      dedupKey: `${issue.id}:digest:2026-08-22T08:00:rule-email`
     });
   });
 });

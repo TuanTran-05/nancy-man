@@ -43,6 +43,26 @@ describe('Zalo delivery recipient confidentiality', () => {
     const databasePath = join(directory, 'ops.sqlite');
     const rawRecipient = 'RAW-ZALO-RECIPIENT-FRESH-483902';
     const store = createOpsStore(databasePath, () => now, recipientKey);
+    store.createAccount({
+      id: 'linked-ops',
+      username: 'linked-ops',
+      passwordHash: 'hash',
+      totpSecretEnc: 'enc',
+      createdAt: now.toISOString()
+    });
+    store.createZaloLinkCode({
+      codeHash: 'fresh-link-code',
+      principalId: 'linked-ops',
+      expiresAt: '2026-08-23T00:10:00.000Z',
+      createdAt: now.toISOString()
+    });
+    store.consumeZaloLink({
+      codeHash: 'fresh-link-code',
+      chatIdHash: 'fresh-recipient-hash',
+      chatIdCiphertext: encryptSecret(rawRecipient, recipientKey),
+      eventId: 'fresh-link-event',
+      now: now.toISOString()
+    });
     const sender = vi.fn(async () => ({ messageId: 'sent' }));
     const service = createAlertService({
       store,
@@ -50,7 +70,10 @@ describe('Zalo delivery recipient confidentiality', () => {
       recipients: [
         {
           recipientHash: 'fresh-recipient-hash',
-          recipientCiphertext: encryptSecret(rawRecipient, recipientKey)
+          recipientCiphertext: encryptSecret(rawRecipient, recipientKey),
+          principalId: 'linked-ops',
+          principalNs: 'ops_user',
+          linkGeneration: 1
         }
       ],
       recipientKey,
@@ -99,7 +122,7 @@ describe('Zalo delivery recipient confidentiality', () => {
 
       await service.deliverDueAlerts(new Date(now.getTime() + 1));
       expect(sender).toHaveBeenCalledWith(
-        expect.objectContaining({ recipientId: rawRecipient }),
+        expect.objectContaining({ recipientId: rawRecipient, signal: expect.any(AbortSignal) }),
         expect.any(String)
       );
     } finally {
@@ -146,11 +169,7 @@ describe('Zalo delivery recipient confidentiality', () => {
     try {
       await service.deliverDueAlerts(now);
       await service.deliverDueAlerts(new Date(now.getTime() + 60_001));
-      expect(sender).toHaveBeenCalledTimes(2);
-      expect(sender.mock.calls.map(([config]) => config.recipientId)).toEqual([
-        rawRecipient,
-        rawRecipient
-      ]);
+      expect(sender).not.toHaveBeenCalled();
 
       const database = store.getDatabaseForBackup();
       const version = database.prepare('SELECT version FROM schema_version').get() as {
@@ -161,6 +180,9 @@ describe('Zalo delivery recipient confidentiality', () => {
       }>;
       expect(version.version).toBe(4);
       expect(columns.map((column) => column.name)).not.toContain('recipient_id');
+      expect(
+        database.prepare('SELECT state, last_error_code FROM alert_deliveries').all()
+      ).toEqual([{ state: 'quarantined', last_error_code: 'RECIPIENT_UNVERIFIED' }]);
       expect(
         JSON.stringify(database.prepare('SELECT * FROM alert_deliveries').all())
       ).not.toContain(rawRecipient);

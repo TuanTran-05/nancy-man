@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { LogRecord } from '../../../../packages/contracts/src/opsLogs.js';
 
-import type { IssueProcessorOperations, IssueProcessorRepository } from './processEnvelope.js';
+import type {
+  IssueProcessorOperations,
+  LogIssueProcessorRepository
+} from './processEnvelope.js';
 import { processLogRecord, type LogIssueLinkStore } from './processLogRecord.js';
 
 const release = '0123456789abcdef0123456789abcdef01234567';
@@ -31,9 +34,9 @@ function fakeRepository() {
     appendActivity: vi.fn(async () => undefined),
     markProcessed: vi.fn(async () => undefined)
   } satisfies IssueProcessorOperations;
-  const repository: IssueProcessorRepository = {
+  const repository: LogIssueProcessorRepository = {
     ...operations,
-    withTransaction: (work) => work(operations)
+    withLogTransaction: (work) => work(operations)
   };
   return { repository, operations };
 }
@@ -124,7 +127,10 @@ describe('processLogRecord relation provenance (OM-25B)', () => {
       record: vi.fn(async () => ({ recorded: options.recorded ?? true }))
     } satisfies LogIssueLinkStore;
     const ops = { ...operations, logLinks };
-    const repo: IssueProcessorRepository = { ...ops, withTransaction: (work) => work(ops) };
+    const repo: LogIssueProcessorRepository = {
+      ...ops,
+      withLogTransaction: (work) => work(ops)
+    };
     return { repo, operations, logLinks, order };
   }
   const base = { enabled: true, record, admittedSelfCount: 0, receivedAt: new Date() };

@@ -11,6 +11,7 @@ import {
 import { FileSecretResolver } from '../../../api/src/runtime/fileSecretResolver.js';
 import { createPoolDatabase } from '../../../api/src/runtime/poolDatabase.js';
 import { readOpsRuntimeConfig } from '../../../api/src/runtime/runtimeConfig.js';
+import { createPostgresFlagReader } from '../../../api/src/broker/postgresFlagReader.js';
 import {
   createRuntimeTelemetry,
   startRuntimeTelemetryMaintenance
@@ -18,6 +19,11 @@ import {
 import { installNodeTelemetryLifecycle } from '../../../../packages/telemetry-sdk/src/nodeLifecycle.js';
 import { PostgresAlertOutbox } from '../outbox/postgresAlertOutbox.js';
 import { PostgresAlertScheduler } from '../outbox/postgresAlertScheduler.js';
+import {
+  createPostgresAlertDeliveryStore,
+  dispatchPending,
+  type RecipientCheck
+} from '../outbox/dispatchPending.js';
 import { PostgresMetricDedupPartitionScheduler } from '../outbox/postgresMetricDedupPartitionScheduler.js';
 import {
   captureOpsException,
@@ -33,7 +39,15 @@ function wait(milliseconds: number): Promise<void> {
 }
 
 export async function startOpsNotifier(
-  environment: NodeJS.ProcessEnv = process.env
+  environment: NodeJS.ProcessEnv = process.env,
+  dispatchDependencies: {
+    recipientCheck?: RecipientCheck;
+    send?: (
+      message: import('../channels/safeAlert.js').SafeAlert,
+      recipient: string,
+      signal: AbortSignal
+    ) => Promise<{ receiptId?: string }>;
+  } = {}
 ): Promise<{ close: () => Promise<void>; finished: Promise<void> }> {
   const config = readOpsRuntimeConfig(environment);
   const pollIntervalMs = readNotifierPollInterval(environment);
@@ -86,6 +100,8 @@ export async function startOpsNotifier(
     const runtimePool = pool;
     const database = createPoolDatabase(runtimePool);
     await database.query('SELECT 1');
+    const deliveryStore = createPostgresAlertDeliveryStore(database);
+    const featureFlags = createPostgresFlagReader(database);
     const generation = await withCurrentOpsAdmission({
       database,
       work: async (_transaction, current) => current
@@ -100,6 +116,15 @@ export async function startOpsNotifier(
         })
     });
     let stopping = false;
+    const senderAbort = new AbortController();
+    const recipientCheck =
+      dispatchDependencies.recipientCheck ??
+      (async (): Promise<'unavailable'> => 'unavailable');
+    const send =
+      dispatchDependencies.send ??
+      (async () => {
+        throw new Error('NOTIFIER_PROVIDER_NOT_CONFIGURED');
+      });
     const finished = (async () => {
       while (!stopping) {
         const now = new Date();
@@ -111,9 +136,23 @@ export async function startOpsNotifier(
           work: async (transaction) =>
             new PostgresAlertScheduler({
               database: transaction,
-              outbox: new PostgresAlertOutbox(transaction)
+              outbox: new PostgresAlertOutbox({
+                query: transaction.query,
+                transaction: (operation) => operation(transaction)
+              })
             }).schedule(now)
         });
+        const senderEnabled = (await featureFlags.read()).alert_sender_pg === true;
+        if (senderEnabled && !senderAbort.signal.aborted) {
+          await dispatchPending({
+            store: deliveryStore,
+            recipientCheck,
+            send,
+            now,
+            signal: senderAbort.signal,
+            owner: 'ops_notifier'
+          });
+        }
         if (!stopping) await wait(pollIntervalMs);
       }
     })();
@@ -123,6 +162,7 @@ export async function startOpsNotifier(
       close: () => {
         closing ??= (async () => {
           stopping = true;
+          senderAbort.abort();
           let closeError: unknown;
           try {
             await finished;

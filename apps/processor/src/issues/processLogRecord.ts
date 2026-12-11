@@ -2,9 +2,9 @@ import type { LogRecord } from '../../../../packages/contracts/src/opsLogs.js';
 
 import type { LogIssueLinkStore } from './postgresLogIssueLinks.js';
 import {
-  processEnvelope,
+  processEnvelopeInTransaction,
   type IssueProcessorOperations,
-  type IssueProcessorRepository
+  type LogIssueProcessorRepository
 } from './processEnvelope.js';
 import { promoteLogIssue, type MatchedStructuredEvent } from './promoteLogIssue.js';
 
@@ -44,7 +44,7 @@ export async function processLogRecord(
     /** Ingest client the promoted occurrence is attributed to; the Postgres repository refuses to write without it. */
     ingestClientId?: string;
   },
-  repository: IssueProcessorRepository
+  repository: LogIssueProcessorRepository
 ): Promise<ProcessLogRecordResult> {
   if (!input.enabled) return { kind: 'disabled' };
   const promotion = promoteLogIssue({
@@ -55,7 +55,7 @@ export async function processLogRecord(
   });
   if (promotion.kind === 'none') return { kind: 'none' };
 
-  return repository.withTransaction(async (transaction): Promise<ProcessLogRecordResult> => {
+  return repository.withLogTransaction(async (transaction): Promise<ProcessLogRecordResult> => {
     const links: LogIssueLinkStore | undefined = transaction.logLinks;
     if (links) {
       await links.lock(input.record.id);
@@ -86,7 +86,7 @@ export async function processLogRecord(
       };
     }
 
-    // Reuse this transaction: processEnvelope's own withTransaction just runs on the open one.
+    // Reuse this transaction so the issue occurrence and its log provenance commit together.
     const operations: IssueProcessorOperations = {
       findIssue: (fingerprint) => transaction.findIssue(fingerprint),
       createIssue: (value) => transaction.createIssue(value),
@@ -95,14 +95,13 @@ export async function processLogRecord(
       appendActivity: (value) => transaction.appendActivity(value),
       markProcessed: async () => undefined
     };
-    const result = await processEnvelope(
+    const result = await processEnvelopeInTransaction(
       {
-        envelopeId: `log:${promotion.logId}`,
         receivedAt: input.receivedAt,
         envelope: promotion.envelope,
         ...(input.ingestClientId ? { ingestClientId: input.ingestClientId } : {})
       },
-      { ...operations, withTransaction: (work) => work(operations) }
+      operations
     );
     const relation = await links?.record({
       record: input.record,

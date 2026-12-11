@@ -1,7 +1,7 @@
 import { captureOpsException } from '../telemetry/runtimeTelemetry.js';
 
 import type { AlertDelivery, Incident } from '../../shared/models.js';
-import type { OpsStore, ZaloRecipientRecord } from '../storage/store.js';
+import type { AlertSenderLease, OpsStore, ZaloRecipientRecord } from '../storage/store.js';
 import { sendZaloText, type ZaloSendConfig, ZaloDeliveryError } from './zaloBotClient.js';
 import type { CollectorTransition } from '../collector/collector.js';
 import { decryptSecret } from '../security/crypto.js';
@@ -13,6 +13,7 @@ export interface AlertServiceDeps {
   recipientProvider?: () => ZaloRecipientRecord[];
   recipientKey: Buffer;
   timeoutMs: number;
+  senderMode?: 'legacy' | 'v2';
   now?: () => Date;
   sender?: (config: ZaloSendConfig, text: string) => Promise<{ messageId: string }>;
 }
@@ -235,6 +236,35 @@ export function formatAlertText(input: FormatAlertInput): string {
 export function createAlertService(deps: AlertServiceDeps) {
   const now = deps.now ?? (() => new Date());
   const sender = deps.sender ?? sendZaloText;
+  const senderMode = deps.senderMode ?? 'legacy';
+  const hasDelivery = (input: { incidentId: string; kind: AlertDelivery['kind']; since?: string }) =>
+    senderMode === 'v2' ? deps.store.hasDeliveryV2(input) : deps.store.hasDelivery(input);
+  const enqueueDelivery = (
+    input: Parameters<OpsStore['enqueueDelivery']>[0]
+  ): AlertDelivery =>
+    senderMode === 'v2'
+      ? deps.store.enqueueDeliveryV2(input)
+      : deps.store.enqueueDelivery(input);
+  const quarantineDelivery = (id: string, lease: AlertSenderLease, code: string): void =>
+    senderMode === 'v2'
+      ? deps.store.quarantineDeliveryV2(id, lease, code)
+      : deps.store.quarantineDelivery(id, lease, code);
+  const failDelivery = (
+    id: string,
+    lease: AlertSenderLease,
+    input: { state: 'failed' | 'delivery_ambiguous'; errorCode: string; nextAttemptAt: string }
+  ): void =>
+    senderMode === 'v2'
+      ? deps.store.failDeliveryV2(id, lease, input)
+      : deps.store.failDelivery(id, lease, input);
+  const completeDelivery = (
+    id: string,
+    lease: AlertSenderLease,
+    receiptId: string
+  ): void =>
+    senderMode === 'v2'
+      ? deps.store.completeDeliveryV2(id, lease, receiptId)
+      : deps.store.completeDelivery(id, lease, receiptId);
 
   function openOrUpdateIncident(input: CollectorTransition): Incident {
     if (input.incidentId) {
@@ -258,25 +288,31 @@ export function createAlertService(deps: AlertServiceDeps) {
   async function queueTransitionDelivery(input: CollectorTransition): Promise<AlertDelivery[]> {
     const incident = openOrUpdateIncident(input);
     const kind: AlertDelivery['kind'] = input.transition === 'recovered' ? 'recovered' : 'opened';
-    if (kind === 'recovered' && deps.store.hasDelivery({ incidentId: incident.id, kind }))
+    if (kind === 'recovered' && hasDelivery({ incidentId: incident.id, kind }))
       return [];
     const cooldownMs =
       input.sample.errorCode === 'backup_local_only' ? 24 * 60 * 60_000 : COOLDOWN_MS;
     const since = new Date(now().getTime() - cooldownMs).toISOString();
     if (
       kind !== 'recovered' &&
-      deps.store.hasDelivery({ incidentId: incident.id, kind: 'opened', since })
+      hasDelivery({ incidentId: incident.id, kind: 'opened', since })
     )
       return [];
     const deliveryKind: AlertDelivery['kind'] =
-      kind !== 'recovered' && deps.store.hasDelivery({ incidentId: incident.id, kind: 'opened' })
+      kind !== 'recovered' && hasDelivery({ incidentId: incident.id, kind: 'opened' })
         ? 'reminder'
         : kind;
     const recipients = deps.recipientProvider ? deps.recipientProvider() : deps.recipients;
     return recipients.map((recipient) =>
-      deps.store.enqueueDelivery({
+      enqueueDelivery({
         incidentId: incident.id,
         recipientCiphertext: recipient.recipientCiphertext,
+        recipientHash: recipient.recipientHash,
+        ...(recipient.principalId ? { recipientPrincipalId: recipient.principalId } : {}),
+        ...(recipient.principalNs ? { recipientPrincipalNs: recipient.principalNs } : {}),
+        ...(recipient.linkGeneration !== undefined
+          ? { recipientGeneration: recipient.linkGeneration }
+          : {}),
         kind: deliveryKind,
         nextAttemptAt: now().toISOString(),
         lastErrorCode: null
@@ -285,8 +321,19 @@ export function createAlertService(deps: AlertServiceDeps) {
   }
 
   async function deliverDueAlerts(at: Date = now(), limit = 50): Promise<void> {
-    const deliveries = deps.store.claimDueDeliveries(at.toISOString(), limit);
-    for (const delivery of deliveries) {
+    const lease = deps.store.acquireAlertSenderLease({
+      owner: 'ops_api',
+      mode: senderMode,
+      now: at.toISOString(),
+      leaseMs: Math.min(120_000, deps.timeoutMs + 10_000)
+    });
+    if (!lease) return;
+    try {
+      const deliveries =
+        senderMode === 'v2'
+          ? deps.store.claimDueDeliveriesV2(at.toISOString(), limit, lease)
+          : deps.store.claimDueDeliveries(at.toISOString(), limit, lease);
+      for (const delivery of deliveries) {
       const incident = delivery.incidentId
         ? deps.store.getIncident(delivery.incidentId)
         : undefined;
@@ -307,11 +354,63 @@ export function createAlertService(deps: AlertServiceDeps) {
               safeSummary: incident?.safeSummary
             });
       try {
+        if (
+          !delivery.recipientPrincipalId ||
+          !delivery.recipientPrincipalNs ||
+          delivery.recipientGeneration === null ||
+          delivery.recipientHash === null
+        ) {
+          quarantineDelivery(delivery.id, lease, 'RECIPIENT_UNVERIFIED');
+          continue;
+        }
+        const recipientStatus = deps.store.checkCurrentRecipient({
+          principalId: delivery.recipientPrincipalId,
+          principalNs: delivery.recipientPrincipalNs,
+          generation: delivery.recipientGeneration,
+          recipientHash: delivery.recipientHash
+        });
+        if (recipientStatus !== 'allowed') {
+          quarantineDelivery(
+            delivery.id,
+            lease,
+            recipientStatus === 'revoked' ? 'RECIPIENT_REVOKED' : 'RECIPIENT_UNAVAILABLE'
+          );
+          continue;
+        }
         const recipientId = decryptSecret(delivery.recipientCiphertext, deps.recipientKey);
         if (!/^[A-Za-z0-9_.:-]{1,128}$/u.test(recipientId))
           throw new ZaloDeliveryError('invalid_recipient', false, false);
-        await sender({ botToken: deps.botToken, recipientId, timeoutMs: deps.timeoutMs }, text);
-        deps.store.completeDelivery(delivery.id);
+        const finalRecipientStatus = deps.store.checkCurrentRecipient({
+          principalId: delivery.recipientPrincipalId,
+          principalNs: delivery.recipientPrincipalNs,
+          generation: delivery.recipientGeneration,
+          recipientHash: delivery.recipientHash
+        });
+        if (finalRecipientStatus !== 'allowed') {
+          quarantineDelivery(
+            delivery.id,
+            lease,
+            finalRecipientStatus === 'revoked' ? 'RECIPIENT_REVOKED' : 'RECIPIENT_UNAVAILABLE'
+          );
+          continue;
+        }
+        if (!deps.store.isAlertSenderLeaseCurrent(lease, at.toISOString())) continue;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), deps.timeoutMs);
+        try {
+          const result = await sender(
+            {
+              botToken: deps.botToken,
+              recipientId,
+              timeoutMs: deps.timeoutMs,
+              signal: controller.signal
+            },
+            text
+          );
+          completeDelivery(delivery.id, lease, result.messageId);
+        } finally {
+          clearTimeout(timeout);
+        }
       } catch (error) {
         captureOpsException(error, {
           code: 'UNHANDLED_OPS_EXCEPTION',
@@ -324,14 +423,19 @@ export function createAlertService(deps: AlertServiceDeps) {
             : new ZaloDeliveryError('delivery_failed', true, true);
         const nextAttemptAt = new Date(
           at.getTime() +
-            (failure.retryable ? retryDelayMs(delivery.attemptCount) : 365 * 24 * 60 * 60_000)
+            (failure.retryable && !failure.ambiguous
+              ? retryDelayMs(delivery.attemptCount)
+              : 365 * 24 * 60 * 60_000)
         ).toISOString();
-        deps.store.failDelivery(delivery.id, {
+        failDelivery(delivery.id, lease, {
           state: failure.ambiguous ? 'delivery_ambiguous' : 'failed',
           errorCode: failure.code,
           nextAttemptAt
         });
       }
+      }
+    } finally {
+      deps.store.releaseAlertSenderLease(lease, at.toISOString());
     }
   }
 
@@ -342,6 +446,8 @@ export async function sendCollectorFailureNotice(
   config: Omit<ZaloSendConfig, 'recipientId'> & {
     recipients: ZaloRecipientRecord[];
     recipientKey: Buffer;
+    store: Pick<OpsStore, 'checkCurrentRecipient' | 'isAlertSenderLeaseCurrent'>;
+    lease: AlertSenderLease;
   },
   fetchImpl?: typeof fetch
 ): Promise<void> {
@@ -349,8 +455,27 @@ export async function sendCollectorFailureNotice(
   let delivered = 0;
   for (const recipient of config.recipients) {
     try {
+      if (
+        !recipient.principalId ||
+        !recipient.principalNs ||
+        recipient.linkGeneration === undefined ||
+        !config.store.isAlertSenderLeaseCurrent(config.lease, new Date().toISOString())
+      )
+        continue;
+      const input = {
+        principalId: recipient.principalId,
+        principalNs: recipient.principalNs,
+        generation: recipient.linkGeneration,
+        recipientHash: recipient.recipientHash
+      };
+      if (config.store.checkCurrentRecipient(input) !== 'allowed') continue;
       const recipientId = decryptSecret(recipient.recipientCiphertext, config.recipientKey);
       if (!/^[A-Za-z0-9_.:-]{1,128}$/u.test(recipientId)) continue;
+      if (
+        config.store.checkCurrentRecipient(input) !== 'allowed' ||
+        !config.store.isAlertSenderLeaseCurrent(config.lease, new Date().toISOString())
+      )
+        continue;
       await sendZaloText({ ...config, recipientId, fetchImpl }, text);
       delivered += 1;
     } catch (error) {

@@ -214,7 +214,8 @@ export async function startCollector(): Promise<{ close: () => Promise<void> }> 
           config.recipientIds
         ),
       recipientKey: config.zaloRecipientKey,
-      timeoutMs: config.zaloTimeoutMs
+      timeoutMs: config.zaloTimeoutMs,
+      senderMode: process.env.OPS_ALERT_SENDER_SQLITE_V2 === '1' ? 'v2' : 'legacy'
     });
     const watchdog = startSystemdWatchdog();
     const cycle = async () => {

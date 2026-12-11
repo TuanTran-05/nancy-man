@@ -33,10 +33,12 @@ const OWNER_ROLE = 'orch_om27a_owner';
 const PLAIN_ROLE = 'orch_om27a_plain';
 const JOB_ROLE = 'ops_partition_job';
 const migrationIds = [
-  '0030_ops_schema_admission',
-  '0031_ops_error_daily_expand',
-  '0032_ops_error_daily_dependencies',
-  '0033_ops_error_backfill_checkpoint'
+  '0030_ops_log_store',
+  '0031_ops_log_quota',
+  '0032_ops_schema_admission',
+  '0033_ops_error_daily_expand',
+  '0034_ops_error_daily_dependencies',
+  '0035_ops_alert_sender'
 ];
 
 describe.skipIf(!adminUrl)('OM-27a schema admission and daily partitions (real PostgreSQL)', () => {

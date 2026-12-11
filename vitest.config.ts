@@ -12,6 +12,8 @@ export default defineConfig({
       'packages/db/src/opsLogStoreMigration.postgres.test.ts',
       'packages/db/src/opsSchemaAdmissionPostgres.integration.test.ts',
       'apps/processor/src/jobs/errorBackfillPostgres.integration.test.ts',
+      'apps/processor/src/jobs/errorCutoverParityPostgres.integration.test.ts',
+      'apps/processor/src/jobs/errorSchemaCutoverPostgres.integration.test.ts',
       'apps/api/src/modules/logs/logQueryCoverage.postgres.integration.test.ts',
       '.worktrees/**'
     ],
