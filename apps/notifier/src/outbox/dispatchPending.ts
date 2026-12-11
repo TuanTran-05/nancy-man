@@ -1,6 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import type { SafeAlert } from '../channels/safeAlert.js';
+import type {
+  CurrentAdminRecipients,
+  OpsAlertRecipientIdentity,
+  OpsAlertRecipientVerifier
+} from './opsAlertRecipientVerifier.js';
 
 export type SenderLease = {
   owner: string;
@@ -8,27 +13,56 @@ export type SenderLease = {
   generation: number;
 };
 
+export type PendingAlertTransition = {
+  id: string;
+  transitionId: string;
+  issueId: string;
+  alertRuleId: string;
+  kind: 'new' | 'digest' | 'reminder' | 'escalation' | 'resolved' | 'regressed';
+  requestedAt: Date;
+  message: SafeAlert;
+};
+
 export type PendingAlertDelivery = {
   id: string;
-  recipientId: string;
-  recipientGeneration: number;
-  channel: 'zalo' | 'email';
-  recipientReference: string;
+  principalNs: 'platform_staff';
+  principalId: string;
+  linkGeneration: number;
+  channel: 'zalo';
   message: SafeAlert;
 };
 
 export type AlertDeliveryStore = {
-  acquireLease(input: {
-    owner: string;
+  acquireLease(input: { owner: string; now: Date; leaseUntil: Date }): Promise<SenderLease | null>;
+  claimTransitions(input: {
+    lease: SenderLease;
     now: Date;
-    leaseUntil: Date;
-  }): Promise<SenderLease | null>;
+    limit: number;
+  }): Promise<PendingAlertTransition[]>;
+  deferTransition(input: {
+    id: string;
+    lease: SenderLease;
+    reasonCode: string;
+    deferredAt: Date;
+    retryAt: Date;
+  }): Promise<void>;
+  sealRecipients(input: {
+    transition: PendingAlertTransition;
+    recipients: readonly OpsAlertRecipientIdentity[];
+    lease: SenderLease;
+    snapshotAt: Date;
+  }): Promise<void>;
   claimDue(input: {
     lease: SenderLease;
     now: Date;
     limit: number;
   }): Promise<PendingAlertDelivery[]>;
   beginAttempt(input: { id: string; lease: SenderLease; attemptedAt: Date }): Promise<boolean>;
+  markProviderReady(input: {
+    id: string;
+    lease: SenderLease;
+    authorizedAt: Date;
+  }): Promise<boolean>;
   markSent(input: {
     id: string;
     lease: SenderLease;
@@ -42,6 +76,13 @@ export type AlertDeliveryStore = {
     failedAt: Date;
     nextAttemptAt: Date;
   }): Promise<boolean>;
+  deferAttempt(input: {
+    id: string;
+    lease: SenderLease;
+    deferredAt: Date;
+    retryAt: Date;
+    reasonCode: string;
+  }): Promise<boolean>;
   quarantine(input: {
     id: string;
     lease: SenderLease;
@@ -50,11 +91,6 @@ export type AlertDeliveryStore = {
   }): Promise<boolean>;
   releaseLease(input: { lease: SenderLease; releasedAt: Date }): Promise<void>;
 };
-
-export type RecipientCheck = (
-  recipientId: string,
-  generation: number
-) => Promise<'allowed' | 'revoked' | 'unavailable'>;
 
 export class KnownNotDeliveredError extends Error {
   constructor(
@@ -66,8 +102,11 @@ export class KnownNotDeliveredError extends Error {
   }
 }
 
+type Query = <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
+
 type QueryDatabase = {
-  query: <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
+  query: Query;
+  transaction: <T>(operation: (database: { query: Query }) => Promise<T>) => Promise<T>;
 };
 
 function objectValue(value: unknown): Record<string, unknown> {
@@ -108,7 +147,32 @@ function alertFromMetadata(value: unknown): SafeAlert {
   };
 }
 
-/** PostgreSQL lease/CAS adapter used by the independent notifier process. */
+function principalIdentityValid(value: OpsAlertRecipientIdentity): boolean {
+  return (
+    value.principalNs === 'platform_staff' &&
+    value.principalId.length > 0 &&
+    value.principalId === value.principalId.trim() &&
+    value.principalId.length <= 256 &&
+    Number.isSafeInteger(value.linkGeneration) &&
+    value.linkGeneration > 0
+  );
+}
+
+function identitySetIsComplete(
+  result: CurrentAdminRecipients
+): result is Extract<CurrentAdminRecipients, { status: 'available' }> {
+  if (result.status !== 'available') return false;
+  const identities = new Set<string>();
+  for (const identity of result.recipients) {
+    if (!principalIdentityValid(identity)) return false;
+    const key = `${identity.principalNs}\u0000${identity.principalId}\u0000${identity.linkGeneration}`;
+    if (identities.has(key)) return false;
+    identities.add(key);
+  }
+  return true;
+}
+
+/** PostgreSQL lease/CAS adapter. Recipient references never enter PostgreSQL. */
 export function createPostgresAlertDeliveryStore(database: QueryDatabase): AlertDeliveryStore {
   return {
     async acquireLease({ owner, now, leaseUntil }) {
@@ -139,25 +203,177 @@ export function createPostgresAlertDeliveryStore(database: QueryDatabase): Alert
       await database.query(
         `
           UPDATE alert_deliveries
-          SET dispatch_state = CASE WHEN dispatch_state = 'in_flight' THEN 'ambiguous' ELSE 'pending' END,
+          SET dispatch_state = CASE
+                WHEN dispatch_state = 'in_flight' THEN 'ambiguous'
+                WHEN dispatch_state = 'authorizing' THEN 'retryable'
+                ELSE 'pending'
+              END,
               failed_at = CASE WHEN dispatch_state = 'in_flight' THEN $2 ELSE failed_at END,
-              failure_code = CASE WHEN dispatch_state = 'in_flight' THEN 'SENDER_LEASE_EXPIRED' ELSE failure_code END,
+              failure_code = CASE
+                WHEN dispatch_state = 'in_flight' THEN 'SENDER_LEASE_EXPIRED'
+                WHEN dispatch_state = 'authorizing' THEN 'VERIFIER_ATTEMPT_INTERRUPTED'
+                ELSE failure_code
+              END,
+              requested_at = CASE WHEN dispatch_state = 'authorizing' THEN $2 ELSE requested_at END,
               dispatch_lease_token = NULL,
               dispatch_lease_generation = NULL
-          WHERE dispatch_state IN ('claimed', 'in_flight')
+          WHERE dispatch_state IN ('claimed', 'authorizing', 'in_flight')
             AND dispatch_lease_token IS DISTINCT FROM $1::uuid
         `,
         [lease.token, now]
       );
+      await database.query(
+        `UPDATE alert_dispatch_transitions SET dispatch_state = 'pending', dispatch_lease_token = NULL,
+           dispatch_lease_generation = NULL
+         WHERE dispatch_state = 'claimed' AND dispatch_lease_token IS DISTINCT FROM $1::uuid`,
+        [lease.token]
+      );
       return lease;
+    },
+
+    async claimTransitions({ lease, now, limit }) {
+      const result = await database.query<{
+        id: string;
+        transition_id: string;
+        issue_id: string;
+        alert_rule_id: string;
+        delivery_kind: PendingAlertTransition['kind'];
+        requested_at: Date;
+        metadata: unknown;
+      }>(
+        `
+          WITH due AS (
+            SELECT id FROM alert_dispatch_transitions
+            WHERE dispatch_state IN ('pending', 'deferred') AND requested_at <= $1
+              AND reconcile_attempt_count < 5
+            ORDER BY requested_at, id
+            LIMIT $2 FOR UPDATE SKIP LOCKED
+          )
+          UPDATE alert_dispatch_transitions AS transition
+          SET dispatch_state = 'claimed', dispatch_lease_generation = $3,
+              dispatch_lease_token = $4::uuid
+          FROM due
+          WHERE transition.id = due.id
+            AND EXISTS (
+              SELECT 1 FROM alert_sender_lease AS lease WHERE lease.singleton = true
+                AND lease.owner = $5 AND lease.generation = $3 AND lease.lease_token = $4::uuid
+                AND lease.lease_until > $1
+            )
+          RETURNING transition.id, transition.transition_id, transition.issue_id,
+                    transition.alert_rule_id, transition.delivery_kind, transition.requested_at,
+                    transition.metadata
+        `,
+        [now, limit, lease.generation, lease.token, lease.owner]
+      );
+      return result.rows.map((row) => ({
+        id: row.id,
+        transitionId: row.transition_id,
+        issueId: row.issue_id,
+        alertRuleId: row.alert_rule_id,
+        kind: row.delivery_kind,
+        requestedAt: new Date(row.requested_at),
+        message: alertFromMetadata(row.metadata)
+      }));
+    },
+
+    async deferTransition({ id, lease, reasonCode, deferredAt, retryAt }) {
+      await database.query(
+        `
+          UPDATE alert_dispatch_transitions
+          SET dispatch_state = CASE WHEN reconcile_attempt_count < 4 THEN 'deferred' ELSE 'quarantined' END,
+              requested_at = $4,
+              reconcile_attempt_count = reconcile_attempt_count + 1,
+              failed_at = $3,
+              failure_code = $5,
+              dispatch_lease_generation = NULL,
+              dispatch_lease_token = NULL
+          WHERE id = $1 AND dispatch_state = 'claimed'
+            AND dispatch_lease_generation = $2 AND dispatch_lease_token = $6::uuid
+        `,
+        [id, lease.generation, deferredAt, retryAt, reasonCode, lease.token]
+      );
+    },
+
+    async sealRecipients({ transition, recipients, lease, snapshotAt }) {
+      await database.transaction(async (tx) => {
+        const current = await tx.query<{ id: string }>(
+          `SELECT id FROM alert_dispatch_transitions WHERE id = $1 AND dispatch_state = 'claimed'
+             AND dispatch_lease_generation = $2 AND dispatch_lease_token = $3::uuid FOR UPDATE`,
+          [transition.id, lease.generation, lease.token]
+        );
+        if (!current.rows[0]) throw new Error('ALERT_TRANSITION_CLAIM_LOST');
+        const metadata = JSON.stringify({ alert: transition.message });
+        for (const identity of recipients) {
+          if (!principalIdentityValid(identity))
+            throw new Error('ALERT_RECIPIENT_IDENTITY_INVALID');
+          const dedupKey = createHash('sha256')
+            .update(
+              `${transition.transitionId}:zalo:${identity.principalNs}:${identity.principalId}:${identity.linkGeneration}`
+            )
+            .digest('hex');
+          await tx.query(
+            `
+              INSERT INTO alert_deliveries (
+                id, issue_id, alert_rule_id, delivery_kind, notification_channel,
+                transition_id, principal_ns, principal_id, link_generation,
+                route_key, dispatch_state, requested_at, metadata, dedup_key
+              ) VALUES ($1, $2, $3, $4, 'zalo', $5, 'platform_staff', $6, $7,
+                        'zalo', 'pending', $8, $9::jsonb, $10)
+              ON CONFLICT DO NOTHING
+            `,
+            [
+              randomUUID(),
+              transition.issueId,
+              transition.alertRuleId,
+              transition.kind,
+              transition.transitionId,
+              identity.principalId,
+              identity.linkGeneration,
+              transition.requestedAt,
+              metadata,
+              dedupKey
+            ]
+          );
+        }
+        await tx.query(
+          `
+            UPDATE alert_deliveries AS delivery
+            SET dispatch_state = 'superseded', failure_code = 'RECIPIENT_SET_CHANGED'
+            WHERE delivery.transition_id = $1
+              AND delivery.dispatch_state IN ('pending', 'retryable', 'claimed')
+              AND NOT EXISTS (
+                SELECT 1 FROM unnest($2::text[], $3::integer[]) AS current(principal_id, link_generation)
+                WHERE delivery.principal_ns = 'platform_staff'
+                  AND delivery.principal_id = current.principal_id
+                  AND delivery.link_generation = current.link_generation
+              )
+          `,
+          [
+            transition.transitionId,
+            recipients.map((recipient) => recipient.principalId),
+            recipients.map((recipient) => recipient.linkGeneration)
+          ]
+        );
+        await tx.query(
+          `
+            UPDATE alert_dispatch_transitions
+            SET dispatch_state = 'sealed', snapshot_at = $4, failed_at = NULL, failure_code = NULL,
+                dispatch_lease_generation = NULL, dispatch_lease_token = NULL
+            WHERE id = $1 AND dispatch_state = 'claimed'
+              AND dispatch_lease_generation = $2 AND dispatch_lease_token = $3::uuid
+          `,
+          [transition.id, lease.generation, lease.token, snapshotAt]
+        );
+      });
     },
 
     async claimDue({ lease, now, limit }) {
       const result = await database.query<{
         id: string;
-        recipient_ref: string;
-        recipient_generation: number;
-        notification_channel: 'zalo' | 'email';
+        principal_ns: 'platform_staff';
+        principal_id: string;
+        link_generation: number;
+        notification_channel: string;
         metadata: unknown;
       }>(
         `
@@ -166,8 +382,9 @@ export function createPostgresAlertDeliveryStore(database: QueryDatabase): Alert
             FROM alert_deliveries AS delivery
             WHERE delivery.dispatch_state IN ('pending', 'retryable')
               AND delivery.transition_id IS NOT NULL
-              AND delivery.recipient_ref IS NOT NULL
-              AND delivery.recipient_generation IS NOT NULL
+              AND delivery.principal_ns = 'platform_staff'
+              AND delivery.principal_id IS NOT NULL
+              AND delivery.link_generation > 0
               AND delivery.requested_at <= $1
               AND delivery.attempt_count < 5
               AND delivery.delivered_at IS NULL
@@ -177,37 +394,28 @@ export function createPostgresAlertDeliveryStore(database: QueryDatabase): Alert
             FOR UPDATE SKIP LOCKED
           )
           UPDATE alert_deliveries AS delivery
-          SET dispatch_state = 'claimed',
-              claimed_at = $1,
-              claimed_by = $3,
-              dispatch_lease_generation = $4,
-              dispatch_lease_token = $5::uuid
+          SET dispatch_state = 'claimed', claimed_at = $1, claimed_by = $3,
+              dispatch_lease_generation = $4, dispatch_lease_token = $5::uuid
           FROM due
           WHERE delivery.id = due.id
             AND EXISTS (
               SELECT 1 FROM alert_sender_lease AS lease
-              WHERE lease.singleton = true
-                AND lease.owner = $3
-                AND lease.generation = $4
-                AND lease.lease_token = $5::uuid
-                AND lease.lease_until > $1
+              WHERE lease.singleton = true AND lease.owner = $3 AND lease.generation = $4
+                AND lease.lease_token = $5::uuid AND lease.lease_until > $1
             )
-          RETURNING delivery.id, delivery.recipient_ref, delivery.recipient_generation,
-                    delivery.notification_channel, delivery.metadata
+          RETURNING delivery.id, delivery.principal_ns, delivery.principal_id,
+                    delivery.link_generation, delivery.notification_channel, delivery.metadata
         `,
         [now, limit, lease.owner, lease.generation, lease.token]
       );
       return result.rows.map((row) => {
-        const metadata = objectValue(row.metadata);
-        const recipientReference = metadata.recipientReference;
-        if (typeof recipientReference !== 'string' || recipientReference.length === 0)
-          throw new Error('OPS_ALERT_RECIPIENT_INVALID');
+        if (row.notification_channel !== 'zalo') throw new Error('OPS_ALERT_CHANNEL_INVALID');
         return {
           id: row.id,
-          recipientId: row.recipient_ref,
-          recipientGeneration: row.recipient_generation,
-          channel: row.notification_channel,
-          recipientReference,
+          principalNs: row.principal_ns,
+          principalId: row.principal_id,
+          linkGeneration: row.link_generation,
+          channel: 'zalo' as const,
           message: alertFromMetadata(row.metadata)
         };
       });
@@ -217,18 +425,14 @@ export function createPostgresAlertDeliveryStore(database: QueryDatabase): Alert
       const result = await database.query<{ id: string }>(
         `
           UPDATE alert_deliveries AS delivery
-          SET dispatch_state = 'in_flight',
-              attempt_count = attempt_count + 1,
+          SET dispatch_state = 'authorizing', attempt_count = attempt_count + 1,
               attempt_started_at = $3
-          WHERE delivery.id = $1
-            AND delivery.dispatch_state = 'claimed'
-            AND delivery.dispatch_lease_generation = $2
-            AND delivery.dispatch_lease_token = $4::uuid
+          WHERE delivery.id = $1 AND delivery.dispatch_state = 'claimed'
+            AND delivery.dispatch_lease_generation = $2 AND delivery.dispatch_lease_token = $4::uuid
             AND EXISTS (
               SELECT 1 FROM alert_sender_lease AS lease
-              WHERE lease.singleton = true AND lease.owner = $5
-                AND lease.generation = $2 AND lease.lease_token = $4::uuid
-                AND lease.lease_until > $3
+              WHERE lease.singleton = true AND lease.owner = $5 AND lease.generation = $2
+                AND lease.lease_token = $4::uuid AND lease.lease_until > $3
             )
           RETURNING delivery.id
         `,
@@ -237,20 +441,37 @@ export function createPostgresAlertDeliveryStore(database: QueryDatabase): Alert
       return result.rows.length === 1;
     },
 
+    async markProviderReady({ id, lease, authorizedAt }) {
+      const result = await database.query<{ id: string }>(
+        `
+          UPDATE alert_deliveries AS delivery
+          SET dispatch_state = 'in_flight'
+          WHERE delivery.id = $1 AND delivery.dispatch_state = 'authorizing'
+            AND delivery.dispatch_lease_generation = $2 AND delivery.dispatch_lease_token = $3::uuid
+            AND EXISTS (
+              SELECT 1 FROM alert_sender_lease AS lease
+              WHERE lease.singleton = true AND lease.owner = $4 AND lease.generation = $2
+                AND lease.lease_token = $3::uuid AND lease.lease_until > $5
+            )
+          RETURNING delivery.id
+        `,
+        [id, lease.generation, lease.token, lease.owner, authorizedAt]
+      );
+      return result.rows.length === 1;
+    },
+
     async markSent({ id, lease, receiptId, sentAt }) {
       const result = await database.query<{ id: string }>(
         `
           UPDATE alert_deliveries AS delivery
-          SET dispatch_state = 'sent', delivered_at = $3,
-              provider_message_id = $4, failed_at = NULL, failure_code = NULL
+          SET dispatch_state = 'sent', delivered_at = $3, provider_message_id = $4,
+              failed_at = NULL, failure_code = NULL
           WHERE delivery.id = $1 AND delivery.dispatch_state = 'in_flight'
-            AND delivery.dispatch_lease_generation = $2
-            AND delivery.dispatch_lease_token = $5::uuid
+            AND delivery.dispatch_lease_generation = $2 AND delivery.dispatch_lease_token = $5::uuid
             AND EXISTS (
               SELECT 1 FROM alert_sender_lease AS lease
-              WHERE lease.singleton = true AND lease.owner = $6
-                AND lease.generation = $2 AND lease.lease_token = $5::uuid
-                AND lease.lease_until > $3
+              WHERE lease.singleton = true AND lease.owner = $6 AND lease.generation = $2
+                AND lease.lease_token = $5::uuid AND lease.lease_until > $3
             )
           RETURNING delivery.id
         `,
@@ -281,14 +502,28 @@ export function createPostgresAlertDeliveryStore(database: QueryDatabase): Alert
               requested_at = $4,
               failed_at = CASE WHEN attempt_count < 5 THEN NULL ELSE $3 END,
               failure_code = CASE WHEN attempt_count < 5 THEN 'PROVIDER_REJECTED' ELSE 'RETRY_LIMIT_REACHED' END,
-              dispatch_lease_token = NULL,
-              dispatch_lease_generation = NULL
+              dispatch_lease_token = NULL, dispatch_lease_generation = NULL
           WHERE delivery.id = $1 AND delivery.dispatch_state = 'in_flight'
-            AND delivery.dispatch_lease_generation = $2
-            AND delivery.dispatch_lease_token = $5::uuid
+            AND delivery.dispatch_lease_generation = $2 AND delivery.dispatch_lease_token = $5::uuid
           RETURNING delivery.id
         `,
         [id, lease.generation, failedAt, nextAttemptAt, lease.token]
+      );
+      return result.rows.length === 1;
+    },
+
+    async deferAttempt({ id, lease, deferredAt, retryAt, reasonCode }) {
+      const result = await database.query<{ id: string }>(
+        `
+          UPDATE alert_deliveries
+          SET dispatch_state = CASE WHEN attempt_count < 5 THEN 'retryable' ELSE 'quarantined' END,
+              requested_at = $4, failed_at = CASE WHEN attempt_count < 5 THEN NULL ELSE $3 END,
+              failure_code = $5, dispatch_lease_token = NULL, dispatch_lease_generation = NULL
+          WHERE id = $1 AND dispatch_state IN ('authorizing', 'in_flight')
+            AND dispatch_lease_generation = $2 AND dispatch_lease_token = $6::uuid
+          RETURNING id
+        `,
+        [id, lease.generation, deferredAt, retryAt, reasonCode, lease.token]
       );
       return result.rows.length === 1;
     },
@@ -297,8 +532,9 @@ export function createPostgresAlertDeliveryStore(database: QueryDatabase): Alert
       const result = await database.query<{ id: string }>(
         `
           UPDATE alert_deliveries
-          SET dispatch_state = 'quarantined', failed_at = $4, failure_code = $5
-          WHERE id = $1 AND dispatch_state = 'claimed'
+          SET dispatch_state = 'quarantined', failed_at = $4, failure_code = $5,
+              dispatch_lease_token = NULL, dispatch_lease_generation = NULL
+          WHERE id = $1 AND dispatch_state IN ('claimed', 'authorizing')
             AND dispatch_lease_generation = $2 AND dispatch_lease_token = $3::uuid
           RETURNING id
         `,
@@ -310,8 +546,7 @@ export function createPostgresAlertDeliveryStore(database: QueryDatabase): Alert
     async releaseLease({ lease, releasedAt }) {
       await database.query(
         `
-          UPDATE alert_sender_lease
-          SET lease_token = NULL, lease_until = NULL, changed_at = $4
+          UPDATE alert_sender_lease SET lease_token = NULL, lease_until = NULL, changed_at = $4
           WHERE singleton = true AND owner = $1 AND generation = $2 AND lease_token = $3::uuid
         `,
         [lease.owner, lease.generation, lease.token, releasedAt]
@@ -322,7 +557,7 @@ export function createPostgresAlertDeliveryStore(database: QueryDatabase): Alert
 
 export async function dispatchPending(input: {
   store: AlertDeliveryStore;
-  recipientCheck: RecipientCheck;
+  verifier: OpsAlertRecipientVerifier;
   send: (
     message: SafeAlert,
     recipient: string,
@@ -336,6 +571,7 @@ export async function dispatchPending(input: {
 }): Promise<{ sent: number; ambiguous: number; skipped: number }> {
   const owner = input.owner ?? 'ops_notifier';
   const leaseMilliseconds = input.leaseMilliseconds ?? 30_000;
+  const limit = Math.max(1, Math.min(100, Math.floor(input.limit ?? 50)));
   const lease = await input.store.acquireLease({
     owner,
     now: input.now,
@@ -347,38 +583,45 @@ export async function dispatchPending(input: {
   let ambiguous = 0;
   let skipped = 0;
   try {
-    const deliveries = await input.store.claimDue({
-      lease,
-      now: input.now,
-      limit: Math.max(1, Math.min(100, Math.floor(input.limit ?? 50)))
-    });
-    for (const delivery of deliveries) {
-      if (input.signal.aborted) {
-        skipped += 1;
-        continue;
-      }
-
-      let recipientStatus: Awaited<ReturnType<RecipientCheck>>;
+    const transitions = await input.store.claimTransitions({ lease, now: input.now, limit });
+    for (const transition of transitions) {
+      let recipientSet: CurrentAdminRecipients;
       try {
-        recipientStatus = await input.recipientCheck(
-          delivery.recipientId,
-          delivery.recipientGeneration
-        );
+        recipientSet = await input.verifier.listCurrentAdminRecipients();
       } catch {
-        recipientStatus = 'unavailable';
+        recipientSet = { status: 'unavailable', reasonCode: 'VERIFIER_UNAVAILABLE' };
       }
-      if (recipientStatus !== 'allowed') {
-        await input.store.quarantine({
-          id: delivery.id,
+      if (!identitySetIsComplete(recipientSet)) {
+        const reason =
+          recipientSet.status === 'unavailable' ? recipientSet.reasonCode : 'LEGACY_LINK_IDENTITY';
+        await input.store.deferTransition({
+          id: transition.id,
           lease,
-          reason: recipientStatus === 'revoked' ? 'recipient_revoked' : 'recipient_unavailable',
-          quarantinedAt: input.now
+          reasonCode: reason,
+          deferredAt: input.now,
+          retryAt: new Date(input.now.getTime() + 30_000)
         });
         skipped += 1;
         continue;
       }
+      await input.store.sealRecipients({
+        transition,
+        recipients: recipientSet.recipients,
+        lease,
+        snapshotAt: input.now
+      });
+    }
 
+    const deliveries = await input.store.claimDue({ lease, now: input.now, limit });
+    for (const delivery of deliveries) {
       if (input.signal.aborted) {
+        await input.store.deferAttempt({
+          id: delivery.id,
+          lease,
+          deferredAt: input.now,
+          retryAt: new Date(input.now.getTime() + 1_000),
+          reasonCode: 'NOTIFIER_STOPPING'
+        });
         skipped += 1;
         continue;
       }
@@ -392,8 +635,76 @@ export async function dispatchPending(input: {
         continue;
       }
 
+      let authorization;
       try {
-        const result = await input.send(delivery.message, delivery.recipientReference, input.signal);
+        authorization = await input.verifier.authorizeForSend({
+          principalNs: delivery.principalNs,
+          principalId: delivery.principalId,
+          linkGeneration: delivery.linkGeneration
+        });
+      } catch {
+        authorization = {
+          status: 'unavailable' as const,
+          reasonCode: 'VERIFIER_UNAVAILABLE' as const
+        };
+      }
+      if (authorization.status !== 'allowed') {
+        if (authorization.status === 'revoked') {
+          await input.store.quarantine({
+            id: delivery.id,
+            lease,
+            reason: 'recipient_revoked',
+            quarantinedAt: input.now
+          });
+        } else {
+          await input.store.deferAttempt({
+            id: delivery.id,
+            lease,
+            deferredAt: input.now,
+            retryAt: new Date(input.now.getTime() + 30_000),
+            reasonCode: authorization.reasonCode
+          });
+        }
+        skipped += 1;
+        continue;
+      }
+      if (input.signal.aborted) {
+        await input.store.deferAttempt({
+          id: delivery.id,
+          lease,
+          deferredAt: input.now,
+          retryAt: new Date(input.now.getTime() + 1_000),
+          reasonCode: 'NOTIFIER_STOPPING'
+        });
+        skipped += 1;
+        continue;
+      }
+      const ready = await input.store.markProviderReady({
+        id: delivery.id,
+        lease,
+        authorizedAt: input.now
+      });
+      if (!ready) {
+        skipped += 1;
+        continue;
+      }
+      if (input.signal.aborted) {
+        await input.store.deferAttempt({
+          id: delivery.id,
+          lease,
+          deferredAt: input.now,
+          retryAt: new Date(input.now.getTime() + 1_000),
+          reasonCode: 'NOTIFIER_STOPPING'
+        });
+        skipped += 1;
+        continue;
+      }
+      try {
+        const result = await input.send(
+          delivery.message,
+          authorization.recipientReference,
+          input.signal
+        );
         const recorded = await input.store.markSent({
           id: delivery.id,
           lease,

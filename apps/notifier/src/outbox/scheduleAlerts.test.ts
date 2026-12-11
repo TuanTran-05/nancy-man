@@ -23,22 +23,19 @@ describe('scheduleIssueAlerts', () => {
         {
           id: 'rule-zalo',
           minimumSeverity: 'critical',
-          channel: 'zalo',
-          recipientReference: 'on-call-zalo'
+          channel: 'zalo'
         },
         {
           id: 'rule-email',
           minimumSeverity: 'high',
           source: 'database',
-          channel: 'email',
-          recipientReference: 'oncall@example.invalid'
+          channel: 'email'
         },
         {
           id: 'rule-not-matched',
           minimumSeverity: 'critical',
           source: 'browser',
-          channel: 'email',
-          recipientReference: 'ignored@example.test'
+          channel: 'email'
         }
       ]
     });
@@ -47,7 +44,6 @@ describe('scheduleIssueAlerts', () => {
       {
         ruleId: 'rule-zalo',
         channel: 'zalo',
-        recipientReference: 'on-call-zalo',
         kind: 'new',
         deliverAt: issue.firstSeenAt,
         dedupKey: `${issue.id}:new:rule-zalo`
@@ -55,7 +51,6 @@ describe('scheduleIssueAlerts', () => {
       {
         ruleId: 'rule-email',
         channel: 'email',
-        recipientReference: 'oncall@example.invalid',
         kind: 'new',
         deliverAt: issue.firstSeenAt,
         dedupKey: `${issue.id}:new:rule-email`
@@ -73,8 +68,7 @@ describe('scheduleIssueAlerts', () => {
         {
           id: 'rule-email',
           minimumSeverity: 'high',
-          channel: 'email',
-          recipientReference: 'oncall@example.invalid'
+          channel: 'email'
         }
       ]
     });
@@ -82,7 +76,6 @@ describe('scheduleIssueAlerts', () => {
     expect(delivery).toEqual({
       ruleId: 'rule-email',
       channel: 'email',
-      recipientReference: 'oncall@example.invalid',
       kind: 'digest',
       deliverAt: new Date('2026-08-22T08:15:00.000Z'),
       dedupKey: `${issue.id}:digest:2026-08-22T08:00:rule-email`

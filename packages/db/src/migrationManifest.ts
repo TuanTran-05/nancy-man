@@ -179,7 +179,7 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
   {
     id: '0035_ops_alert_sender',
     fileName: '0035_ops_alert_sender.sql',
-    checksum: 'bdeff74d0ccd1e6dbf4d3d9f61a3154773ea254bc9d01da3fd6608198f482598'
+    checksum: '69b8e5513de8669e01eaef934cc11ec8b7b45978ac5125b3377f04abb42c9cda'
   }
 ];
 

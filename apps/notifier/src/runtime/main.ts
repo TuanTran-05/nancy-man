@@ -15,12 +15,10 @@ import {
 import { installNodeTelemetryLifecycle } from '../../../../packages/telemetry-sdk/src/nodeLifecycle.js';
 import { PostgresAlertOutbox } from '../outbox/postgresAlertOutbox.js';
 import { PostgresAlertScheduler } from '../outbox/postgresAlertScheduler.js';
-import {
-  createPostgresAlertDeliveryStore,
-  dispatchPending,
-  type RecipientCheck
-} from '../outbox/dispatchPending.js';
+import { createPostgresAlertDeliveryStore, dispatchPending } from '../outbox/dispatchPending.js';
 import { PostgresMetricDedupPartitionScheduler } from '../outbox/postgresMetricDedupPartitionScheduler.js';
+import type { OpsAlertRecipientVerifier } from '../outbox/opsAlertRecipientVerifier.js';
+import { createOpsAlertRuntime } from './opsAlertRuntime.js';
 import {
   captureOpsException,
   createNotifierRuntimeTelemetry,
@@ -37,7 +35,7 @@ function wait(milliseconds: number): Promise<void> {
 export async function startOpsNotifier(
   environment: NodeJS.ProcessEnv = process.env,
   dispatchDependencies: {
-    recipientCheck?: RecipientCheck;
+    verifier?: OpsAlertRecipientVerifier;
     send?: (
       message: import('../channels/safeAlert.js').SafeAlert,
       recipient: string,
@@ -48,6 +46,10 @@ export async function startOpsNotifier(
   const config = readOpsRuntimeConfig(environment);
   const pollIntervalMs = readNotifierPollInterval(environment);
   const resolver = new FileSecretResolver(config.secretDirectory);
+  const alertRuntime = await createOpsAlertRuntime(environment, {
+    resolveSecret: (reference) => resolver.resolve(reference),
+    ...(dispatchDependencies.verifier ? { verifier: dispatchDependencies.verifier } : {})
+  });
   const telemetryHmacSecret = config.telemetry.enabled
     ? await resolver.resolve(config.telemetry.hmacSecretReference)
     : undefined;
@@ -113,14 +115,7 @@ export async function startOpsNotifier(
     });
     let stopping = false;
     const senderAbort = new AbortController();
-    const recipientCheck =
-      dispatchDependencies.recipientCheck ??
-      (async (): Promise<'unavailable'> => 'unavailable');
-    const send =
-      dispatchDependencies.send ??
-      (async () => {
-        throw new Error('NOTIFIER_PROVIDER_NOT_CONFIGURED');
-      });
+    const send = dispatchDependencies.send ?? alertRuntime.send;
     const finished = (async () => {
       while (!stopping) {
         const now = new Date();
@@ -130,7 +125,7 @@ export async function startOpsNotifier(
         if (senderEnabled && !senderAbort.signal.aborted) {
           await dispatchPending({
             store: deliveryStore,
-            recipientCheck,
+            verifier: alertRuntime.verifier,
             send,
             now,
             signal: senderAbort.signal,

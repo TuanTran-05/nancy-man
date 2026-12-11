@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { PostgresAlertOutbox } from './postgresAlertOutbox.js';
 
 describe('PostgresAlertOutbox', () => {
-  it('persists one deduplicated delivery per matching rule without sending a provider request', async () => {
+  it('persists recipient-free transitions for matching Zalo rules without sending a provider request', async () => {
     const inserts: readonly unknown[][] = [];
     const transactionalQueries: string[] = [];
     let transactions = 0;
@@ -17,21 +17,26 @@ describe('PostgresAlertOutbox', () => {
               minimumSeverity: 'critical',
               source: null,
               errorCode: null,
-              channel: 'zalo',
-              recipientReference: 'fixture-zalo-recipient'
+              channel: 'zalo'
+            },
+            {
+              id: 'rule-zalo-secondary',
+              minimumSeverity: 'high',
+              source: 'database',
+              errorCode: null,
+              channel: 'zalo'
             },
             {
               id: 'rule-email',
               minimumSeverity: 'high',
               source: 'database',
               errorCode: null,
-              channel: 'email',
-              recipientReference: 'oncall@example.invalid'
+              channel: 'email'
             }
           ] as T[]
         };
       }
-      if (sql.includes('INSERT INTO alert_deliveries')) {
+      if (sql.includes('INSERT INTO alert_dispatch_transitions')) {
         (inserts as unknown[][]).push([...parameters]);
         return { rows: [] as T[] };
       }
@@ -69,11 +74,19 @@ describe('PostgresAlertOutbox', () => {
     });
 
     expect(transactions).toBe(1);
-    expect(inserts).toHaveLength(2);
-    expect(transactionalQueries).toHaveLength(3);
-    expect(inserts.map((parameters) => parameters.at(-1))).toEqual([
-      'activity-1:ISS_01K3ZABCDEF0123456789ABCDE:new:rule-zalo:fixture-zalo-recipient',
-      'activity-1:ISS_01K3ZABCDEF0123456789ABCDE:new:rule-email:oncall@example.invalid'
-    ]);
+    expect(inserts).toHaveLength(1);
+    expect(transactionalQueries).toHaveLength(2);
+    expect(transactionalQueries[0]).not.toContain('destination_reference');
+    expect(inserts[0]?.at(-1)).toMatch(/^[a-f0-9]{64}$/u);
+    const metadata = JSON.parse(String(inserts[0]?.at(-2))) as Record<string, unknown>;
+    expect(metadata).toHaveProperty('alert');
+    expect(metadata).toEqual(
+      expect.objectContaining({
+        matchedRuleIds: ['rule-zalo', 'rule-zalo-secondary']
+      })
+    );
+    expect(metadata).not.toHaveProperty('recipientReference');
+    expect(JSON.stringify(inserts)).not.toContain('fixture-zalo-recipient');
+    expect(JSON.stringify(inserts)).not.toContain('oncall@example.invalid');
   });
 });

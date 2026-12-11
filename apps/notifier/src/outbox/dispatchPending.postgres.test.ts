@@ -41,7 +41,11 @@ describe.skipIf(!adminUrl)('OM-28 sender lease (real PostgreSQL)', () => {
     second = new Client({ connectionString: target.toString() });
     pool = new Pool({ connectionString: target.toString() });
     await Promise.all([first.connect(), second.connect()]);
-    for (const id of ['0001_ops_foundation', '0002_error_operations', '0009_alert_delivery_outbox']) {
+    for (const id of [
+      '0001_ops_foundation',
+      '0002_error_operations',
+      '0009_alert_delivery_outbox'
+    ]) {
       const migration = opsMigrationManifest.find((entry) => entry.id === id)!;
       await first.query(migration.sql);
     }
@@ -64,7 +68,9 @@ describe.skipIf(!adminUrl)('OM-28 sender lease (real PostgreSQL)', () => {
     );
     const migration = opsMigrationManifest.find((entry) => entry.id === '0035_ops_alert_sender')!;
     await first.query(migration.sql);
-    await first.query("UPDATE alert_rules SET enabled = false WHERE id = '22222222-2222-4222-8222-222222222222'");
+    await first.query(
+      "UPDATE alert_rules SET enabled = false WHERE id = '22222222-2222-4222-8222-222222222222'"
+    );
   }, 120_000);
 
   afterAll(async () => {
@@ -104,10 +110,13 @@ describe.skipIf(!adminUrl)('OM-28 sender lease (real PostgreSQL)', () => {
     });
     expect(nextLease?.generation).toBe(winnerLease.generation + 1);
     if (nextLease)
-      await nextStore.releaseLease({ lease: nextLease, releasedAt: new Date(now.getTime() + 2_000) });
+      await nextStore.releaseLease({
+        lease: nextLease,
+        releasedAt: new Date(now.getTime() + 2_000)
+      });
   });
 
-  it('rolls back partial fanout so a later scheduler pass enqueues every recipient', async () => {
+  it('atomically seals the complete Platform recipient snapshot and deduplicates identities', async () => {
     const transitionId = '44444444-4444-4444-8444-444444444444';
     const issueId = '55555555-5555-4555-8555-555555555555';
     const occurrence = await first.query<{ occurredAt: Date }>(
@@ -126,7 +135,7 @@ describe.skipIf(!adminUrl)('OM-28 sender lease (real PostgreSQL)', () => {
       `INSERT INTO alert_rules
         (id, rule_name, minimum_severity, notification_channel, destination_reference)
        VALUES
-        ('66666666-6666-4666-8666-666666666661', 'om28-fanout-zalo', 'critical', 'zalo', 'fixture-zalo-recipient'),
+        ('66666666-6666-4666-8666-666666666661', 'om28-fanout-zalo', 'critical', 'zalo', 'legacy-zalo-destination'),
         ('66666666-6666-4666-8666-666666666662', 'om28-fanout-email', 'critical', 'email', 'oncall@example.invalid')`
     );
     await first.query(`
@@ -151,23 +160,120 @@ describe.skipIf(!adminUrl)('OM-28 sender lease (real PostgreSQL)', () => {
     const database = createPoolDatabase(pool as never);
     const outbox = new PostgresAlertOutbox(database);
     const scheduler = new PostgresAlertScheduler({ database, outbox });
-    await expect(scheduler.schedule(new Date())).rejects.toThrow('injected fanout failure');
+    await scheduler.schedule(new Date());
+    await scheduler.schedule(new Date());
+    const transitionRows = await first.query<{ id: string; metadata: Record<string, unknown> }>(
+      'SELECT id, metadata FROM alert_dispatch_transitions WHERE transition_id = $1',
+      [transitionId]
+    );
+    expect(transitionRows.rows).toHaveLength(1);
+    expect(JSON.stringify(transitionRows.rows[0]?.metadata)).not.toContain(
+      'legacy-zalo-destination'
+    );
+    expect(JSON.stringify(transitionRows.rows[0]?.metadata)).not.toContain(
+      'oncall@example.invalid'
+    );
+
+    const store = createPostgresAlertDeliveryStore(database);
+    const now = new Date();
+    const lease = await store.acquireLease({
+      owner: 'ops_notifier_snapshot',
+      now,
+      leaseUntil: new Date(now.getTime() + 30_000)
+    });
+    expect(lease).not.toBeNull();
+    const claimed = await store.claimTransitions({ lease: lease!, now, limit: 10 });
+    expect(claimed).toHaveLength(1);
+
+    await expect(
+      store.sealRecipients({
+        transition: claimed[0]!,
+        recipients: [
+          { principalNs: 'platform_staff', principalId: 'auth-1', linkGeneration: 4 },
+          { principalNs: 'platform_staff', principalId: 'auth-2', linkGeneration: 1 }
+        ],
+        lease: lease!,
+        snapshotAt: now
+      })
+    ).rejects.toThrow('injected fanout failure');
     const afterFailure = await first.query<{ count: string }>(
       'SELECT count(*)::text AS count FROM alert_deliveries WHERE transition_id = $1',
       [transitionId]
     );
     expect(afterFailure.rows[0]?.count).toBe('0');
+    const parentAfterFailure = await first.query<{ dispatch_state: string }>(
+      'SELECT dispatch_state FROM alert_dispatch_transitions WHERE id = $1',
+      [claimed[0]!.id]
+    );
+    expect(parentAfterFailure.rows[0]?.dispatch_state).toBe('claimed');
 
     await first.query('DROP TRIGGER om28_fail_after_first_fanout ON alert_deliveries');
     await first.query('DROP FUNCTION om28_fail_after_first_fanout()');
-    await scheduler.schedule(new Date());
-    const recovered = await first.query<{ recipient_ref: string }>(
-      'SELECT recipient_ref FROM alert_deliveries WHERE transition_id = $1 ORDER BY recipient_ref',
+    await first.query(
+      `INSERT INTO alert_deliveries (
+        id, issue_id, alert_rule_id, delivery_kind, notification_channel, transition_id,
+        principal_ns, principal_id, link_generation, dispatch_state, attempt_count,
+        requested_at, provider_message_id, metadata, dedup_key
+      ) VALUES (
+        '77777777-7777-4777-8777-777777777777', $1,
+        '66666666-6666-4666-8666-666666666661', 'new', 'zalo', $2,
+        'platform_staff', 'auth-stale', 3, 'retryable', 2, now(), 'receipt-retained', '{}', 'stale-identity'
+      )`,
+      [issueId, transitionId]
+    );
+    await store.sealRecipients({
+      transition: claimed[0]!,
+      recipients: [
+        { principalNs: 'platform_staff', principalId: 'auth-1', linkGeneration: 4 },
+        { principalNs: 'platform_staff', principalId: 'auth-2', linkGeneration: 1 }
+      ],
+      lease: lease!,
+      snapshotAt: now
+    });
+    const recovered = await first.query<{
+      principal_ns: string;
+      principal_id: string;
+      link_generation: number;
+      dispatch_state: string;
+      attempt_count: number;
+      provider_message_id: string | null;
+      metadata: Record<string, unknown>;
+    }>(
+      `SELECT principal_ns, principal_id, link_generation, dispatch_state, attempt_count,
+              provider_message_id, metadata
+       FROM alert_deliveries WHERE transition_id = $1 ORDER BY principal_id`,
       [transitionId]
     );
-    expect(recovered.rows.map((row) => row.recipient_ref)).toEqual([
-      'fixture-zalo-recipient',
-      'oncall@example.invalid'
+    expect(
+      recovered.rows.map((row) => [
+        row.principal_ns,
+        row.principal_id,
+        row.link_generation,
+        row.dispatch_state
+      ])
+    ).toEqual([
+      ['platform_staff', 'auth-1', 4, 'pending'],
+      ['platform_staff', 'auth-2', 1, 'pending'],
+      ['platform_staff', 'auth-stale', 3, 'superseded']
     ]);
+    expect(recovered.rows[2]).toMatchObject({
+      attempt_count: 2,
+      provider_message_id: 'receipt-retained'
+    });
+    expect(JSON.stringify(recovered.rows)).not.toContain('legacy-zalo-destination');
+    expect(JSON.stringify(recovered.rows)).not.toContain('recipientReference');
+    await expect(
+      first.query(
+        `UPDATE alert_deliveries SET metadata = jsonb_build_object('recipientReference', 'fixture-destination')
+         WHERE id = '33333333-3333-4333-8333-333333333333'`
+      )
+    ).rejects.toThrow('alert_deliveries_no_recipient_material_check');
+    await expect(
+      first.query(
+        `UPDATE alert_deliveries SET metadata = jsonb_build_object('recipientCiphertext', 'fixture-ciphertext')
+         WHERE id = '33333333-3333-4333-8333-333333333333'`
+      )
+    ).rejects.toThrow('alert_deliveries_no_recipient_material_check');
+    await store.releaseLease({ lease: lease!, releasedAt: now });
   });
 });

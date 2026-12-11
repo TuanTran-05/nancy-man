@@ -39,7 +39,7 @@ export class PostgresAlertScheduler {
         enqueue: (input: {
           issue: AlertIssue;
           event: 'created' | 'regressed' | 'resolved' | 'tick';
-        transitionId: string;
+          transitionId: string;
           occurredAt: Date;
         }) => Promise<void>;
       };
@@ -70,8 +70,8 @@ export class PostgresAlertScheduler {
           )
           AND NOT EXISTS (
             SELECT 1
-            FROM alert_deliveries AS delivery
-            WHERE delivery.transition_id = activity.id::text
+            FROM alert_dispatch_transitions AS transition
+            WHERE transition.transition_id = activity.id::text
           )
         ORDER BY activity.occurred_at DESC
         LIMIT 100
