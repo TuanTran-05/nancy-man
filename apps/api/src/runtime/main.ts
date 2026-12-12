@@ -441,6 +441,7 @@ export async function startOpsApi(
           platformGrants: runtime.platformGrants,
           ...(runtime.platformDatabase ? { platformDatabase: runtime.platformDatabase } : {}),
           platformVariables: runtime.platformVariables,
+          privilegedAudit: { listOpsAudit: runtime.privilegedOperations.listOpsAudit },
           ...(freeze ? { admission: freeze.admission } : {})
         })
       : undefined;

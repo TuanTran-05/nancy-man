@@ -1,10 +1,20 @@
 import { z } from 'zod';
 
-import type { StaffOpsContext } from '../../../../../packages/contracts/src/platformOpsGrants.js';
 import type { BrokerDependencies } from '../../broker/brokerDependencies.js';
 import { toStaffOpsContext } from '../auth/platformGrantService.js';
+import type {
+  OpsAuditListInput,
+  OpsAuditListItem,
+  OpsAuditListPage
+} from './privilegedOperationService.js';
 import type { BrokerPrincipal, SystemGate } from '../../broker/platformAuthorizer.js';
 import { READ_FLAGS, requireFlags, sendError, type BrokerHandlerMap } from '../../broker/routes/context.js';
+
+export type {
+  OpsAuditListInput,
+  OpsAuditListItem,
+  OpsAuditListPage
+} from './privilegedOperationService.js';
 
 const ACTIONS = [
   'totp_reset',
@@ -17,30 +27,6 @@ const ACTIONS = [
 const ACTION = z.enum(ACTIONS);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const ISO_DATE = z.string().datetime({ offset: true });
-
-export type OpsAuditListItem = {
-  operationId: string;
-  occurredAt: string;
-  actorDisplay: string;
-  action: (typeof ACTIONS)[number];
-  safeTarget: string;
-  status: 'requested' | 'succeeded' | 'failed' | 'unknown';
-  notification: 'pending' | 'sent' | 'ambiguous' | 'unavailable';
-};
-
-export type OpsAuditListInput = {
-  ctx: StaffOpsContext;
-  from?: string;
-  to?: string;
-  after?: string;
-  limit?: number;
-  action?: string;
-};
-
-export type OpsAuditListPage = {
-  items: readonly OpsAuditListItem[];
-  nextCursor: string | null;
-};
 
 export type BrokerPrivilegedAuditReader = {
   listOpsAudit(input: OpsAuditListInput): Promise<OpsAuditListPage>;
@@ -168,7 +154,14 @@ export function createPrivilegedAuditRoutes(
           limit,
           ...(parsed.data.action ? { action: parsed.data.action } : {})
         });
-      } catch {
+      } catch (error) {
+        if (
+          error && typeof error === 'object' && 'code' in error &&
+          error.code === 'PRIVILEGED_AUDIT_CURSOR_INVALID'
+        ) {
+          sendError(response, context.requestId, 400, 'INVALID_REQUEST');
+          return;
+        }
         sendError(response, context.requestId, 503, 'AUDIT_UNAVAILABLE');
         return;
       }

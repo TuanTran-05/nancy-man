@@ -258,6 +258,73 @@ describePostgres.sequential('OM-37 privileged operations on isolated PostgreSQL'
     expect(skipped.rows[0]?.count).toBe(2);
   }, 30_000);
 
+  it('projects only the safe operation fields and keeps an ambiguous delivery out of the success state', async () => {
+    const now = new Date('2026-12-12T03:00:15.000Z');
+    const operationId = randomUUID();
+    const requestId = `REQ_${randomUUID()}`;
+    const operations = operationService(() => now);
+    await operations.admitPrivilegedOperation({
+      operationId,
+      actor: principal,
+      actorDisplay: 'Ops fixture',
+      action: 'totp_reset',
+      safeTarget: 'staff:projection-fixture',
+      subjectDigest: 'e'.repeat(64),
+      requestId
+    });
+    await new PostgresAlertOutbox(database()).enqueuePrivilegedEvents({
+      recipients: [recipient],
+      occurredAt: now
+    });
+    await pool!.query(
+      `UPDATE alert_deliveries SET dispatch_state = 'ambiguous', failed_at = $2,
+         failure_code = 'DELIVERY_AMBIGUOUS'
+       WHERE privileged_event_id IN (
+         SELECT id FROM ops_privileged_audit_entries WHERE operation_id = $1
+       )`,
+      [operationId, now]
+    );
+
+    const page = await operations.listOpsAudit({
+      ctx: {
+        principal: {
+          kind: 'platform_staff',
+          authUid: 'audit-reader',
+          sessionRef: 'f'.repeat(64)
+        },
+        sid: 'audit-reader-session',
+        deadline: new Date(now.getTime() + 60_000),
+        maintenanceGeneration: 1n,
+        requestId: `REQ_${randomUUID()}`
+      } as never,
+      from: new Date(now.getTime() - 60_000).toISOString(),
+      to: now.toISOString(),
+      limit: 10,
+      action: 'totp_reset'
+    });
+
+    expect(page).toEqual({
+      items: [{
+        operationId,
+        occurredAt: now.toISOString(),
+        actorDisplay: 'Ops fixture',
+        action: 'totp_reset',
+        safeTarget: 'staff:projection-fixture',
+        status: 'requested',
+        notification: 'ambiguous'
+      }],
+      nextCursor: null
+    });
+    expect(JSON.stringify(page)).not.toContain('subjectDigest');
+    expect(JSON.stringify(page)).not.toContain(requestId);
+    await operations.completePrivilegedOperation({
+      operationId,
+      phase: 'failed',
+      resultCode: 'TEST_CLEANUP',
+      observedAt: now
+    });
+  }, 30_000);
+
   it('records an expired pending enrollment as failed before replacing it', async () => {
     const authUid = `om37-expired-${randomUUID()}`;
     const startedAt = new Date('2026-12-12T03:00:15.000Z');

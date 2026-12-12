@@ -139,6 +139,20 @@ describe('GET /broker/v1/audit', () => {
     expect(listOpsAudit).not.toHaveBeenCalled();
   });
 
+  it('turns a malformed opaque cursor into a client error', async () => {
+    const listOpsAudit = vi.fn(async () => {
+      throw Object.assign(new Error('PRIVILEGED_AUDIT_CURSOR_INVALID'), {
+        code: 'PRIVILEGED_AUDIT_CURSOR_INVALID'
+      });
+    });
+    const { deps } = makeDeps({ privilegedAudit: { listOpsAudit } });
+
+    const response = await request(createBrokerApi(deps)).get('/broker/v1/audit?after=opaque');
+
+    expect(response.status).toBe(400);
+    expect(response.body.code).toBe('INVALID_REQUEST');
+  });
+
   it('fails closed when the OM-37 read model is not wired or console_read is off', async () => {
     const unwired = makeDeps({ privilegedAudit: undefined });
     const unavailable = await request(createBrokerApi(unwired.deps)).get('/broker/v1/audit');

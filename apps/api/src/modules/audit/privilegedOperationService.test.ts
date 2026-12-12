@@ -189,4 +189,112 @@ describe('privileged operation ledger', () => {
       '2026-06-30T23:59:00.000Z'
     );
   });
+
+  it('projects the safe six-month audit view with an opaque keyset cursor and receipt state', async () => {
+    const operationId = 'f16f9426-010c-4e06-a459-9fd18c4a442d';
+    const laterId = '1d50390d-a88d-4e4c-a14a-43531e855be5';
+    const cursorAt = '2026-12-11 23:59:59.123456+00';
+    const calls: Array<{ sql: string; parameters: readonly unknown[] }> = [];
+    const rows = [
+      {
+        operationId,
+        admittedAt: new Date('2026-12-11T23:59:59.123Z'),
+        cursorAt,
+        actorKind: 'platform_staff',
+        actorRef: 'staff_42',
+        actorDisplay: 'Admin Forty Two',
+        action: 'totp_reset',
+        safeTarget: 'staff:staff_42',
+        status: 'requested',
+        outboxState: 'sealed',
+        deliveryCount: 1,
+        sentCount: 0,
+        hasAmbiguous: true,
+        hasPending: false
+      },
+      {
+        operationId: laterId,
+        admittedAt: new Date('2026-12-11T23:59:58.000Z'),
+        cursorAt: '2026-12-11 23:59:58.000000+00',
+        actorKind: 'ops_user',
+        actorRef: 'ops_1',
+        actorDisplay: 'Ops one',
+        action: 'variables_reveal',
+        safeTarget: 'inventory',
+        status: 'succeeded',
+        outboxState: 'sealed',
+        deliveryCount: 1,
+        sentCount: 1,
+        hasAmbiguous: false,
+        hasPending: false
+      }
+    ];
+    const database = {
+      query: async <T>(sql: string, parameters: readonly unknown[] = []) => {
+        calls.push({ sql, parameters });
+        return { rows: rows as unknown as T[] };
+      },
+      transaction: async <T>(
+        operation: (tx: {
+          query: <R>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: R[] }>;
+        }) => Promise<T>
+      ) => operation({ query: async <R>() => ({ rows: [] as R[] }) })
+    };
+    const service = createPrivilegedOperationService({
+      database,
+      now: () => new Date('2026-12-12T00:00:00.000Z')
+    });
+    const input = {
+      ctx: operationGrantContext as never,
+      from: '2020-01-01T00:00:00.000Z',
+      to: '2027-01-01T00:00:00.000Z',
+      limit: 1,
+      action: 'totp_reset'
+    };
+
+    const page = await service.listOpsAudit(input);
+
+    expect(page.items).toEqual([
+      {
+        operationId,
+        occurredAt: '2026-12-11T23:59:59.123Z',
+        actorDisplay: 'Admin Forty Two',
+        action: 'totp_reset',
+        safeTarget: 'staff:staff_42',
+        status: 'requested',
+        notification: 'ambiguous'
+      }
+    ]);
+    expect(Buffer.from(page.nextCursor!, 'base64url').toString('utf8')).toBe(`${cursorAt}|${operationId}`);
+    expect(calls[0]?.parameters).toEqual([
+      '2026-06-12T00:00:00.000Z',
+      '2026-12-12T00:00:00.000Z',
+      'totp_reset',
+      null,
+      null,
+      2
+    ]);
+    expect(calls[0]?.sql).toContain('(operation.admitted_at, operation.operation_id) <');
+    expect(calls[0]?.sql).not.toMatch(/payload|subject_digest|actor_session_digest|request_id|result_code/iu);
+    expect(page.items[0]).not.toHaveProperty('actorRef');
+  });
+
+  it('rejects malformed opaque audit cursors before querying', async () => {
+    const query = vi.fn(async <T>() => ({ rows: [] as T[] }));
+    const database = {
+      query,
+      transaction: async <T>(
+        operation: (tx: {
+          query: <R>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: R[] }>;
+        }) => Promise<T>
+      ) => operation({ query: async <R>() => ({ rows: [] as R[] }) })
+    };
+    const service = createPrivilegedOperationService({ database });
+
+    await expect(service.listOpsAudit({
+      ctx: operationGrantContext as never,
+      after: '!!!'
+    })).rejects.toMatchObject({ code: 'PRIVILEGED_AUDIT_CURSOR_INVALID' });
+    expect(query).not.toHaveBeenCalled();
+  });
 });

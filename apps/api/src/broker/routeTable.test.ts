@@ -45,7 +45,7 @@ describe('BROKER_ROUTES', () => {
 
   it('the fixture is the byte-identical copy Platform pins (sha256)', () => {
     expect(createHash('sha256').update(readFileSync(FIXTURE_PATH)).digest('hex')).toBe(
-      '8198b539c0b0670fbebb03a56fdc36cf2f2e27defeb4facd2ff75c61cd5eb7ab'
+      '272a92f5ae6a0a2a3013ca964a3c4292baf506a16716cee4dd12f904723ac008'
     );
   });
 
@@ -56,10 +56,10 @@ describe('BROKER_ROUTES', () => {
     }
     expect(BROKER_ROUTES.find((entry) => entry.suffix === 'logs/query')?.mutation).toBe(false);
     expect(BROKER_ROUTES.filter((entry) => entry.grantHeader).map((entry) => entry.suffix)).toEqual([
-      'database/pii-reveal',
-      'sql/read-preview',
       'variables',
-      'config-changes/:changeId/apply'
+      'config-changes/:changeId/apply',
+      'database/pii-reveal',
+      'sql/read-preview'
     ]);
     expect(BROKER_ROUTES.find((entry) => entry.suffix === 'variables')?.mutation).toBe(true);
   });

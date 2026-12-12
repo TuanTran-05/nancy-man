@@ -1,12 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 
 import { Client, Pool } from 'pg';
 import { Secret, TOTP } from 'otpauth';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { createPoolDatabase } from '../../runtime/poolDatabase.js';
+import { opsMigrationManifest } from '../../../../../packages/db/src/migrationManifest.js';
 import { encryptTotpSecret, generateTotpSecret } from '../../../../../packages/security/src/mfa/totp.js';
 import { createPlatformGrantService, PostgresPlatformGrantRepository } from './platformGrantService.js';
 import { createPlatformTotpService, type PlatformStaffDirectory } from './platformTotpService.js';
@@ -24,7 +23,15 @@ const databaseName = `orch_om32b_rotate_${process.pid}_${randomUUID().replaceAll
 const describePostgres = adminUrl ? describe : describe.skip;
 const now = new Date('2026-12-12T02:00:15.000Z');
 const encryptionKey = Buffer.alloc(32, 36);
-const migrationDirectory = resolve('packages/db/migrations');
+const migrationIds = [
+  '0001_ops_foundation',
+  '0002_error_operations',
+  '0009_alert_delivery_outbox',
+  '0035_ops_alert_sender',
+  '0036_ops_privileged_outbox',
+  '0037_ops_platform_totp',
+  '0038_ops_platform_grants'
+] as const;
 
 describePostgres.sequential('Platform TOTP durable rotate requests on isolated PostgreSQL', () => {
   let admin: Client | undefined;
@@ -44,8 +51,11 @@ describePostgres.sequential('Platform TOTP durable rotate requests on isolated P
     const databaseUrl = new URL(adminUrl);
     databaseUrl.pathname = `/${databaseName}`;
     pool = new Pool({ connectionString: databaseUrl.toString(), max: 4 });
-    await pool.query(readFileSync(resolve(migrationDirectory, '0037_ops_platform_totp.sql'), 'utf8'));
-    await pool.query(readFileSync(resolve(migrationDirectory, '0038_ops_platform_grants.sql'), 'utf8'));
+    for (const id of migrationIds) {
+      const migration = opsMigrationManifest.find((entry) => entry.id === id);
+      if (!migration) throw new Error(`OM32B_MIGRATION_MISSING:${id}`);
+      await pool.query(migration.sql);
+    }
     const database = createPoolDatabase(pool);
     grantService = createPlatformGrantService({
       repository: new PostgresPlatformGrantRepository(database),

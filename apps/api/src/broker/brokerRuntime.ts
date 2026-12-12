@@ -13,6 +13,7 @@ import { createRealtimeBrowserMetricsService } from '../modules/monitoring/realt
 import type { PlatformGrantService } from '../modules/auth/platformGrantService.js';
 import type { PlatformDatabaseRouteDependencies } from '../modules/database/platformDatabaseRoutes.js';
 import type { BrokerPlatformVariables } from './brokerDependencies.js';
+import type { BrokerPrivilegedAuditReader } from '../modules/audit/privilegedAuditRoutes.js';
 import type { WriteAdmission } from '../runtime/freezeGate.js';
 import type { TransactionalQueryDatabase } from '../runtime/poolDatabase.js';
 import { createBrokerApi } from './brokerApp.js';
@@ -51,6 +52,8 @@ export function createBrokerRuntime(input: {
   platformDatabase?: Omit<PlatformDatabaseRouteDependencies, 'flags' | 'admission' | 'identities'>;
   /** OM-33 Platform variables/config service; it fails closed until audited adapters are available. */
   platformVariables?: BrokerPlatformVariables;
+  /** OM-35 reads the durable OM-37 operation and notification projection. */
+  privilegedAudit?: BrokerPrivilegedAuditReader;
   /** Platform database DSN for role ops_broker_verifier; omitted only by tests that inject a pool. */
   verifierDatabaseUrl?: string;
   createVerifierPool?: (connectionString: string) => VerifierPool;
@@ -111,7 +114,8 @@ export function createBrokerRuntime(input: {
           }
         }
       : {}),
-    ...(input.platformVariables ? { platformVariables: input.platformVariables } : {})
+    ...(input.platformVariables ? { platformVariables: input.platformVariables } : {}),
+    ...(input.privilegedAudit ? { privilegedAudit: input.privilegedAudit } : {})
   });
   let closing: Promise<void> | undefined;
   return {

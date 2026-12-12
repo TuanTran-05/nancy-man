@@ -53,6 +53,30 @@ export type AdmitPrivilegedOperationInput = {
   grantContext?: StaffOpsContext;
 };
 
+export type OpsAuditListItem = {
+  operationId: string;
+  occurredAt: string;
+  actorDisplay: string;
+  action: PrivilegedAction;
+  safeTarget: string;
+  status: 'requested' | 'succeeded' | 'failed' | 'unknown';
+  notification: 'pending' | 'sent' | 'ambiguous' | 'unavailable';
+};
+
+export type OpsAuditListInput = {
+  ctx: StaffOpsContext;
+  from?: string;
+  to?: string;
+  after?: string;
+  limit?: number;
+  action?: string;
+};
+
+export type OpsAuditListPage = {
+  items: readonly OpsAuditListItem[];
+  nextCursor: string | null;
+};
+
 export type PrivilegedOperationService = {
   appendPrivilegedAuditWithTransaction: (
     tx: OpsTransaction,
@@ -80,6 +104,7 @@ export type PrivilegedOperationService = {
       observedAt: Date;
     }
   ) => Promise<void>;
+  listOpsAudit: (input: OpsAuditListInput) => Promise<OpsAuditListPage>;
   reconcilePrivilegedOperations: (input: {
     limit: number;
     now: Date;
@@ -341,6 +366,74 @@ function validateRunOutcome(value: unknown): OperationOutcome {
   return 'unknown';
 }
 
+type PrivilegedAuditCursor = { admittedAt: string; operationId: string };
+
+const AUDIT_CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}\+00$/u;
+
+function invalidPrivilegedAuditCursor(): Error & { code: string } {
+  return Object.assign(new Error('PRIVILEGED_AUDIT_CURSOR_INVALID'), {
+    code: 'PRIVILEGED_AUDIT_CURSOR_INVALID'
+  });
+}
+
+function parsePrivilegedAuditCursor(value: string | undefined): PrivilegedAuditCursor | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const decoded = Buffer.from(value, 'base64url');
+    if (decoded.toString('base64url') !== value) throw invalidPrivilegedAuditCursor();
+    const text = decoded.toString('utf8');
+    const separator = text.lastIndexOf('|');
+    if (separator < 1) throw invalidPrivilegedAuditCursor();
+    const admittedAt = text.slice(0, separator);
+    const operationId = text.slice(separator + 1);
+    if (
+      !AUDIT_CURSOR_TIMESTAMP.test(admittedAt) ||
+      !Number.isFinite(Date.parse(admittedAt)) ||
+      !UUID.test(operationId)
+    ) {
+      throw invalidPrivilegedAuditCursor();
+    }
+    return { admittedAt, operationId };
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error) throw error;
+    throw invalidPrivilegedAuditCursor();
+  }
+}
+
+type PrivilegedAuditProjectionRow = {
+  operationId: string;
+  admittedAt: Date | string;
+  cursorAt: string;
+  actorKind: 'ops_user' | 'platform_staff';
+  actorRef: string | null;
+  actorDisplay: string | null;
+  action: PrivilegedAction;
+  safeTarget: string | null;
+  status: 'requested' | 'succeeded' | 'failed' | 'unknown';
+  outboxState: 'pending' | 'sealed' | 'deferred' | 'expired' | null;
+  deliveryCount: number | string | null;
+  sentCount: number | string | null;
+  hasAmbiguous: boolean | null;
+  hasPending: boolean | null;
+};
+
+function projectNotificationState(row: PrivilegedAuditProjectionRow): OpsAuditListItem['notification'] {
+  if (row.hasAmbiguous) return 'ambiguous';
+  if (row.outboxState === 'pending' || row.outboxState === 'deferred' || row.hasPending) {
+    return 'pending';
+  }
+  const deliveryCount = Number(row.deliveryCount ?? 0);
+  const sentCount = Number(row.sentCount ?? 0);
+  if (row.outboxState === 'sealed' && deliveryCount > 0 && sentCount === deliveryCount) {
+    return 'sent';
+  }
+  return 'unavailable';
+}
+
+function encodePrivilegedAuditCursor(row: PrivilegedAuditProjectionRow): string {
+  return Buffer.from(`${row.cursorAt}|${row.operationId}`, 'utf8').toString('base64url');
+}
+
 export function createPrivilegedOperationService(input: {
   database: TransactionalQueryDatabase;
   platformGrants?: Pick<PlatformGrantService, 'authorizePlatformGrant' | 'consumePlatformGrant'>;
@@ -563,6 +656,93 @@ export function createPrivilegedOperationService(input: {
     );
   }
 
+  async function listOpsAudit(query: OpsAuditListInput): Promise<OpsAuditListPage> {
+    const currentTime = now();
+    if (!Number.isFinite(currentTime.getTime())) throw new Error('PRIVILEGED_TIME_INVALID');
+    const cutoff = sixMonthsUtcBefore(currentTime);
+    const requestedFrom = query.from ? new Date(query.from) : cutoff;
+    const requestedTo = query.to ? new Date(query.to) : currentTime;
+    if (!Number.isFinite(requestedFrom.getTime()) || !Number.isFinite(requestedTo.getTime())) {
+      throw new Error('PRIVILEGED_AUDIT_RANGE_INVALID');
+    }
+    const from = requestedFrom < cutoff ? cutoff : requestedFrom;
+    const to = requestedTo > currentTime ? currentTime : requestedTo;
+    if (from > to) throw new Error('PRIVILEGED_AUDIT_RANGE_INVALID');
+    const limit = query.limit ?? 50;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new Error('PRIVILEGED_AUDIT_LIMIT_INVALID');
+    }
+    const cursor = parsePrivilegedAuditCursor(query.after);
+    const { rows } = await input.database.query<PrivilegedAuditProjectionRow>(
+      `SELECT operation.operation_id AS "operationId", operation.admitted_at AS "admittedAt",
+              to_char(operation.admitted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '+00'
+                AS "cursorAt",
+              operation.actor_kind AS "actorKind", operation.actor_ref AS "actorRef",
+              operation.actor_display AS "actorDisplay", operation.action,
+              operation.safe_target AS "safeTarget", operation.state AS status,
+              receipt.outbox_state AS "outboxState",
+              COALESCE(receipt.delivery_count, 0)::INTEGER AS "deliveryCount",
+              COALESCE(receipt.sent_count, 0)::INTEGER AS "sentCount",
+              COALESCE(receipt.has_ambiguous, false) AS "hasAmbiguous",
+              COALESCE(receipt.has_pending, false) AS "hasPending"
+         FROM ops_privileged_operations AS operation
+         LEFT JOIN LATERAL (
+           SELECT latest.outbox_state,
+                  COUNT(delivery.id)::INTEGER AS delivery_count,
+                  (COUNT(delivery.id) FILTER (WHERE delivery.dispatch_state = 'sent'))::INTEGER AS sent_count,
+                  COALESCE(BOOL_OR(delivery.dispatch_state IN ('ambiguous', 'in_flight')), false) AS has_ambiguous,
+                  COALESCE(BOOL_OR(delivery.dispatch_state IN
+                    ('pending', 'retryable', 'claimed', 'authorizing')), false) AS has_pending
+             FROM (
+               SELECT audit.id, outbox.state AS outbox_state
+                 FROM ops_privileged_audit_entries AS audit
+                 LEFT JOIN ops_privileged_outbox AS outbox ON outbox.event_id = audit.id
+                WHERE audit.operation_id = operation.operation_id
+                ORDER BY audit.audit_sequence DESC
+                LIMIT 1
+             ) AS latest
+             LEFT JOIN alert_deliveries AS delivery
+               ON delivery.privileged_event_id = latest.id
+            GROUP BY latest.outbox_state
+         ) AS receipt ON true
+        WHERE operation.admitted_at >= $1::timestamptz
+          AND operation.admitted_at <= $2::timestamptz
+          AND ($3::text IS NULL OR operation.action = $3)
+          AND ($4::timestamptz IS NULL OR
+               (operation.admitted_at, operation.operation_id) < ($4::timestamptz, $5::uuid))
+        ORDER BY operation.admitted_at DESC, operation.operation_id DESC
+        LIMIT $6`,
+      [
+        from.toISOString(),
+        to.toISOString(),
+        query.action ?? null,
+        cursor?.admittedAt ?? null,
+        cursor?.operationId ?? null,
+        limit + 1
+      ]
+    );
+    const hasNextPage = rows.length > limit;
+    const pageRows = rows.slice(0, limit);
+    const items = pageRows.map((row): OpsAuditListItem => {
+      const occurredAt = new Date(row.admittedAt);
+      if (!Number.isFinite(occurredAt.getTime())) throw new Error('PRIVILEGED_AUDIT_ROW_INVALID');
+      return {
+        operationId: row.operationId,
+        occurredAt: occurredAt.toISOString(),
+        actorDisplay: row.actorDisplay || (row.actorRef ? row.actorRef.slice(0, 8) : 'Unknown actor'),
+        action: row.action,
+        safeTarget: row.safeTarget || 'unknown',
+        status: row.status,
+        notification: projectNotificationState(row)
+      };
+    });
+    const lastRow = pageRows.at(-1);
+    return {
+      items,
+      nextCursor: hasNextPage && lastRow ? encodePrivilegedAuditCursor(lastRow) : null
+    };
+  }
+
   return {
     appendPrivilegedAuditWithTransaction: append,
     admitPrivilegedOperation: (operation) =>
@@ -571,6 +751,7 @@ export function createPrivilegedOperationService(input: {
     completePrivilegedOperation: (completion) =>
       input.database.transaction((tx) => completeWithinTransaction(tx, completion)),
     completePrivilegedOperationWithinTransaction: completeWithinTransaction,
+    listOpsAudit,
     async reconcilePrivilegedOperations(reconciliation) {
       if (
         !Number.isSafeInteger(reconciliation.limit) ||
