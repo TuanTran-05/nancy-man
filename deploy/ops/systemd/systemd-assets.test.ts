@@ -202,10 +202,13 @@ describe('canonical Ops systemd assets', () => {
     expect(setting(agent, 'User')).toEqual(['edutrack-config-agent']);
     expect(setting(agent, 'Group')).toEqual(['edutrack-config-api']);
     expect(setting(agent, 'SupplementaryGroups')).toEqual([
-      'edutrack-config-agent edutrack-ops deploy'
+      'edutrack-config-agent edutrack-ops edutrack-ops-api deploy'
     ]);
     expect(setting(agent, 'RuntimeDirectory')).toEqual(['edutrack-config-agent']);
     expect(setting(agent, 'RuntimeDirectoryMode')).toEqual(['0750']);
+    expect(setting(agent, 'Environment')).toContain(
+      'OPS_CONFIG_AGENT_FREEZE_VERIFIER_SOCKET_PATH=/run/edutrack-ops-api/config-agent-freeze.sock'
+    );
     expect(setting(agent, 'StateDirectory')).toEqual(['edutrack-config-agent']);
     expect(setting(agent, 'StateDirectoryMode')).toEqual(['0700']);
     expect(setting(agent, 'ExecStart')).toEqual([
@@ -544,8 +547,14 @@ describe('canonical Ops systemd assets', () => {
     const socketGroup = 'edutrack-ops-sql';
 
     expect(setting(api, 'SupplementaryGroups')).toEqual(['edutrack-config-api edutrack-ops-sql']);
+    expect(setting(api, 'RuntimeDirectory')).toEqual(['edutrack-ops-api']);
+    expect(setting(api, 'RuntimeDirectoryMode')).toEqual(['0750']);
     expect(setting(worker, 'Group')).toEqual([socketGroup]);
+    expect(setting(worker, 'SupplementaryGroups')).toEqual(['edutrack-ops-api']);
     expect(setting(worker, 'RuntimeDirectoryMode')).toEqual(['0750']);
+    expect(setting(worker, 'Environment')).toContain(
+      'OPS_SQL_FREEZE_VERIFIER_SOCKET_PATH=/run/edutrack-ops-api/sql-worker-freeze.sock'
+    );
 
     const access = {
       directoryMode: 0o750,

@@ -49,6 +49,7 @@ export type DatabaseExplorerConfig =
 export type SqlWorkerRuntimeConfig = {
   secretDirectory: string;
   socketPath: string;
+  freezeVerifierSocketPath: string;
   hmacSecretReference: string;
   telemetry: ServerTelemetryRuntimeConfig;
   telemetryHmacPath?: string;
@@ -188,6 +189,16 @@ export function readSqlWorkerRuntimeConfig(environment: Environment): SqlWorkerR
   return {
     secretDirectory: absolutePath(environment, 'OPS_SECRET_DIRECTORY'),
     socketPath: absolutePath(environment, 'OPS_SQL_SOCKET_PATH', '.sock'),
+    freezeVerifierSocketPath: absolutePath(
+      {
+        ...environment,
+        OPS_SQL_FREEZE_VERIFIER_SOCKET_PATH:
+          environment.OPS_SQL_FREEZE_VERIFIER_SOCKET_PATH ??
+          '/run/edutrack-ops-api/sql-worker-freeze.sock'
+      },
+      'OPS_SQL_FREEZE_VERIFIER_SOCKET_PATH',
+      '.sock'
+    ),
     hmacSecretReference: credential(environment, 'OPS_SQL_WORKER_HMAC_REFERENCE'),
     telemetry,
     ...(telemetryHmacPath ? { telemetryHmacPath } : {}),

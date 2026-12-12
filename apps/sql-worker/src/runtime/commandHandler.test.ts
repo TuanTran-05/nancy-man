@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { WorkerCommand } from '../../../../packages/contracts/src/workerProtocol.js';
 
@@ -19,6 +19,56 @@ function command(input: Pick<WorkerCommand, 'kind' | 'payload'>): WorkerCommand 
 }
 
 describe('createSqlWorkerCommandHandler', () => {
+  it('does not preview a mutation when its reservation is denied', async () => {
+    const preview = vi.fn(async () => ({ affectedRows: 1, changes: [], truncated: false }));
+    const handler = createSqlWorkerCommandHandler({
+      read: { enabled: false },
+      mutation: { enabled: true, preview },
+      verifyReservation: async () => 'denied'
+    });
+
+    await expect(
+      handler(
+        command({
+          kind: 'sql.previewMutation',
+          payload: {
+            executionId: 'f16f9426-010c-4e06-a459-9fd18c4a442d',
+            executionKey: 'SQL-20260822-preview',
+            reason: 'Correct incorrect data.',
+            sql: 'DELETE FROM public.students WHERE id = 1',
+            maxChanges: 100
+          }
+        })
+      )
+    ).rejects.toMatchObject({ code: 'SQL_RESERVATION_NOT_OPEN' });
+    expect(preview).not.toHaveBeenCalled();
+  });
+
+  it('does not preview a mutation when reservation verification is unavailable', async () => {
+    const preview = vi.fn(async () => ({ affectedRows: 1, changes: [], truncated: false }));
+    const handler = createSqlWorkerCommandHandler({
+      read: { enabled: false },
+      mutation: { enabled: true, preview },
+      verifyReservation: async () => 'unavailable'
+    });
+
+    await expect(
+      handler(
+        command({
+          kind: 'sql.previewMutation',
+          payload: {
+            executionId: 'f16f9426-010c-4e06-a459-9fd18c4a442d',
+            executionKey: 'SQL-20260822-preview',
+            reason: 'Correct incorrect data.',
+            sql: 'DELETE FROM public.students WHERE id = 1',
+            maxChanges: 100
+          }
+        })
+      )
+    ).rejects.toMatchObject({ code: 'SQL_RESERVATION_UNAVAILABLE' });
+    expect(preview).not.toHaveBeenCalled();
+  });
+
   it('classifies a read query without opening a production database connection', async () => {
     const handler = createSqlWorkerCommandHandler({ read: { enabled: false } });
 
@@ -65,6 +115,7 @@ describe('createSqlWorkerCommandHandler', () => {
     const requests: unknown[] = [];
     const handler = createSqlWorkerCommandHandler({
       read: { enabled: false },
+      verifyReservation: async () => 'allowed',
       mutation: {
         enabled: true,
         preview: async (input) => {

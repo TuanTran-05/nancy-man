@@ -204,6 +204,14 @@ function setup(options: {
   mkdirSync(join(root, 'installed/systemd'), { recursive: true });
   mkdirSync(join(root, 'installed/nginx'), { recursive: true });
   mkdirSync(join(root, 'installed/run'), { recursive: true });
+  if (options.target.freezeFloor) {
+    for (const vhost of previousTopo?.nginx.vhosts ?? []) {
+      writeFileSync(
+        join(root, 'installed/nginx', vhost.file),
+        readFileSync(join(prev, 'deploy/ops/nginx', vhost.file))
+      );
+    }
+  }
   if (options.fence !== undefined) {
     mkdirSync(join(root, 'installed/nginx-freeze.d'), { recursive: true });
     if (options.fence) writeFileSync(join(root, 'installed/nginx-freeze.d/00-freeze.conf'), 'return 503;\n');
@@ -212,6 +220,7 @@ function setup(options: {
   writeFileSync(join(root, 'freeze-sequence'), `${(options.freeze ?? ['off']).join('\n')}\n`);
   writeFileSync(join(root, 'active.txt'), `${(options.active ?? []).join('\n')}\n`);
   writeFileSync(join(root, 'nginx-T.txt'), options.nginxT ?? GOOD_NGINX);
+  writeFileSync(join(root, 'nginx-T-rollback.txt'), GOOD_NGINX);
   for (const [count, text] of Object.entries(options.nginxTByReload ?? {})) {
     writeFileSync(join(root, `nginx-T-${count}.txt`), text);
   }
@@ -232,7 +241,7 @@ printf 'nginx %s\\n' "$*" >> "$R/calls.log"
 n=$(cat "$R/reload-count" 2>/dev/null || echo 0)
 case "$1" in
   -s) [ "$2" = reload ] && echo $((n + 1)) > "$R/reload-count";;
-  -T) if [ -f "$R/nginx-T-$n.txt" ]; then cat "$R/nginx-T-$n.txt"; else cat "$R/nginx-T.txt"; fi;;
+  -T) if [ "$(basename "$(readlink "$R/current" 2>/dev/null || true)")" = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ] && [ "$n" = 1 ]; then cat "$R/nginx-T-rollback.txt"; elif [ -f "$R/nginx-T-$n.txt" ]; then cat "$R/nginx-T-$n.txt"; else cat "$R/nginx-T.txt"; fi;;
 esac
 exit 0`
   );
@@ -563,6 +572,45 @@ describe('topology-driven activate-release', () => {
     expect(result.stderr).toContain('FREEZE_INCLUDE_MISSING');
     expect(result.stderr).toContain('RELEASE_ROLLBACK_FREEZE_INCLUDE_MISSING');
     expect(reloads(result.calls)).toBe(2);
+  });
+
+  it('rollbackConfigWithoutFenceNeverReloads', () => {
+    const s = setup({
+      previous: topology(),
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      freeze: ['on'],
+      systemctlExtra: `case "$*" in "restart edutrack-ops-api.service") exit 9;; esac`
+    });
+    writeFileSync(
+      join(s.root, 'installed/nginx', MAN_VHOST),
+      `server { server_name man.thienuy.edu.vn; location / { proxy_pass http://127.0.0.1:3100; } }\n`
+    );
+
+    const result = runActivate(s);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('RELEASE_ROLLBACK_FREEZE_INCLUDE_MISSING');
+    expect(reloads(result.calls)).toBe(0);
+    expect(read(join(s.root, 'installed/nginx', MAN_VHOST))).not.toContain(INCLUDE_LINE);
+  });
+
+  it('rollbackBelowFreezeFloorDoesNotMarkTheRestoredHandlerCompatible', () => {
+    const s = setup({
+      previous: topology(),
+      target: topology({ freezeFloor: true }),
+      targetCli: true,
+      fence: true,
+      freeze: ['off'],
+      systemctlExtra: `case "$*" in "restart edutrack-ops-api.service") exit 9;; esac`
+    });
+
+    const result = runActivate(s);
+
+    expect(result.status).toBe(1);
+    expect(readlinkSync(join(s.root, 'current'))).toBe(s.prev);
+    expect(existsSync(join(s.root, 'installed/run/freeze-fence-verified'))).toBe(false);
   });
 
   it('does not leak a credential reference from the caller environment into the freeze CLI', () => {

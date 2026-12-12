@@ -15,6 +15,7 @@ describe('readSqlWorkerRuntimeConfig', () => {
     expect(readSqlWorkerRuntimeConfig(disabledEnvironment)).toEqual({
       secretDirectory: '/run/credentials/edutrack-ops-sql-worker.service',
       socketPath: '/run/edutrack-ops/sql-worker.sock',
+      freezeVerifierSocketPath: '/run/edutrack-ops-api/sql-worker-freeze.sock',
       hmacSecretReference: 'ops-sql-worker-hmac',
       telemetry: { enabled: false },
       read: { enabled: false },
@@ -35,6 +36,7 @@ describe('readSqlWorkerRuntimeConfig', () => {
     ).toEqual({
       secretDirectory: '/run/credentials/edutrack-ops-sql-worker.service',
       socketPath: '/run/edutrack-ops/sql-worker.sock',
+      freezeVerifierSocketPath: '/run/edutrack-ops-api/sql-worker-freeze.sock',
       hmacSecretReference: 'ops-sql-worker-hmac',
       telemetry: { enabled: false },
       read: {
@@ -60,6 +62,7 @@ describe('readSqlWorkerRuntimeConfig', () => {
     ).toEqual({
       secretDirectory: '/run/credentials/edutrack-ops-sql-worker.service',
       socketPath: '/run/edutrack-ops/sql-worker.sock',
+      freezeVerifierSocketPath: '/run/edutrack-ops-api/sql-worker-freeze.sock',
       hmacSecretReference: 'ops-sql-worker-hmac',
       telemetry: { enabled: false },
       read: { enabled: false },

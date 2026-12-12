@@ -3,6 +3,7 @@ import { captureOpsException } from '../telemetry/runtimeTelemetry.js';
 import type { SnapshotStore } from './snapshotStore.js';
 import { createApplyStateMachine, type ApplyState } from './applyStateMachine.js';
 import type { AtomicWriteOperation } from './atomicSourceWriter.js';
+import type { ReservationVerifierDecision } from '../../../../packages/security/src/reservationVerifierProtocol.js';
 
 export type StagedChangeItem = Readonly<{
   sourceId: string;
@@ -78,6 +79,8 @@ export type ApplyCoordinatorDependencies = Readonly<{
   onRollbackFailed?: (
     input: Readonly<{ changeId: string; runId: string; snapshotId: string; reasonCode: string }>
   ) => Promise<void>;
+  verifyReservation?: (input: Readonly<{ changeId: string; runId: string }>) =>
+    Promise<ReservationVerifierDecision>;
 }>;
 
 export type ApplyCoordinatorResult = Readonly<{
@@ -193,7 +196,17 @@ export function createApplyCoordinator(dependencies: ApplyCoordinatorDependencie
     let writeStarted = false;
     let machine: ReturnType<typeof createApplyStateMachine> | undefined;
     let change: StagedChangePayload | null = null;
+    let claimedApplication = false;
     const releases: Array<() => Promise<void> | void> = [];
+    const verifyOpenReservation = async (changeId: string): Promise<void> => {
+      let decision: ReservationVerifierDecision;
+      try {
+        decision = (await dependencies.verifyReservation?.({ changeId, runId: input.runId })) ?? 'unavailable';
+      } catch {
+        decision = 'unavailable';
+      }
+      if (decision !== 'allowed') throw new ApplyCoordinatorError('APPLY_PRECONDITION_FAILED');
+    };
     try {
       change = await dependencies.readStaged(input.changeId);
       if (!change) throw new ApplyCoordinatorError('STAGED_CHANGE_NOT_FOUND');
@@ -204,6 +217,8 @@ export function createApplyCoordinator(dependencies: ApplyCoordinatorDependencie
       if (activeApplications.has(change.appId))
         throw new ApplyCoordinatorError('APPLY_ALREADY_RUNNING');
       activeApplications.add(change.appId);
+      claimedApplication = true;
+      await verifyOpenReservation(change.changeId);
       if (dependencies.acquireApplicationLock)
         releases.push(await dependencies.acquireApplicationLock(change.appId));
       machine = createApplyStateMachine('APPLYING', { applicationId: change.appId });
@@ -223,7 +238,9 @@ export function createApplyCoordinator(dependencies: ApplyCoordinatorDependencie
         for (const actionId of change.actionIds)
           releases.push(await dependencies.acquireActionLock(actionId));
       }
+      await verifyOpenReservation(change.changeId);
       snapshot = await dependencies.captureSnapshot({ change, runId: input.runId });
+      await verifyOpenReservation(change.changeId);
       if (dependencies.persistSnapshot)
         await dependencies.persistSnapshot({ snapshotId, change, snapshot });
       else if (dependencies.snapshotStore) {
@@ -238,13 +255,16 @@ export function createApplyCoordinator(dependencies: ApplyCoordinatorDependencie
       }
       await emit(machine, change.changeId, input.runId, 'SNAPSHOTTED', 'SNAPSHOT_RECORDED');
       for (const source of sourceOperations(change)) {
+        await verifyOpenReservation(change.changeId);
         writeStarted = true;
         await dependencies.writeSource(source);
       }
       await emit(machine, change.changeId, input.runId, 'WRITTEN', 'SOURCES_WRITTEN');
       await emit(machine, change.changeId, input.runId, 'ACTION_RUNNING', 'ACTIONS_STARTED');
-      for (const actionId of change.actionIds)
+      for (const actionId of change.actionIds) {
+        await verifyOpenReservation(change.changeId);
         await dependencies.runAction({ runId: input.runId, actionId });
+      }
       await emit(machine, change.changeId, input.runId, 'HEALTH_CHECKING', 'HEALTH_CHECKS_STARTED');
       const health = await dependencies.runHealth({
         runId: input.runId,
@@ -322,10 +342,13 @@ export function createApplyCoordinator(dependencies: ApplyCoordinatorDependencie
       }
       try {
         await emit(machine, change.changeId, input.runId, 'ROLLING_BACK', 'ROLLBACK_STARTED');
+        await verifyOpenReservation(change.changeId);
         await dependencies.restoreSnapshot({ change, runId: input.runId, snapshot });
         for (const actionId of change.actionIds) {
-          if (dependencies.rollbackAction)
+          if (dependencies.rollbackAction) {
+            await verifyOpenReservation(change.changeId);
             await dependencies.rollbackAction({ runId: input.runId, actionId });
+          }
         }
         const rollbackHealth = dependencies.rollbackHealth
           ? await dependencies.rollbackHealth({ runId: input.runId, checkIds: change.checkIds })
@@ -390,7 +413,7 @@ export function createApplyCoordinator(dependencies: ApplyCoordinatorDependencie
           // Lock release is best effort after the value-free journal has been closed.
         }
       }
-      if (change) activeApplications.delete(change.appId);
+      if (change && claimedApplication) activeApplications.delete(change.appId);
     }
   }
 

@@ -17,6 +17,7 @@ import {
   databaseTargetsPayloadSchema
 } from '../../../../packages/contracts/src/databaseExplorerSchemas.js';
 import type { ZodType } from 'zod';
+import type { ReservationVerifierDecision } from '../../../../packages/security/src/reservationVerifierProtocol.js';
 
 import { classifyReadOnlySql } from '../execution/readClassification.js';
 import { classifyMutationSql } from '../execution/mutationClassification.js';
@@ -166,6 +167,7 @@ export function createSqlWorkerCommandHandler(input: {
   read: ReadWorker;
   mutation?: MutationWorker;
   explorer?: ExplorerWorker;
+  verifyReservation?: (executionId: string) => Promise<ReservationVerifierDecision>;
 }): {
   handle: (command: WorkerCommand) => Promise<unknown>;
 }['handle'] {
@@ -190,6 +192,17 @@ export function createSqlWorkerCommandHandler(input: {
         throw new SqlWorkerCommandError('SQL_MUTATION_DISABLED');
       }
       const payload = mutationPayload(command.payload);
+      let reservation: ReservationVerifierDecision;
+      try {
+        reservation = (await input.verifyReservation?.(payload.executionId)) ?? 'unavailable';
+      } catch {
+        reservation = 'unavailable';
+      }
+      if (reservation !== 'allowed') {
+        throw new SqlWorkerCommandError(
+          reservation === 'denied' ? 'SQL_RESERVATION_NOT_OPEN' : 'SQL_RESERVATION_UNAVAILABLE'
+        );
+      }
       return input.mutation.preview({
         ...payload,
         actorUserId: command.actor.userId,

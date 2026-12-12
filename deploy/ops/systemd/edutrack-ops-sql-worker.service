@@ -7,9 +7,11 @@ Wants=network-online.target
 Type=simple
 User=edutrack-ops-sql-worker
 Group=edutrack-ops-sql
+SupplementaryGroups=edutrack-ops-api
 WorkingDirectory=/srv/edutrack-ops/current
 EnvironmentFile=/etc/edutrack-ops/sql-worker.env
 Environment=OPS_SECRET_DIRECTORY=%d
+Environment=OPS_SQL_FREEZE_VERIFIER_SOCKET_PATH=/run/edutrack-ops-api/sql-worker-freeze.sock
 LoadCredential=ops-sql-worker-hmac:/etc/edutrack-ops/credentials/ops-sql-worker-hmac
 LoadCredential=ops-telemetry-hmac:/etc/edutrack-ops/credentials/ops-telemetry-hmac
 RuntimeDirectory=edutrack-ops

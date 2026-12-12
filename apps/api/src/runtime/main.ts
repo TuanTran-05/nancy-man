@@ -21,6 +21,10 @@ import {
 } from './freezeRuntime.js';
 import { readOpsRuntimeConfig, type OpsRuntimeConfig } from './runtimeConfig.js';
 import {
+  startReservationVerifierServer,
+  type ReservationVerifierServer
+} from './reservationVerifierServer.js';
+import {
   captureOpsException,
   createConfiguredRuntimeTelemetry,
   createRuntimeTelemetry,
@@ -339,11 +343,38 @@ export async function startOpsApi(
   let pool: ReturnType<typeof getOpsPool> | undefined;
   let broker: ReturnType<typeof createBrokerRuntime> | undefined;
   let freeze: FreezeRuntime | undefined;
+  const reservationVerifierServers: ReservationVerifierServer[] = [];
   try {
     pool = getOpsPool(credentials.databaseUrl);
     const runtimePool = pool;
     const database = createPoolDatabase(runtimePool);
     await database.query('SELECT 1');
+    if (
+      credentials.configAgent &&
+      config.configAgent.enabled &&
+      (config.configAgent.runtimeApplyEnabled || config.configAgent.buildApplyEnabled)
+    ) {
+      reservationVerifierServers.push(
+        await startReservationVerifierServer({
+          socketPath:
+            environment.OPS_CONFIG_AGENT_FREEZE_VERIFIER_SOCKET_PATH ??
+            '/run/edutrack-ops-api/config-agent-freeze.sock',
+          secret: credentials.configAgent.protocolHmacKey,
+          database
+        })
+      );
+    }
+    if (credentials.sqlWorker) {
+      reservationVerifierServers.push(
+        await startReservationVerifierServer({
+          socketPath:
+            environment.OPS_SQL_FREEZE_VERIFIER_SOCKET_PATH ??
+            '/run/edutrack-ops-api/sql-worker-freeze.sock',
+          secret: credentials.sqlWorker.hmacSecret,
+          database
+        })
+      );
+    }
     // OM-19b: DB write-freeze admission for the legacy writers (requires the verifier credential).
     const freezeReference = readFreezeVerifierReference(environment);
     if (freezeReference) {
@@ -413,11 +444,13 @@ export async function startOpsApi(
       close: () => {
         closing ??= closeOpsApiResources({
           closeServer: async () => {
-            try {
-              await listeners.close();
-            } finally {
-              await runningBroker?.close();
-            }
+            const results = await Promise.allSettled([
+              listeners.close(),
+              ...(runningBroker ? [runningBroker.close()] : []),
+              ...reservationVerifierServers.map((server) => server.close())
+            ]);
+            const failure = results.find((result) => result.status === 'rejected');
+            if (failure?.status === 'rejected') throw failure.reason;
           },
           closePool: async () => {
             await freeze?.stop();
@@ -439,7 +472,18 @@ export async function startOpsApi(
     await closeOpsApiResources({
       hasPrimaryFailure: true,
       primaryFailure: error,
-      ...(startupBroker ? { closeServer: () => startupBroker.close() } : {}),
+      ...(startupBroker || reservationVerifierServers.length > 0
+        ? {
+            closeServer: async () => {
+              const results = await Promise.allSettled([
+                ...(startupBroker ? [startupBroker.close()] : []),
+                ...reservationVerifierServers.map((server) => server.close())
+              ]);
+              const failure = results.find((result) => result.status === 'rejected');
+              if (failure?.status === 'rejected') throw failure.reason;
+            }
+          }
+        : {}),
       ...(startupPool
         ? {
             closePool: async () => {
