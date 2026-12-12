@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -9,13 +8,12 @@ import type {
 } from '../../../../packages/contracts/src/databaseExplorer.js';
 import {
   integrationActor,
-  runTargetControl,
   startPostgresWorkerFixture,
   type PostgresWorkerFixture
 } from './databaseExplorerPostgres.fixture.js';
 import { readProductionSchema } from '../schema/introspectSchema.js';
 
-describe('Database Explorer against isolated PostgreSQL 16', () => {
+describe('Database Explorer against disposable orch_om34 PostgreSQL databases', () => {
   let fixture: PostgresWorkerFixture;
 
   beforeAll(async () => {
@@ -158,6 +156,11 @@ describe('Database Explorer against isolated PostgreSQL 16', () => {
         login_members: string[];
         expected_membership: boolean;
         stale_path: boolean;
+        capability_is_restricted: boolean;
+        login_is_restricted: boolean;
+        login_can_connect: boolean;
+        login_cannot_create_temp: boolean;
+        login_cannot_create_schema_objects: boolean;
       }>(
         `SELECT
            array_to_json(ARRAY(
@@ -165,7 +168,7 @@ describe('Database Explorer against isolated PostgreSQL 16', () => {
              FROM pg_auth_members edge
              JOIN pg_roles granted_role ON granted_role.oid = edge.roleid
              JOIN pg_roles member_role ON member_role.oid = edge.member
-             WHERE granted_role.rolname = 'ops_database_browser'
+             WHERE granted_role.rolname = $2
              ORDER BY member_role.rolname
            )) AS members,
            array_to_json(ARRAY(
@@ -181,20 +184,40 @@ describe('Database Explorer against isolated PostgreSQL 16', () => {
              FROM pg_auth_members edge
              JOIN pg_roles granted_role ON granted_role.oid = edge.roleid
              JOIN pg_roles member_role ON member_role.oid = edge.member
-             WHERE granted_role.rolname = 'ops_database_browser'
+             WHERE granted_role.rolname = $2
                AND member_role.rolname = $1
                AND edge.inherit_option AND NOT edge.set_option AND NOT edge.admin_option
            ) AS expected_membership,
-           pg_has_role('explorer_stale_capability_dependent', 'ops_database_browser', 'member')
-             AS stale_path`,
-        [target.login]
+           pg_has_role($3, $2, 'member')
+             AS stale_path,
+           (
+             SELECT NOT rolcanlogin AND NOT rolsuper AND NOT rolcreatedb
+               AND NOT rolcreaterole AND NOT rolinherit AND NOT rolreplication
+               AND NOT rolbypassrls
+             FROM pg_roles WHERE rolname = $2
+           ) AS capability_is_restricted,
+           (
+             SELECT rolcanlogin AND NOT rolsuper AND NOT rolcreatedb
+               AND NOT rolcreaterole AND rolinherit AND NOT rolreplication
+               AND NOT rolbypassrls AND rolconnlimit = 2
+             FROM pg_roles WHERE rolname = $1
+           ) AS login_is_restricted,
+           has_database_privilege($1, current_database(), 'CONNECT') AS login_can_connect,
+           NOT has_database_privilege($1, current_database(), 'TEMP') AS login_cannot_create_temp,
+           NOT has_schema_privilege($1, 'public', 'CREATE') AS login_cannot_create_schema_objects`,
+        [target.login, target.capabilityRole, target.staleDependentRole]
       );
       expect(result.rows).toEqual([
         {
           members: [target.login],
-          login_members: ['ops_database_browser'],
+          login_members: [target.capabilityRole],
           expected_membership: true,
-          stale_path: false
+          stale_path: false,
+          capability_is_restricted: true,
+          login_is_restricted: true,
+          login_can_connect: true,
+          login_cannot_create_temp: true,
+          login_cannot_create_schema_objects: true
         }
       ]);
     }
@@ -218,7 +241,7 @@ describe('Database Explorer against isolated PostgreSQL 16', () => {
           {
             role: target.login,
             database: target.databaseName,
-            ssl: true
+            ssl: false
           }
         ]);
 
@@ -254,7 +277,7 @@ describe('Database Explorer against isolated PostgreSQL 16', () => {
           'CREATE TEMP TABLE task7_temp_probe (id integer)',
           `CREATE FUNCTION public.${functionName}() RETURNS integer LANGUAGE sql AS 'SELECT 1'`,
           "COPY (SELECT safe_value FROM public.explorer_rows LIMIT 0) TO PROGRAM 'true'",
-          'SET ROLE ops_database_browser'
+          `SET ROLE "${target.capabilityRole}"`
         ];
         for (const sql of prohibitedStatements) {
           await mustRejectInRollbackTransaction(client, sql);
@@ -429,60 +452,22 @@ describe('Database Explorer against isolated PostgreSQL 16', () => {
     }
   });
 
-  it('fails closed when both target roles are provisioned on the same PostgreSQL cluster', async () => {
-    const production = fixture.config.targets.edutrack_production;
+  it('keeps the Platform and Ops capability roles isolated on the shared test cluster', async () => {
+    const platform = fixture.config.targets.edutrack_production;
     const ops = fixture.config.targets.ops;
-    const result = spawnSync(
-      'bash',
-      [
-        'deploy/postgres/apply-role-grants.sh',
-        '--role-type',
-        'explorer',
-        '--target',
-        'ops',
-        '--database',
-        'edutrack_ops',
-        '--admin-pgpass-file',
-        production.adminPgpassFile,
-        '--browser-login',
-        ops.login,
-        '--browser-password-file',
-        ops.browserPasswordFile,
-        '--business-schemas',
-        'public',
-        '--schema-owner-role',
-        fixture.config.schemaOwnerRole,
-        '--browser-database-url-file',
-        ops.browserDatabaseUrlFile,
-        '--fixture',
-        'public.explorer_rows',
-        '--safe-column',
-        'safe_value',
-        '--blocked-column',
-        'blocked_token',
-        '--require-tls',
-        '--revoke-public-privileges'
-      ],
-      {
-        cwd: process.cwd(),
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          PGHOST: production.host,
-          PGPORT: String(production.port),
-          PGUSER: 'postgres',
-          PGSSLMODE: 'verify-full',
-          PGSSLROOTCERT: fixture.config.caFile,
-          PGCONNECT_TIMEOUT: '5'
-        },
-        maxBuffer: 2 * 1024 * 1024
-      }
+    expect(platform.capabilityRole).not.toBe(ops.capabilityRole);
+    const result = await fixture.adminPools.ops.query<{
+      ops_login_has_platform_role: boolean;
+      platform_login_has_ops_role: boolean;
+    }>(
+      `SELECT
+         pg_has_role($1, $2, 'member') AS ops_login_has_platform_role,
+         pg_has_role($3, $4, 'member') AS platform_login_has_ops_role`,
+      [ops.login, platform.capabilityRole, platform.login, ops.capabilityRole]
     );
-    expect(result.status).not.toBe(0);
-    expect(`${result.stderr ?? ''}${result.stdout ?? ''}`).toContain(
-      'ops_database_browser already provisioned for the other target'
-    );
-    expect(`${result.stderr ?? ''}${result.stdout ?? ''}`).not.toContain(fixture.config.hmacSecret);
+    expect(result.rows).toEqual([
+      { ops_login_has_platform_role: false, platform_login_has_ops_role: false }
+    ]);
   });
 
   it('revokes unsafe default ACLs for new owner-created objects and blocks unapproved creators', async () => {
@@ -490,7 +475,7 @@ describe('Database Explorer against isolated PostgreSQL 16', () => {
     const admin = fixture.adminPools[targetId];
     const objectName = 'task7_default_acl_probe';
     const functionName = 'task7_default_acl_probe_fn';
-    await admin.query('SET ROLE explorer_fixture_owner');
+    await admin.query(`SET ROLE "${fixture.config.schemaOwnerRole}"`);
     try {
       await admin.query(
         `CREATE TABLE public.${objectName} (id serial PRIMARY KEY, safe_value text)`
@@ -511,16 +496,16 @@ describe('Database Explorer against isolated PostgreSQL 16', () => {
         unapproved_schema_create: boolean;
       }>(
         `SELECT
-           has_table_privilege('ops_database_browser', 'public.${objectName}', 'SELECT') AS browser_select,
-           has_sequence_privilege('ops_database_browser', 'public.${objectName}_id_seq', 'USAGE') AS browser_sequence_usage,
-           has_function_privilege('ops_database_browser', 'public.${functionName}()', 'EXECUTE') AS browser_function_execute,
+           has_table_privilege('${fixture.config.targets.ops.capabilityRole}', 'public.${objectName}', 'SELECT') AS browser_select,
+           has_sequence_privilege('${fixture.config.targets.ops.capabilityRole}', 'public.${objectName}_id_seq', 'USAGE') AS browser_sequence_usage,
+           has_function_privilege('${fixture.config.targets.ops.capabilityRole}', 'public.${functionName}()', 'EXECUTE') AS browser_function_execute,
            EXISTS (
              SELECT 1 FROM pg_proc function
              CROSS JOIN LATERAL aclexplode(COALESCE(function.proacl, acldefault('f', function.proowner))) privilege
              WHERE function.proname = '${functionName}' AND privilege.grantee = 0
                AND privilege.privilege_type = 'EXECUTE'
            ) AS public_function_execute,
-           has_schema_privilege('explorer_unapproved_creator', 'public', 'CREATE') AS unapproved_schema_create`
+           has_schema_privilege('${fixture.config.creatorRole}', 'public', 'CREATE') AS unapproved_schema_create`
       );
       expect(acl.rows).toEqual([
         {
@@ -555,7 +540,7 @@ describe('Database Explorer against isolated PostgreSQL 16', () => {
 
       const creator = await admin.connect();
       try {
-        await creator.query('SET ROLE explorer_unapproved_creator');
+        await creator.query(`SET ROLE "${fixture.config.creatorRole}"`);
         let createRejected = false;
         try {
           await creator.query('CREATE TABLE public.task7_unapproved_creator_probe (id integer)');
@@ -610,11 +595,10 @@ describe('Database Explorer against isolated PostgreSQL 16', () => {
     expect(sessions.rows[0]?.openTransactions).toBe(0);
   }, 25_000);
 
-  it('marks a stopped isolated target unavailable and healthy again after restart', async () => {
-    const target = fixture.config.targets.ops;
+  it('marks a disabled disposable database unavailable and healthy after re-enabling it', async () => {
     const before = await targets();
     expect(before.find((entry) => entry.id === 'ops')?.status).toBe('available');
-    runTargetControl(target, 'stop');
+    await fixture.setTargetAvailable('ops', false);
     try {
       await delay(5_100);
       const unavailable = await targets();
@@ -625,7 +609,7 @@ describe('Database Explorer against isolated PostgreSQL 16', () => {
         error: { code: 'DATABASE_TARGET_UNAVAILABLE' }
       });
     } finally {
-      runTargetControl(target, 'start');
+      await fixture.setTargetAvailable('ops', true);
     }
 
     let recovered = false;

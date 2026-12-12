@@ -4,22 +4,47 @@ umask 077
 
 readonly SCRIPT_DIRECTORY="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPOSITORY_ROOT="$(cd -- "${SCRIPT_DIRECTORY}/../.." && pwd)"
-readonly COMPOSE_FILE="${REPOSITORY_ROOT}/deploy/postgres/database-explorer-test.compose.yaml"
 readonly INIT_SQL="${REPOSITORY_ROOT}/deploy/postgres/database-explorer-test-init.sql"
 readonly FIXTURE_SQL="${REPOSITORY_ROOT}/deploy/postgres/database-explorer-test-fixtures.sql"
-readonly PG16_BIN="${PG16_BIN:-/usr/lib/postgresql/16/bin}"
-readonly TARGETS=(edutrack_production ops)
-readonly TARGET_SERVICES=(postgres-edutrack postgres-ops)
-readonly TARGET_LOGINS=(ops_browser_edutrack ops_browser_ops)
-readonly TARGET_DATABASES=(edutrack_production edutrack_ops)
+readonly PG_HOST='127.0.0.1'
+readonly PG_PORT='56471'
+readonly PG_USER='deploy'
+readonly PG_ADMIN_DATABASE='postgres'
+readonly WORKER_TEST='apps/sql-worker/src/security/databaseExplorerPostgres.integration.test.ts'
+readonly API_TEST='apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts'
+
+if [ "$#" -eq 0 ]; then
+  set -- "$WORKER_TEST" "$API_TEST"
+fi
+if [ "$#" -gt 1 ]; then
+  for test_file in "$@"; do
+    case "$test_file" in
+      "$WORKER_TEST"|"$API_TEST") ;;
+      *) printf 'database-explorer-postgres: unsupported test file: %s\n' "$test_file" >&2; exit 2 ;;
+    esac
+  done
+  for test_file in "$@"; do
+    bash "$0" "$test_file" || exit $?
+  done
+  exit 0
+fi
+case "$1" in
+  "$WORKER_TEST"|"$API_TEST") ;;
+  *) printf 'database-explorer-postgres: unsupported test file: %s\n' "$1" >&2; exit 2 ;;
+esac
 
 TEMP_ROOT=''
-RUNTIME=''
-COMPOSE_PROJECT=''
-COMPOSE_COMMAND=()
-declare -a PG_DATA=()
-declare -a PG_LOGS=()
-declare -a PG_PORTS=()
+RUN_SUFFIX=''
+OWNED_RESOURCES=false
+TARGETS=(edutrack_production ops)
+DATABASES=()
+CAPABILITY_ROLES=()
+BROWSER_LOGINS=()
+STALE_ADMIN_ROLES=()
+STALE_DEPENDENT_ROLES=()
+UNEXPECTED_LOGIN_GROUPS=()
+SCHEMA_OWNER_ROLE=''
+CREATOR_ROLE=''
 
 fail() {
   printf 'database-explorer-postgres: %s\n' "$1" >&2
@@ -30,39 +55,50 @@ require_command() {
   command -v "$1" >/dev/null 2>&1 || fail "required command is unavailable: $1"
 }
 
-create_port() {
-  node --input-type=module -e '
-    import { createServer } from "node:net";
-    const server = createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (!address || typeof address === "string") process.exit(2);
-      process.stdout.write(String(address.port));
-      server.close();
-    });
-  '
-}
-
-stop_native_clusters() {
-  local index
-  for index in "${!PG_DATA[@]}"; do
-    if [ -f "${PG_DATA[$index]}/PG_VERSION" ]; then
-      "$PG16_BIN/pg_ctl" -D "${PG_DATA[$index]}" -m fast -w stop >/dev/null 2>&1 || true
-    fi
-  done
+psql_test_cluster() {
+  psql --no-psqlrc --host="$PG_HOST" --port="$PG_PORT" --username="$PG_USER" \
+    --set ON_ERROR_STOP=1 "$@"
 }
 
 cleanup() {
   local status=$?
+  local database role index
   trap - EXIT INT TERM
-  if [ "$RUNTIME" = compose ] && [ -n "$COMPOSE_PROJECT" ]; then
-    DATABASE_EXPLORER_TEST_ROOT="$TEMP_ROOT" \
-      DATABASE_EXPLORER_TEST_PROJECT="$COMPOSE_PROJECT" \
-      "${COMPOSE_COMMAND[@]}" -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" down --remove-orphans >/dev/null 2>&1 || true
-  elif [ "$RUNTIME" = native ]; then
-    stop_native_clusters
+  if [ "$OWNED_RESOURCES" = true ]; then
+    for database in "${DATABASES[@]}"; do
+      psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+        --command="SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${database}' AND pid <> pg_backend_pid()" \
+        >/dev/null 2>&1 || true
+      psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+        --command="DROP DATABASE IF EXISTS \"${database}\"" >/dev/null 2>&1 || true
+    done
+    for index in 0 1; do
+      psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+        --command="REVOKE \"${CAPABILITY_ROLES[$index]}\" FROM \"${BROWSER_LOGINS[$index]}\" CASCADE" \
+        >/dev/null 2>&1 || true
+      psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+        --command="REVOKE \"${CAPABILITY_ROLES[$index]}\" FROM \"${STALE_ADMIN_ROLES[$index]}\" CASCADE" \
+        >/dev/null 2>&1 || true
+      psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+        --command="REVOKE \"${STALE_ADMIN_ROLES[$index]}\" FROM \"${STALE_DEPENDENT_ROLES[$index]}\" CASCADE" \
+        >/dev/null 2>&1 || true
+      psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+        --command="REVOKE pg_read_all_data FROM \"${BROWSER_LOGINS[$index]}\" CASCADE" \
+        >/dev/null 2>&1 || true
+      psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+        --command="REVOKE \"${UNEXPECTED_LOGIN_GROUPS[$index]}\" FROM \"${BROWSER_LOGINS[$index]}\" CASCADE" \
+        >/dev/null 2>&1 || true
+    done
+    for role in "${BROWSER_LOGINS[@]}" "${CAPABILITY_ROLES[@]}" \
+      "${STALE_ADMIN_ROLES[@]}" "${STALE_DEPENDENT_ROLES[@]}" \
+      "${UNEXPECTED_LOGIN_GROUPS[@]}" "$CREATOR_ROLE" "$SCHEMA_OWNER_ROLE"; do
+      if [[ "$role" =~ ^orch_om34_[a-f0-9]{12}_[a-z_]+$ ]]; then
+        psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+          --command="DROP ROLE IF EXISTS \"${role}\"" >/dev/null 2>&1 || true
+      fi
+    done
   fi
-  if [ -n "$TEMP_ROOT" ] && [[ "$TEMP_ROOT" == "${TMPDIR:-/tmp}"/edx-database-explorer.* ]]; then
+  if [ -n "$TEMP_ROOT" ] && [[ "$TEMP_ROOT" == "${TMPDIR:-/tmp}"/edx-database-explorer-om34.* ]]; then
     rm -rf -- "$TEMP_ROOT"
   fi
   exit "$status"
@@ -74,268 +110,176 @@ trap 'exit 143' TERM
 
 require_command openssl
 require_command node
-require_command npm
 require_command psql
 [ -x "${REPOSITORY_ROOT}/node_modules/.bin/vitest" ] || fail 'repo dependencies are not installed: node_modules/.bin/vitest is missing'
 
-NATIVE_AVAILABLE=true
-for executable in initdb postgres pg_ctl pg_isready; do
-  if [ ! -x "${PG16_BIN}/${executable}" ]; then NATIVE_AVAILABLE=false; fi
-done
-if [ "$NATIVE_AVAILABLE" = true ]; then
-  postgres_version="$("$PG16_BIN/postgres" --version)"
-  [[ "$postgres_version" =~ PostgreSQL\)\ 16\. ]] || NATIVE_AVAILABLE=false
-fi
-
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  if docker compose version >/dev/null 2>&1; then
-    COMPOSE_COMMAND=(docker compose)
-  elif command -v docker-compose >/dev/null 2>&1 && docker-compose version >/dev/null 2>&1; then
-    COMPOSE_COMMAND=(docker-compose)
-  fi
-fi
-
-if [ "${#COMPOSE_COMMAND[@]}" -gt 0 ]; then
-  RUNTIME=compose
-elif [ "$NATIVE_AVAILABLE" = true ]; then
-  RUNTIME=native
-else
-  fail "neither Docker Compose nor PostgreSQL 16 native prerequisites are available (expected ${PG16_BIN}/initdb, postgres, pg_ctl, pg_isready)"
-fi
-
-TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/edx-database-explorer.XXXXXX")"
+TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/edx-database-explorer-om34.XXXXXX")"
 chmod 0700 "$TEMP_ROOT"
-mkdir -m 0700 "$TEMP_ROOT/certs" "$TEMP_ROOT/secrets" "$TEMP_ROOT/clusters" "$TEMP_ROOT/sockets"
-openssl rand -hex 8 > "$TEMP_ROOT/secrets/admin.password"
-openssl rand -hex 24 > "$TEMP_ROOT/secrets/browser-edutrack.password"
+mkdir -m 0700 "$TEMP_ROOT/secrets"
+RUN_SUFFIX="$(openssl rand -hex 6)"
+SCHEMA_OWNER_ROLE="orch_om34_${RUN_SUFFIX}_schema_owner"
+CREATOR_ROLE="orch_om34_${RUN_SUFFIX}_creator"
+
+for target in "${TARGETS[@]}"; do
+  if [ "$target" = edutrack_production ]; then
+    suffix='platform'
+  else
+    suffix='ops'
+  fi
+  DATABASES+=("orch_om34_${RUN_SUFFIX}_${suffix}")
+  CAPABILITY_ROLES+=("orch_om34_${RUN_SUFFIX}_${suffix}_browser")
+  BROWSER_LOGINS+=("orch_om34_${RUN_SUFFIX}_${suffix}_login")
+  STALE_ADMIN_ROLES+=("orch_om34_${RUN_SUFFIX}_${suffix}_stale_admin")
+  STALE_DEPENDENT_ROLES+=("orch_om34_${RUN_SUFFIX}_${suffix}_stale_dependent")
+  UNEXPECTED_LOGIN_GROUPS+=("orch_om34_${RUN_SUFFIX}_${suffix}_login_group")
+done
+
+openssl rand -hex 24 > "$TEMP_ROOT/secrets/browser-platform.password"
 openssl rand -hex 24 > "$TEMP_ROOT/secrets/browser-ops.password"
 openssl rand -hex 32 > "$TEMP_ROOT/secrets/worker-hmac"
 openssl rand -base64 32 | tr -d '\r\n' > "$TEMP_ROOT/secrets/cursor-key"
 chmod 0600 "$TEMP_ROOT/secrets/"*
 
-openssl req -x509 -newkey rsa:2048 -nodes \
-  -keyout "$TEMP_ROOT/certs/ca.key" \
-  -out "$TEMP_ROOT/certs/ca.crt" \
-  -sha256 -days 2 -subj '/CN=Database Explorer Ephemeral Test CA' \
-  -addext 'basicConstraints=critical,CA:TRUE' \
-  -addext 'keyUsage=critical,keyCertSign,cRLSign'
-openssl req -new -newkey rsa:2048 -nodes \
-  -keyout "$TEMP_ROOT/certs/server.key" \
-  -out "$TEMP_ROOT/certs/server.csr" \
-  -sha256 -subj '/CN=localhost'
-cat > "$TEMP_ROOT/certs/server-ext.cnf" <<'EOF'
-[server_cert]
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,keyEncipherment
-extendedKeyUsage=serverAuth
-subjectAltName=@alt_names
-[alt_names]
-DNS.1=localhost
-DNS.2=postgres-edutrack
-DNS.3=postgres-ops
-IP.1=127.0.0.1
-EOF
-openssl x509 -req -in "$TEMP_ROOT/certs/server.csr" \
-  -CA "$TEMP_ROOT/certs/ca.crt" -CAkey "$TEMP_ROOT/certs/ca.key" -CAcreateserial \
-  -out "$TEMP_ROOT/certs/server.crt" -days 2 -sha256 \
-  -extfile "$TEMP_ROOT/certs/server-ext.cnf" -extensions server_cert >/dev/null 2>&1
-openssl verify -CAfile "$TEMP_ROOT/certs/ca.crt" "$TEMP_ROOT/certs/server.crt" >/dev/null \
-  || fail 'generated PostgreSQL server certificate did not verify against the temporary CA'
-chmod 0600 "$TEMP_ROOT/certs/ca.key" "$TEMP_ROOT/certs/server.key" "$TEMP_ROOT/certs/server.csr" "$TEMP_ROOT/certs/ca.srl" 2>/dev/null || true
-chmod 0644 "$TEMP_ROOT/certs/ca.crt" "$TEMP_ROOT/certs/server.crt"
+cat > "$TEMP_ROOT/database-explorer-postgres-preflight.sql" <<'SQL'
+\set ON_ERROR_STOP on
+SELECT CASE WHEN
+  NOT EXISTS (
+    SELECT 1 FROM pg_database
+    WHERE datname IN (:'platform_database', :'ops_database')
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM pg_roles
+    WHERE rolname = ANY(ARRAY[
+      :'schema_owner_role', :'creator_role',
+      :'platform_capability_role', :'platform_browser_login',
+      :'platform_stale_admin_role', :'platform_stale_dependent_role',
+      :'platform_unexpected_login_group', :'ops_capability_role',
+      :'ops_browser_login', :'ops_stale_admin_role',
+      :'ops_stale_dependent_role', :'ops_unexpected_login_group'
+    ])
+  )
+THEN 'clear' ELSE 'collision' END;
+SQL
 
-create_admin_pgpass() {
-  local port="$1"
-  local output="$2"
-  printf '127.0.0.1:%s:*:postgres:' "$port" > "$output"
-  tr -d '\r\n' < "$TEMP_ROOT/secrets/admin.password" >> "$output"
-  printf '\n' >> "$output"
-  chmod 0600 "$output"
-}
+PLATFORM_PASSWORD="$(tr -d '\r\n' < "$TEMP_ROOT/secrets/browser-platform.password")"
+OPS_PASSWORD="$(tr -d '\r\n' < "$TEMP_ROOT/secrets/browser-ops.password")"
+PREFLIGHT_RESULT="$(psql_test_cluster --dbname="$PG_ADMIN_DATABASE" --tuples-only --no-align \
+  --set platform_database="${DATABASES[0]}" \
+  --set ops_database="${DATABASES[1]}" \
+  --set schema_owner_role="$SCHEMA_OWNER_ROLE" \
+  --set creator_role="$CREATOR_ROLE" \
+  --set platform_capability_role="${CAPABILITY_ROLES[0]}" \
+  --set platform_browser_login="${BROWSER_LOGINS[0]}" \
+  --set platform_stale_admin_role="${STALE_ADMIN_ROLES[0]}" \
+  --set platform_stale_dependent_role="${STALE_DEPENDENT_ROLES[0]}" \
+  --set platform_unexpected_login_group="${UNEXPECTED_LOGIN_GROUPS[0]}" \
+  --set ops_capability_role="${CAPABILITY_ROLES[1]}" \
+  --set ops_browser_login="${BROWSER_LOGINS[1]}" \
+  --set ops_stale_admin_role="${STALE_ADMIN_ROLES[1]}" \
+  --set ops_stale_dependent_role="${STALE_DEPENDENT_ROLES[1]}" \
+  --set ops_unexpected_login_group="${UNEXPECTED_LOGIN_GROUPS[1]}" \
+  --file="$TEMP_ROOT/database-explorer-postgres-preflight.sql")"
+[ "$PREFLIGHT_RESULT" = clear ] || fail 'generated orch_om34 fixture names already exist; no shared resources were changed'
+OWNED_RESOURCES=true
 
-if [ "$RUNTIME" = compose ]; then
-  COMPOSE_PROJECT="edx-explorer-$(openssl rand -hex 8)"
-  cp "$INIT_SQL" "$TEMP_ROOT/database-explorer-test-init.sql"
-  cp "$FIXTURE_SQL" "$TEMP_ROOT/database-explorer-test-fixtures.sql"
-  chmod 0644 "$TEMP_ROOT/database-explorer-test-init.sql" "$TEMP_ROOT/database-explorer-test-fixtures.sql"
-  export DATABASE_EXPLORER_TEST_ROOT="$TEMP_ROOT"
-  export DATABASE_EXPLORER_TEST_PROJECT="$COMPOSE_PROJECT"
-  "${COMPOSE_COMMAND[@]}" -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" config -q \
-    || fail 'Docker Compose rejected the ephemeral PostgreSQL fixture configuration'
-  "${COMPOSE_COMMAND[@]}" -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" up -d \
-    || fail 'Docker Compose could not start the isolated PostgreSQL 16 fixture'
-
-  for index in 0 1; do
-    service="${TARGET_SERVICES[$index]}"
-    ready=false
-    for attempt in $(seq 1 60); do
-      if "${COMPOSE_COMMAND[@]}" -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" \
-        exec -T "$service" pg_isready -U postgres -d postgres >/dev/null 2>&1; then
-        ready=true
-        break
-      fi
-      sleep 1
-    done
-    [ "$ready" = true ] || fail "PostgreSQL service is not ready: $service"
-    port_output="$("${COMPOSE_COMMAND[@]}" -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" port "$service" 5432)"
-    PG_PORTS[$index]="${port_output##*:}"
-    create_admin_pgpass "${PG_PORTS[$index]}" "$TEMP_ROOT/secrets/admin-${TARGETS[$index]}.pgpass"
-  done
-else
-  for index in 0 1; do
-    target="${TARGETS[$index]}"
-    data_directory="$TEMP_ROOT/clusters/$target/data"
-    socket_directory="$TEMP_ROOT/sockets/$target"
-    log_file="$TEMP_ROOT/clusters/$target/postgres.log"
-    mkdir -m 0700 -p "$(dirname "$data_directory")" "$socket_directory"
-    chmod 0700 "$socket_directory"
-    PG_DATA[$index]="$data_directory"
-    PG_LOGS[$index]="$log_file"
-    "$PG16_BIN/initdb" -D "$data_directory" --username=postgres \
-      --pwfile="$TEMP_ROOT/secrets/admin.password" \
-      --auth-local=trust --auth-host=scram-sha-256 --data-checksums \
-      --encoding=UTF8 >/dev/null
-    chmod 0700 "$data_directory"
-    started=false
-    for attempt in $(seq 1 5); do
-      port="$(create_port)"
-      PG_PORTS[$index]="$port"
-      : > "$log_file"
-      if "$PG16_BIN/pg_ctl" -D "$data_directory" -l "$log_file" \
-        -o "-p $port -h 127.0.0.1 -c unix_socket_directories=$socket_directory -c ssl=on -c ssl_ca_file=$TEMP_ROOT/certs/ca.crt -c ssl_cert_file=$TEMP_ROOT/certs/server.crt -c ssl_key_file=$TEMP_ROOT/certs/server.key -c log_statement=none -c log_min_error_statement=panic -c log_connections=off -c log_disconnections=off" \
-        -w start >/dev/null; then
-        started=true
-        break
-      fi
-      if ! rg -qi 'could not bind .*Address already in use' "$log_file"; then
-        fail "PostgreSQL 16 fixture could not start for target: $target"
-      fi
-      "$PG16_BIN/pg_ctl" -D "$data_directory" -m immediate -w stop >/dev/null 2>&1 || true
-    done
-    if [ "$started" != true ]; then
-      fail "PostgreSQL 16 could not bind an available temporary port for target: $target after 5 attempts"
-    fi
-    create_admin_pgpass "$port" "$TEMP_ROOT/secrets/admin-${target}.pgpass"
-    target_login="${TARGET_LOGINS[$index]}"
-    create_existing_login=off
-    if [ "$index" = 0 ]; then create_existing_login=on; fi
-    DATABASE_EXPLORER_TEST_TARGET="$target" \
-      DATABASE_EXPLORER_TEST_LOGIN="$target_login" \
-      DATABASE_EXPLORER_TEST_CREATE_EXISTING_LOGIN="$create_existing_login" \
-      DATABASE_EXPLORER_TEST_FIXTURE_SCRIPT="$FIXTURE_SQL" \
-      PGHOST="$socket_directory" PGPORT="$port" PGUSER=postgres \
-      psql --no-psqlrc --quiet --set ON_ERROR_STOP=1 --dbname=postgres --file="$INIT_SQL" \
-      || fail "PostgreSQL 16 fixture initialization failed for target: $target"
-  done
-fi
-
-for index in 0 1; do
-  target="${TARGETS[$index]}"
-  login="${TARGET_LOGINS[$index]}"
-  port="${PG_PORTS[$index]}"
-  pass_file="$TEMP_ROOT/secrets/browser-edutrack.password"
-  if [ "$target" = ops ]; then pass_file="$TEMP_ROOT/secrets/browser-ops.password"; fi
-  printf '127.0.0.1:%s:*:%s:' "$port" "$login" > "$TEMP_ROOT/secrets/browser-${target}.pgpass"
-  tr -d '\r\n' < "$pass_file" >> "$TEMP_ROOT/secrets/browser-${target}.pgpass"
-  printf '\n' >> "$TEMP_ROOT/secrets/browser-${target}.pgpass"
-  chmod 0600 "$TEMP_ROOT/secrets/browser-${target}.pgpass"
-done
+psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+  --set schema_owner_role="$SCHEMA_OWNER_ROLE" \
+  --set creator_role="$CREATOR_ROLE" \
+  --set platform_capability_role="${CAPABILITY_ROLES[0]}" \
+  --set platform_browser_login="${BROWSER_LOGINS[0]}" \
+  --set platform_browser_password="$PLATFORM_PASSWORD" \
+  --set platform_stale_admin_role="${STALE_ADMIN_ROLES[0]}" \
+  --set platform_stale_dependent_role="${STALE_DEPENDENT_ROLES[0]}" \
+  --set platform_unexpected_login_group="${UNEXPECTED_LOGIN_GROUPS[0]}" \
+  --set ops_capability_role="${CAPABILITY_ROLES[1]}" \
+  --set ops_browser_login="${BROWSER_LOGINS[1]}" \
+  --set ops_browser_password="$OPS_PASSWORD" \
+  --set ops_stale_admin_role="${STALE_ADMIN_ROLES[1]}" \
+  --set ops_stale_dependent_role="${STALE_DEPENDENT_ROLES[1]}" \
+  --set ops_unexpected_login_group="${UNEXPECTED_LOGIN_GROUPS[1]}" \
+  --set platform_database="${DATABASES[0]}" \
+  --set ops_database="${DATABASES[1]}" \
+  --set fixture_script_path="$FIXTURE_SQL" \
+  --file="$INIT_SQL" >/dev/null
 
 DATABASE_EXPLORER_TEST_ROOT="$TEMP_ROOT" \
-DATABASE_EXPLORER_TEST_RUNTIME="$RUNTIME" \
-DATABASE_EXPLORER_TEST_PROJECT="$COMPOSE_PROJECT" \
-DATABASE_EXPLORER_TEST_COMPOSE_FILE="$COMPOSE_FILE" \
-DATABASE_EXPLORER_TEST_PORTS="${PG_PORTS[0]},${PG_PORTS[1]}" \
-DATABASE_EXPLORER_TEST_DATA="${PG_DATA[0]:-},${PG_DATA[1]:-}" \
-DATABASE_EXPLORER_TEST_LOGS="${PG_LOGS[0]:-},${PG_LOGS[1]:-}" \
-DATABASE_EXPLORER_TEST_SERVICES="${TARGET_SERVICES[0]},${TARGET_SERVICES[1]}" \
-DATABASE_EXPLORER_TEST_COMPOSE_COMMAND="${COMPOSE_COMMAND[*]}" \
-DATABASE_EXPLORER_TEST_PG16_BIN="$PG16_BIN" \
+DATABASE_EXPLORER_TEST_RUN_SUFFIX="$RUN_SUFFIX" \
+DATABASE_EXPLORER_TEST_PLATFORM_DATABASE="${DATABASES[0]}" \
+DATABASE_EXPLORER_TEST_OPS_DATABASE="${DATABASES[1]}" \
+DATABASE_EXPLORER_TEST_SCHEMA_OWNER_ROLE="$SCHEMA_OWNER_ROLE" \
+DATABASE_EXPLORER_TEST_CREATOR_ROLE="$CREATOR_ROLE" \
+DATABASE_EXPLORER_TEST_PLATFORM_CAPABILITY_ROLE="${CAPABILITY_ROLES[0]}" \
+DATABASE_EXPLORER_TEST_PLATFORM_BROWSER_LOGIN="${BROWSER_LOGINS[0]}" \
+DATABASE_EXPLORER_TEST_PLATFORM_BROWSER_PASSWORD="$PLATFORM_PASSWORD" \
+DATABASE_EXPLORER_TEST_PLATFORM_STALE_ADMIN_ROLE="${STALE_ADMIN_ROLES[0]}" \
+DATABASE_EXPLORER_TEST_PLATFORM_STALE_DEPENDENT_ROLE="${STALE_DEPENDENT_ROLES[0]}" \
+DATABASE_EXPLORER_TEST_PLATFORM_UNEXPECTED_LOGIN_GROUP="${UNEXPECTED_LOGIN_GROUPS[0]}" \
+DATABASE_EXPLORER_TEST_OPS_CAPABILITY_ROLE="${CAPABILITY_ROLES[1]}" \
+DATABASE_EXPLORER_TEST_OPS_BROWSER_LOGIN="${BROWSER_LOGINS[1]}" \
+DATABASE_EXPLORER_TEST_OPS_BROWSER_PASSWORD="$OPS_PASSWORD" \
+DATABASE_EXPLORER_TEST_OPS_STALE_ADMIN_ROLE="${STALE_ADMIN_ROLES[1]}" \
+DATABASE_EXPLORER_TEST_OPS_STALE_DEPENDENT_ROLE="${STALE_DEPENDENT_ROLES[1]}" \
+DATABASE_EXPLORER_TEST_OPS_UNEXPECTED_LOGIN_GROUP="${UNEXPECTED_LOGIN_GROUPS[1]}" \
 node --input-type=module <<'NODE'
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const root = process.env.DATABASE_EXPLORER_TEST_ROOT;
-const runtime = process.env.DATABASE_EXPLORER_TEST_RUNTIME;
-const targets = ['edutrack_production', 'ops'];
-const databases = ['edutrack_production', 'edutrack_ops'];
-const logins = ['ops_browser_edutrack', 'ops_browser_ops'];
-const ports = process.env.DATABASE_EXPLORER_TEST_PORTS.split(',').map(Number);
-const dataDirectories = process.env.DATABASE_EXPLORER_TEST_DATA.split(',');
-const logs = process.env.DATABASE_EXPLORER_TEST_LOGS.split(',');
-const services = process.env.DATABASE_EXPLORER_TEST_SERVICES.split(',');
-const pg16Bin = process.env.DATABASE_EXPLORER_TEST_PG16_BIN;
-const readSecret = (path) => readFileSync(path, 'utf8').trim();
-const caFile = join(root, 'certs', 'ca.crt');
-const adminPassword = readSecret(join(root, 'secrets', 'admin.password'));
-const workerHmac = readSecret(join(root, 'secrets', 'worker-hmac'));
-const cursorKey = readSecret(join(root, 'secrets', 'cursor-key'));
-const targetConfigs = {};
-
-for (let index = 0; index < targets.length; index += 1) {
-  const targetId = targets[index];
-  const login = logins[index];
-  const databaseName = databases[index];
-  const browserPasswordFile = join(
-    root,
-    'secrets',
-    targetId === 'ops' ? 'browser-ops.password' : 'browser-edutrack.password'
-  );
-  const browserPassword = readSecret(browserPasswordFile);
-  const makeUrl = (user, password, database) => {
-    const url = new URL('postgresql://127.0.0.1');
-    url.username = user;
-    url.password = password;
-    url.port = String(ports[index]);
-    url.pathname = `/${database}`;
-    url.searchParams.set('sslmode', 'verify-full');
-    url.searchParams.set('sslrootcert', caFile);
-    return url.toString();
-  };
-  const browserUrl = makeUrl(login, browserPassword, databaseName);
-  const browserDatabaseUrlFile = join(root, 'secrets', `browser-${targetId}.database-url`);
-  writeFileSync(browserDatabaseUrlFile, `${browserUrl}\n`, { mode: 0o600, flag: 'wx' });
-  targetConfigs[targetId] = {
-    targetId,
-    login,
-    databaseName,
-    marker: targetId === 'ops' ? 'ops' : 'edutrack_production',
+const suffix = process.env.DATABASE_EXPLORER_TEST_RUN_SUFFIX;
+const readSecret = (name) => readFileSync(join(root, 'secrets', name), 'utf8').trim();
+const targets = [
+  {
+    targetId: 'edutrack_production',
+    databaseName: process.env.DATABASE_EXPLORER_TEST_PLATFORM_DATABASE,
+    login: process.env.DATABASE_EXPLORER_TEST_PLATFORM_BROWSER_LOGIN,
+    capabilityRole: process.env.DATABASE_EXPLORER_TEST_PLATFORM_CAPABILITY_ROLE,
+    browserPassword: process.env.DATABASE_EXPLORER_TEST_PLATFORM_BROWSER_PASSWORD,
+    marker: 'edutrack_production',
+    staleAdminRole: process.env.DATABASE_EXPLORER_TEST_PLATFORM_STALE_ADMIN_ROLE,
+    staleDependentRole: process.env.DATABASE_EXPLORER_TEST_PLATFORM_STALE_DEPENDENT_ROLE,
+    unexpectedLoginGroup: process.env.DATABASE_EXPLORER_TEST_PLATFORM_UNEXPECTED_LOGIN_GROUP
+  },
+  {
+    targetId: 'ops',
+    databaseName: process.env.DATABASE_EXPLORER_TEST_OPS_DATABASE,
+    login: process.env.DATABASE_EXPLORER_TEST_OPS_BROWSER_LOGIN,
+    capabilityRole: process.env.DATABASE_EXPLORER_TEST_OPS_CAPABILITY_ROLE,
+    browserPassword: process.env.DATABASE_EXPLORER_TEST_OPS_BROWSER_PASSWORD,
+    marker: 'ops',
+    staleAdminRole: process.env.DATABASE_EXPLORER_TEST_OPS_STALE_ADMIN_ROLE,
+    staleDependentRole: process.env.DATABASE_EXPLORER_TEST_OPS_STALE_DEPENDENT_ROLE,
+    unexpectedLoginGroup: process.env.DATABASE_EXPLORER_TEST_OPS_UNEXPECTED_LOGIN_GROUP
+  }
+];
+const connectionUrl = (database, user = 'deploy', password) => {
+  const url = new URL(`postgresql://${user}@127.0.0.1:56471/${database}`);
+  if (password) url.password = password;
+  return url;
+};
+const targetConfigs = Object.fromEntries(targets.map((target) => {
+  const browserUrl = connectionUrl(target.databaseName, target.login, target.browserPassword);
+  browserUrl.searchParams.set('sslmode', 'verify-full');
+  const adminUrl = connectionUrl(target.databaseName);
+  adminUrl.searchParams.set('sslmode', 'disable');
+  return [target.targetId, {
+    ...target,
     host: '127.0.0.1',
-    port: ports[index],
-    browserUrl,
-    browserDatabaseUrlFile,
-    browserPasswordFile,
-    browserPgpassFile: join(root, 'secrets', `browser-${targetId}.pgpass`),
-    adminUrl: makeUrl('postgres', adminPassword, databaseName),
-    adminPgpassFile: join(root, 'secrets', `admin-${targetId}.pgpass`),
-    ...(runtime === 'native'
-      ? {
-          dataDirectory: dataDirectories[index],
-          logFile: logs[index],
-          socketDirectory: join(root, 'sockets', targetId),
-          pgCtl: `${pg16Bin}/pg_ctl`,
-          caFile,
-          serverCertFile: join(root, 'certs', 'server.crt'),
-          serverKeyFile: join(root, 'certs', 'server.key')
-        }
-      : {
-          service: services[index],
-          project: process.env.DATABASE_EXPLORER_TEST_PROJECT,
-          composeFile: process.env.DATABASE_EXPLORER_TEST_COMPOSE_FILE,
-          composeCommand: process.env.DATABASE_EXPLORER_TEST_COMPOSE_COMMAND
-        })
-  };
-}
-
+    port: 56471,
+    browserUrl: browserUrl.toString(),
+    adminUrl: adminUrl.toString()
+  }];
+}));
+const controlUrl = connectionUrl('postgres');
+controlUrl.searchParams.set('sslmode', 'disable');
 const config = {
-  runtime,
+  runtime: 'shared-test-cluster',
   tempRoot: root,
-  caFile,
-  hmacSecret: workerHmac,
-  cursorKey,
-  policyVersion: '2026-09-25-v2',
-  schemaOwnerRole: 'explorer_fixture_owner',
-  creatorRole: 'explorer_unapproved_creator',
+  runSuffix: suffix,
+  controlUrl: controlUrl.toString(),
+  hmacSecret: readSecret('worker-hmac'),
+  cursorKey: readSecret('cursor-key'),
+  schemaOwnerRole: process.env.DATABASE_EXPLORER_TEST_SCHEMA_OWNER_ROLE,
+  creatorRole: process.env.DATABASE_EXPLORER_TEST_CREATOR_ROLE,
   fixtureSchema: 'public',
   fixtureRelation: 'explorer_rows',
   safeColumn: 'safe_value',
@@ -349,30 +293,12 @@ writeFileSync(join(root, 'database-explorer-postgres.json'), `${JSON.stringify(c
 NODE
 
 CONFIG_FILE="$TEMP_ROOT/database-explorer-postgres.json"
-[ "$(stat -c '%a' "$CONFIG_FILE")" = 600 ] || fail 'fixture credential/config file must have mode 0600'
+[ "$(stat -c '%a' "$CONFIG_FILE")" = 600 ] || fail 'fixture config file must have mode 0600'
 
-for index in 0 1; do
-  target="${TARGETS[$index]}"
-  port="${PG_PORTS[$index]}"
-  pgpass="$TEMP_ROOT/secrets/admin-${target}.pgpass"
-  for attempt in $(seq 1 30); do
-    if PGHOST=127.0.0.1 PGPORT="$port" PGUSER=postgres PGPASSFILE="$pgpass" \
-      PGSSLMODE=verify-full PGSSLROOTCERT="$TEMP_ROOT/certs/ca.crt" PGCONNECT_TIMEOUT=3 \
-      psql --no-psqlrc --quiet --tuples-only --no-align --set ON_ERROR_STOP=1 \
-      --dbname=postgres --command='SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()' | rg -qx t; then
-      break
-    fi
-    if [ "$attempt" = 30 ]; then fail "PostgreSQL verify-full TLS readiness failed for target: $target"; fi
-    sleep 1
-  done
-  for database in edutrack_production edutrack_ops; do
-    exists="$(PGHOST=127.0.0.1 PGPORT="$port" PGUSER=postgres PGPASSFILE="$pgpass" \
-      PGSSLMODE=verify-full PGSSLROOTCERT="$TEMP_ROOT/certs/ca.crt" \
-      psql --no-psqlrc --quiet --tuples-only --no-align --set ON_ERROR_STOP=1 \
-      --dbname=postgres --command="SELECT count(*) FROM pg_database WHERE datname = '$database'")"
-    [ "$exists" = 1 ] || fail "expected ephemeral database is missing: $database on $target"
-  done
-done
+VITEST_ARGS=()
+if [ -n "${DATABASE_EXPLORER_TEST_NAME_PATTERN:-}" ]; then
+  VITEST_ARGS+=(--testNamePattern "$DATABASE_EXPLORER_TEST_NAME_PATTERN")
+fi
 
 DATABASE_EXPLORER_TEST_CONFIG="$CONFIG_FILE" \
-  npm exec -- vitest run --config "$REPOSITORY_ROOT/vitest.database-explorer.integration.config.ts" --reporter=verbose "$@"
+  npm exec -- vitest run --config "$REPOSITORY_ROOT/vitest.database-explorer.integration.config.ts" --reporter=verbose "$@" "${VITEST_ARGS[@]}"
