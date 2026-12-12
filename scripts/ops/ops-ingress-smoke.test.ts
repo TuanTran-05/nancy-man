@@ -1,0 +1,128 @@
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { afterEach, describe, expect, it } from 'vitest';
+
+const temporaryDirectories: string[] = [];
+const smokeScript = resolve('scripts/ops/ops-ingress-smoke.sh');
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), 'ops-ingress-smoke-'));
+  temporaryDirectories.push(root);
+  const bin = join(root, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const baseline = join(root, 'ingress-baseline.json');
+  const callLog = join(root, 'curl-calls.jsonl');
+  const curl = join(bin, 'curl');
+  const curlSource = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+let output = '';
+let headersFile = '';
+let method = 'GET';
+let origin = '';
+let dataFile = '';
+let url = '';
+for (let i = 0; i < args.length; i += 1) {
+  if (args[i] === '--output') output = args[++i];
+  else if (args[i] === '--dump-header') headersFile = args[++i];
+  else if (args[i] === '--request' || args[i] === '-X') method = args[++i];
+  else if (args[i] === '--header' || args[i] === '-H') {
+    const header = args[++i];
+    if (header.toLowerCase().startsWith('origin:')) origin = header.slice(header.indexOf(':') + 1).trim();
+  } else if (args[i] === '--data-binary') dataFile = args[++i].replace(/^@/, '');
+  else if (args[i].startsWith('https://')) url = args[i];
+}
+const parsed = new URL(url);
+const key = method + ' ' + parsed.pathname + (origin ? ' ' + origin : '');
+fs.appendFileSync(process.env.OPS_SMOKE_CURL_LOG, JSON.stringify({ key, dataFile }) + '\\n');
+let status = 200;
+let body = '';
+let responseHeaders = 'HTTP/1.1 200 OK\\r\\n';
+if (parsed.pathname === '/api/v1/health') status = 200;
+if (parsed.pathname === '/api/v2/realtime/config') status = 200;
+if (parsed.pathname === '/api/v1/zalo/webhook') status = 403;
+if (parsed.pathname.startsWith('/receipt/')) status = 404;
+if (parsed.pathname === '/api/v1/ingest/server') {
+  status = process.env.OPS_SMOKE_PLATFORM_404 === '1' ? 404 : 401;
+  body = process.env.OPS_SMOKE_PLATFORM_404 === '1' ? '<!doctype html>' : '{"accepted":false,"code":"INVALID_SIGNATURE"}';
+  responseHeaders = 'HTTP/1.1 ' + status + ' Test\\r\\nContent-Type: application/json\\r\\n';
+}
+if (parsed.pathname === '/api/v1/ingest/browser' && origin && origin !== 'https://evil.example') {
+  responseHeaders += 'Access-Control-Allow-Origin: ' + origin + '\\r\\n';
+}
+if (parsed.pathname === '/api/v1/releases') {
+  status = dataFile && fs.statSync(dataFile).size > 25 * 1024 * 1024 ? 413 : 201;
+}
+if (process.env.OPS_SMOKE_FAIL_ROUTE && parsed.pathname === process.env.OPS_SMOKE_FAIL_ROUTE) status = 502;
+if (parsed.pathname === '/api/v1/ingest/server' && status === 401 && process.env.OPS_SMOKE_BAD_SHAPE === '1') body = '{"accepted":true}';
+if (output) fs.writeFileSync(output, body);
+if (headersFile) fs.writeFileSync(headersFile, responseHeaders);
+process.stdout.write(String(status));
+`;
+  writeFileSync(curl, curlSource);
+  chmodSync(curl, 0o755);
+  return { root, bin, baseline, callLog };
+}
+
+function run(files: ReturnType<typeof fixture>, extra: string[] = [], env: Record<string, string> = {}) {
+  return spawnSync(
+    'bash',
+    [smokeScript, '--host', 'vps.thienuy.edu.vn', '--baseline', files.baseline, ...extra],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${files.bin}:${process.env.PATH ?? ''}`,
+        OPS_SMOKE_CURL_LOG: files.callLog,
+        ...env,
+      },
+      timeout: 20_000,
+    }
+  );
+}
+
+afterEach(() => {
+  for (const directory of temporaryDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
+});
+
+describe('Ops VPS ingress smoke', () => {
+  it('records a neighboring-route baseline and runs the ingest, CORS and body-limit matrix', () => {
+    const files = fixture();
+    const baselineResult = run(files, ['--record-baseline']);
+    expect(baselineResult.status, baselineResult.stderr).toBe(0);
+    writeFileSync(files.callLog, '');
+    const result = run(files);
+    expect(result.status, result.stderr).toBe(0);
+    const calls = readFileSync(files.callLog, 'utf8');
+    for (const expected of [
+      'GET /',
+      'GET /api/v1/health',
+      'GET /api/v2/realtime/config',
+      'POST /api/v1/zalo/webhook',
+      'GET /receipt/__smoke_nonexistent__',
+      'POST /api/v1/ingest/server',
+      'OPTIONS /api/v1/ingest/browser https://vps.thienuy.edu.vn',
+      'OPTIONS /api/v1/ingest/browser https://esp.thienuy.edu.vn',
+      'OPTIONS /api/v1/ingest/browser https://tracuu.thienuy.edu.vn',
+      'OPTIONS /api/v1/ingest/browser https://vps.thienuy.edu.vn',
+      'OPTIONS /api/v1/ingest/browser https://evil.example',
+      'POST /api/v1/releases',
+    ]) expect(calls).toContain(expected);
+    expect(JSON.parse(readFileSync(files.baseline, 'utf8'))).toMatchObject({
+      schemaVersion: 1,
+      host: 'vps.thienuy.edu.vn',
+      checks: { get_root: { status: 200 }, get_health: { status: 200 } },
+    });
+  });
+
+  it('fails when a neighboring status changes, ingest falls through to Platform, JSON is wrong, or CORS fails', () => {
+    const files = fixture();
+    expect(run(files, ['--record-baseline']).status).toBe(0);
+    expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_SMOKE_PLATFORM_404: '1' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_SMOKE_BAD_SHAPE: '1' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/ingest/browser' }).status).not.toBe(0);
+  });
+});

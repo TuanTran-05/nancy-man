@@ -103,6 +103,7 @@ function sourceRepository(): { directory: string; sha: string; tree: string } {
     'deploy/ops/release-topology.json',
     'deploy/ops/scripts/deploy-release.sh',
     'deploy/ops/scripts/configure-telemetry-environment.sh',
+    'scripts/ops/ops-ingress-smoke.sh',
     'deploy/ops/scripts/install-systemd-assets.sh',
     'deploy/ops/systemd/edutrack-ops-api.service',
     'deploy/ops/systemd/edutrack-ops-web.service',
@@ -276,6 +277,7 @@ describe('immutable Ops prepare and activate assets', () => {
       'deploy/ops/config-agent/manifest.yaml',
       'deploy/ops/env/config-agent.env.example',
       'deploy/ops/scripts/configure-telemetry-environment.sh',
+      'scripts/ops/ops-ingress-smoke.sh',
       'deploy/ops/scripts/install-systemd-assets.sh',
       'deploy/ops/scripts/deploy-release.sh',
       'deploy/ops/systemd/ops-config-agent.service',
@@ -287,6 +289,7 @@ describe('immutable Ops prepare and activate assets', () => {
     }
     for (const executable of [
       'deploy/ops/scripts/configure-telemetry-environment.sh',
+      'scripts/ops/ops-ingress-smoke.sh',
       'deploy/ops/scripts/install-systemd-assets.sh',
       'deploy/ops/scripts/deploy-release.sh'
     ]) {
