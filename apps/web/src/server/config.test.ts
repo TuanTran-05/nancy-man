@@ -32,6 +32,21 @@ const collectorBase = {
   OPS_ALERT_ZALO_TIMEOUT_MS: '5000'
 };
 
+const collectorTelemetryEnv = {
+  ...collectorBase,
+  OPS_TELEMETRY_ENABLED: 'true',
+  OPS_TELEMETRY_INGEST_URL: 'https://man.thienuy.edu.vn/api/v1/ingest/server',
+  OPS_TELEMETRY_KEY_ID: 'edutrack-ops-runtime',
+  OPS_TELEMETRY_HMAC_SECRET_REFERENCE: 'ops-telemetry-hmac',
+  OPS_TELEMETRY_HMAC_FILE:
+    '/run/credentials/edutrack-ops-collector.service/ops-telemetry-hmac',
+  OPS_TELEMETRY_RELEASE: 'a'.repeat(40),
+  OPS_TELEMETRY_SPOOL_ROOT: '/var/lib/edutrack-ops/telemetry',
+  OPS_TELEMETRY_SPOOL_DIRECTORY: '/var/lib/edutrack-ops/telemetry',
+  CREDENTIALS_DIRECTORY:
+    '/run/credentials/edutrack-ops-collector-failed@sample.service'
+};
+
 describe('ops configuration', () => {
   it('rejects a public web listener', () =>
     expect(() => loadWebConfig({ ...base, OPS_LISTEN_HOST: '0.0.0.0' })).toThrow('127.0.0.1'));
@@ -66,6 +81,21 @@ describe('ops configuration', () => {
 
   it('requires monitor URL, bot token and recipients for production collector', () =>
     expect(() => loadCollectorConfig({ ...base, NODE_ENV: 'production' })).toThrow());
+
+  it('requires OPS_PM2_PID_PATH to be an absolute non-secret PM2 pid-file path', () => {
+    expect(() => loadCollectorConfig({ ...collectorBase, OPS_PM2_PID_PATH: '' })).toThrow(
+      'OPS_PM2_PID_PATH is required and must be an absolute path to the PM2 pid file'
+    );
+    expect(() => loadCollectorConfig({ ...collectorBase, OPS_PM2_PID_PATH: 'run/pm2.pid' })).toThrow(
+      'OPS_PM2_PID_PATH is required and must be an absolute path to the PM2 pid file'
+    );
+  });
+
+  it('keeps collector telemetry bound to OPS_TELEMETRY_HMAC_FILE', () => {
+    expect(loadCollectorConfig(collectorTelemetryEnv).telemetryHmacFile).toBe(
+      collectorTelemetryEnv.OPS_TELEMETRY_HMAC_FILE
+    );
+  });
 
   it('rejects a non-loopback app URL and an invalid timeout', () => {
     const env = {

@@ -2,6 +2,7 @@ import { captureOpsException } from './telemetry/runtimeTelemetry.js';
 
 import { z } from 'zod';
 import { lstatSync, readFileSync } from 'node:fs';
+import { isAbsolute, normalize } from 'node:path';
 import { isValidOpsZaloSecret } from './security/zaloLink.js';
 import {
   readServerTelemetryRuntimeConfig,
@@ -73,6 +74,14 @@ type Env = Record<string, string | undefined>;
 const required = (env: Env, name: string): string => {
   const value = env[name]?.trim();
   if (!value) throw new Error(`${name} is required`);
+  return value;
+};
+
+const requiredPm2PidPath = (env: Env): string => {
+  const value = env.OPS_PM2_PID_PATH?.trim();
+  if (!value || !isAbsolute(value) || normalize(value) !== value) {
+    throw new Error('OPS_PM2_PID_PATH is required and must be an absolute path to the PM2 pid file');
+  }
   return value;
 };
 
@@ -232,7 +241,7 @@ export function loadCollectorConfig(env: Env = process.env): CollectorConfig {
     dbPath: required(env, 'OPS_DB_PATH'),
     appUrl: requireLoopbackUrl(env, 'OPS_APP_URL'),
     postgresUrl: required(env, 'OPS_MONITOR_DATABASE_URL'),
-    pm2PidPath: required(env, 'OPS_PM2_PID_PATH'),
+    pm2PidPath: requiredPm2PidPath(env),
     pm2ErrorLogPath: required(env, 'OPS_PM2_ERROR_LOG_PATH'),
     cronLogPath: required(env, 'OPS_CRON_LOG_PATH'),
     backupDir: required(env, 'OPS_BACKUP_DIR'),

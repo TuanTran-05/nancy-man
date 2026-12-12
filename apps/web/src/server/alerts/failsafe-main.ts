@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { isAbsolute, join, normalize } from 'node:path';
 
 import {
   createOpsProcessRuntimeTelemetryFromEnvironment,
@@ -7,6 +8,24 @@ import {
 import type { RuntimeTelemetry } from '../../../../../packages/telemetry-sdk/src/runtimeTelemetry.js';
 import { loadFailsafeConfig } from '../config.js';
 import { runFailsafe } from './failsafe.js';
+
+export function resolveFailsafeTelemetryHmacFile(environment: NodeJS.ProcessEnv): string {
+  const credentialsDirectory = environment.CREDENTIALS_DIRECTORY?.trim();
+  if (credentialsDirectory) {
+    if (
+      !isAbsolute(credentialsDirectory) ||
+      credentialsDirectory === '/' ||
+      normalize(credentialsDirectory) !== credentialsDirectory
+    ) {
+      throw new Error('CREDENTIALS_DIRECTORY must be an absolute normalized directory');
+    }
+    return join(credentialsDirectory, 'ops-telemetry-hmac');
+  }
+
+  const hmacFile = environment.OPS_TELEMETRY_HMAC_FILE?.trim();
+  if (!hmacFile) throw new Error('OPS_TELEMETRY_HMAC_FILE is required');
+  return hmacFile;
+}
 
 export function runFailsafeEntrypoint(
   input: {
@@ -24,9 +43,7 @@ export function runFailsafeEntrypoint(
       createOpsProcessRuntimeTelemetryFromEnvironment({
         environment,
         resolveHmacSecret: async () => {
-          const hmacFile = environment.OPS_TELEMETRY_HMAC_FILE?.trim();
-          if (!hmacFile) throw new Error('OPS_TELEMETRY_HMAC_FILE is required');
-          return readFile(hmacFile, 'utf8');
+          return readFile(resolveFailsafeTelemetryHmacFile(environment), 'utf8');
         },
         service: 'edutrack-ops-failsafe',
         spoolName: 'failsafe'
