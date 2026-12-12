@@ -79,6 +79,20 @@ describe('createBrokerApi', () => {
     expect(options[1]).toMatchObject({ mutation: true, maxBodyBytes: 65536 });
   });
 
+  it('forces fresh staff session and gate checks for database data and privileged reads', async () => {
+    const authorize = vi.fn(denied);
+    const app = build(authorize);
+    await request(app).post('/broker/v1/database/ops/rows/query').send('{}');
+    await request(app).post('/broker/v1/database/pii-reveal').send('{}');
+    await request(app).post('/broker/v1/sql/read-preview').send('{}');
+    const options = authorize.mock.calls.map((call) => call[1]);
+    expect(options).toHaveLength(3);
+    expect(options.map((value) => value.fresh)).toEqual([true, true, true]);
+    expect(options[0]).toMatchObject({ mutation: false, maxBodyBytes: 65_536 });
+    expect(options[1]).toMatchObject({ mutation: true, maxBodyBytes: 65_536 });
+    expect(options[2]).toMatchObject({ mutation: true, maxBodyBytes: 65_536 });
+  });
+
   it('hands the raw body bytes to the authorizer (signature covers exact bytes)', async () => {
     let seen: Buffer | undefined;
     const app = build(async (req) => {

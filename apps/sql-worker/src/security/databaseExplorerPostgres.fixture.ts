@@ -1,8 +1,7 @@
 import { captureOpsException } from '../telemetry/runtimeTelemetry.js';
 
 import { randomUUID } from 'node:crypto';
-import { chmod, readFile, stat, writeFile } from 'node:fs/promises';
-import { spawnSync } from 'node:child_process';
+import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Pool } from 'pg';
 import { DATABASE_POLICY_VERSION } from '../../../../packages/security/src/database/columnPolicy.js';
@@ -18,36 +17,28 @@ import type { AvailableTargetEntry } from '../database/targetRegistry.js';
 import { SqlWorkerClient } from '../../../api/src/modules/sql/workerClient.js';
 import { startOpsSqlWorker } from '../runtime/main.js';
 
+type IntegrationTargetId = 'edutrack_production' | 'ops';
+
 export type PostgresIntegrationTarget = {
   targetId: DatabaseTargetId;
   login: string;
+  capabilityRole: string;
   databaseName: string;
   marker: string;
-  host: string;
-  port: number;
+  host: '127.0.0.1';
+  port: 56471;
   browserUrl: string;
-  browserDatabaseUrlFile: string;
-  browserPasswordFile: string;
-  browserPgpassFile: string;
   adminUrl: string;
-  adminPgpassFile: string;
-  dataDirectory?: string;
-  logFile?: string;
-  socketDirectory?: string;
-  pgCtl?: string;
-  caFile?: string;
-  serverCertFile?: string;
-  serverKeyFile?: string;
-  service?: string;
-  project?: string;
-  composeFile?: string;
-  composeCommand?: 'docker-compose' | 'docker compose';
+  staleAdminRole: string;
+  staleDependentRole: string;
+  unexpectedLoginGroup: string;
 };
 
 export type PostgresIntegrationConfig = {
-  runtime: 'native' | 'compose';
+  runtime: 'shared-test-cluster';
   tempRoot: string;
-  caFile: string;
+  runSuffix: string;
+  controlUrl: string;
   hmacSecret: string;
   cursorKey: string;
   schemaOwnerRole: string;
@@ -56,7 +47,7 @@ export type PostgresIntegrationConfig = {
   fixtureRelation: string;
   safeColumn: string;
   blockedColumn: string;
-  targets: Record<'edutrack_production' | 'ops', PostgresIntegrationTarget>;
+  targets: Record<IntegrationTargetId, PostgresIntegrationTarget>;
 };
 
 export const integrationActor: SqlWorkerActor = {
@@ -68,24 +59,65 @@ export const integrationActor: SqlWorkerActor = {
 export type PostgresWorkerFixture = {
   config: PostgresIntegrationConfig;
   client: SqlWorkerClient;
-  adminPools: Record<'edutrack_production' | 'ops', Pool>;
-  browserPools: Record<'edutrack_production' | 'ops', Pool>;
-  snapshots: Record<'edutrack_production' | 'ops', DatabaseExplorerSchemaSnapshot>;
+  adminPools: Record<IntegrationTargetId, Pool>;
+  browserPools: Record<IntegrationTargetId, Pool>;
+  snapshots: Record<IntegrationTargetId, DatabaseExplorerSchemaSnapshot>;
   socketPath: string;
+  setTargetAvailable: (targetId: IntegrationTargetId, available: boolean) => Promise<void>;
   close: () => Promise<void>;
 };
 
 function createIntegrationPool(connectionString: string, max: number): Pool {
-  const pool = new Pool({ connectionString, max });
-  // The outage integration case deliberately kills one PostgreSQL process;
-  // discard expected idle-client disconnect events instead of leaking them as
-  // uncaught EventEmitter errors from the test process.
+  // The shared 56471 test cluster has SSL disabled. Keep verify-full in the
+  // worker URL so its production URL guard still runs, then explicitly disable
+  // transport SSL on this isolated loopback-only fixture pool.
+  const testUrl = new URL(connectionString);
+  for (const parameter of ['sslmode', 'sslrootcert', 'sslcert', 'sslkey']) {
+    testUrl.searchParams.delete(parameter);
+  }
+  const pool = new Pool({ connectionString: testUrl.toString(), max, ssl: false });
   pool.on('error', () => undefined);
   return pool;
 }
 
 function isTargetId(value: string): value is DatabaseTargetId {
   return value === 'edutrack_production' || value === 'ops';
+}
+
+function quoteIdentifier(value: string): string {
+  if (!/^[a-z][a-z0-9_]{0,62}$/u.test(value)) {
+    throw new Error('PostgreSQL integration identifier is invalid');
+  }
+  return `"${value}"`;
+}
+
+function renderIntegrationGrants(
+  snapshot: DatabaseExplorerSchemaSnapshot,
+  capabilityRole: string
+): string {
+  const canonical = '"ops_database_browser"';
+  const sql = renderDatabaseExplorerGrants({ snapshot });
+  if (!sql.includes(canonical)) {
+    throw new Error('Database Explorer grants did not include the expected capability role');
+  }
+  return sql.replaceAll(canonical, quoteIdentifier(capabilityRole));
+}
+
+function assertConnectionUrl(
+  serialized: string,
+  input: { database: string; user: string; sslmode: string }
+): void {
+  const url = new URL(serialized);
+  if (
+    !['postgres:', 'postgresql:'].includes(url.protocol) ||
+    url.hostname !== '127.0.0.1' ||
+    url.port !== '56471' ||
+    url.pathname !== `/${input.database}` ||
+    decodeURIComponent(url.username) !== input.user ||
+    url.searchParams.get('sslmode') !== input.sslmode
+  ) {
+    throw new Error('PostgreSQL integration connection must stay on 127.0.0.1:56471');
+  }
 }
 
 export async function readPostgresIntegrationConfig(): Promise<PostgresIntegrationConfig> {
@@ -104,9 +136,9 @@ export async function readPostgresIntegrationConfig(): Promise<PostgresIntegrati
   }
   const config = parsed as PostgresIntegrationConfig;
   if (
-    (config.runtime !== 'native' && config.runtime !== 'compose') ||
+    config.runtime !== 'shared-test-cluster' ||
+    !/^[a-f0-9]{12}$/u.test(config.runSuffix) ||
     !config.tempRoot ||
-    !config.caFile ||
     !config.hmacSecret ||
     !config.cursorKey ||
     !config.targets?.edutrack_production ||
@@ -114,109 +146,230 @@ export async function readPostgresIntegrationConfig(): Promise<PostgresIntegrati
   ) {
     throw new Error('PostgreSQL integration config is incomplete');
   }
+  assertConnectionUrl(config.controlUrl, {
+    database: 'postgres',
+    user: 'deploy',
+    sslmode: 'disable'
+  });
+  if (
+    config.schemaOwnerRole !== `orch_om34_${config.runSuffix}_schema_owner` ||
+    config.creatorRole !== `orch_om34_${config.runSuffix}_creator`
+  ) {
+    throw new Error('PostgreSQL integration fixture roles must be disposable orch_om34 roles');
+  }
+
   for (const targetId of ['edutrack_production', 'ops'] as const) {
     const target = config.targets[targetId];
-    const url = new URL(target.browserUrl);
+    const targetSuffix = targetId === 'edutrack_production' ? 'platform' : 'ops';
+    const prefix = `orch_om34_${config.runSuffix}_${targetSuffix}`;
     if (
       target.targetId !== targetId ||
       !isTargetId(target.targetId) ||
-      target.databaseName !== (targetId === 'ops' ? 'edutrack_ops' : 'edutrack_production') ||
-      url.searchParams.get('sslmode') !== 'verify-full' ||
-      url.searchParams.get('sslrootcert') !== config.caFile ||
-      !target.browserDatabaseUrlFile ||
-      !target.browserPasswordFile ||
-      !target.browserPgpassFile ||
-      !target.adminPgpassFile
+      target.databaseName !== prefix ||
+      target.login !== `${prefix}_login` ||
+      target.capabilityRole !== `${prefix}_browser` ||
+      target.staleAdminRole !== `${prefix}_stale_admin` ||
+      target.staleDependentRole !== `${prefix}_stale_dependent` ||
+      target.unexpectedLoginGroup !== `${prefix}_login_group` ||
+      target.host !== '127.0.0.1' ||
+      target.port !== 56471
     ) {
       throw new Error(`PostgreSQL integration target config is invalid: ${targetId}`);
     }
-    for (const path of [
-      target.browserDatabaseUrlFile,
-      target.browserPasswordFile,
-      target.browserPgpassFile,
-      target.adminPgpassFile
-    ]) {
-      const file = await stat(path);
-      if (!file.isFile() || (file.mode & 0o777) !== 0o600) {
-        throw new Error(`PostgreSQL integration secret must be a regular mode-0600 file: ${path}`);
-      }
-    }
+    assertConnectionUrl(target.browserUrl, {
+      database: target.databaseName,
+      user: target.login,
+      sslmode: 'verify-full'
+    });
+    assertConnectionUrl(target.adminUrl, {
+      database: target.databaseName,
+      user: 'deploy',
+      sslmode: 'disable'
+    });
   }
   return config;
 }
 
-function runRoleProvisioning(
+async function provisionIntegrationRolePolicy(
   config: PostgresIntegrationConfig,
   target: PostgresIntegrationTarget,
-  grantsFile: string
-): void {
-  const args = [
-    'deploy/postgres/apply-role-grants.sh',
-    '--role-type',
-    'explorer',
-    '--target',
-    target.targetId,
-    '--database',
-    target.databaseName,
-    '--admin-pgpass-file',
-    target.adminPgpassFile,
-    '--browser-login',
-    target.login,
-    '--browser-password-file',
-    target.browserPasswordFile,
-    '--business-schemas',
-    'public',
-    '--schema-owner-role',
-    config.schemaOwnerRole,
-    '--browser-database-url-file',
-    target.browserDatabaseUrlFile,
-    '--fixture',
-    `${config.fixtureSchema}.${config.fixtureRelation}`,
-    '--safe-column',
-    config.safeColumn,
-    '--blocked-column',
-    config.blockedColumn,
-    '--grants-file',
-    grantsFile,
-    '--require-tls',
-    '--revoke-public-privileges'
-  ];
-  const result = spawnSync('bash', args, {
-    cwd: process.cwd(),
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      PGHOST: target.host,
-      PGPORT: String(target.port),
-      PGUSER: 'postgres',
-      PGSSLMODE: 'verify-full',
-      PGSSLROOTCERT: config.caFile,
-      PGCONNECT_TIMEOUT: '5'
-    },
-    maxBuffer: 2 * 1024 * 1024
-  });
-  if (result.error || result.status !== 0) {
-    const detail = [result.error?.message, result.stderr?.trim(), result.stdout?.trim()]
-      .filter(Boolean)
-      .join('\n');
-    throw new Error(`Task 6 PostgreSQL provisioning failed for ${target.targetId}: ${detail}`);
+  admin: Pool,
+  grantsSql: string
+): Promise<void> {
+  const database = quoteIdentifier(target.databaseName);
+  const login = quoteIdentifier(target.login);
+  const capability = quoteIdentifier(target.capabilityRole);
+  const schemaOwner = quoteIdentifier(config.schemaOwnerRole);
+  const creator = quoteIdentifier(config.creatorRole);
+  const staleAdmin = quoteIdentifier(target.staleAdminRole);
+  const staleDependent = quoteIdentifier(target.staleDependentRole);
+  const unexpectedLoginGroup = quoteIdentifier(target.unexpectedLoginGroup);
+  const password = new URL(target.browserUrl).password;
+  if (!/^[a-f0-9]{48}$/u.test(password)) {
+    throw new Error('PostgreSQL integration browser credential is invalid');
   }
+
+  await admin.query(`
+    BEGIN;
+    ALTER ROLE ${capability} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+      NOINHERIT NOREPLICATION NOBYPASSRLS;
+    ALTER ROLE ${login} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+      INHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 2 PASSWORD '${password}';
+    REVOKE ${capability} FROM ${staleAdmin} CASCADE;
+    REVOKE ${staleAdmin} FROM ${staleDependent} CASCADE;
+    REVOKE pg_read_all_data FROM ${login} CASCADE;
+    REVOKE ${unexpectedLoginGroup} FROM ${login} CASCADE;
+    REVOKE ${capability} FROM ${login} CASCADE;
+    GRANT ${capability} TO ${login} WITH INHERIT TRUE, SET FALSE;
+    REVOKE ALL PRIVILEGES ON DATABASE ${database} FROM ${capability};
+    REVOKE TEMPORARY ON DATABASE ${database} FROM PUBLIC;
+    GRANT CONNECT ON DATABASE ${database} TO ${capability};
+    REVOKE ALL PRIVILEGES ON DATABASE ${database} FROM ${login};
+    ALTER ROLE ${login} SET default_transaction_read_only = 'on';
+    ALTER ROLE ${login} SET statement_timeout = '15s';
+    ALTER ROLE ${login} SET lock_timeout = '2s';
+    ALTER ROLE ${login} SET idle_in_transaction_session_timeout = '30s';
+    ALTER ROLE ${login} SET search_path = 'pg_catalog';
+    REVOKE ALL PRIVILEGES ON SCHEMA public FROM PUBLIC;
+    REVOKE CREATE ON SCHEMA public FROM ${creator} CASCADE;
+    REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+    REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM ${capability};
+    REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM ${login};
+    REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+    REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM ${capability};
+    REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM ${login};
+    REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
+    REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM ${capability};
+    REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM ${login};
+    ALTER DEFAULT PRIVILEGES FOR ROLE ${schemaOwner}
+      REVOKE ALL ON TABLES FROM PUBLIC;
+    ALTER DEFAULT PRIVILEGES FOR ROLE ${schemaOwner}
+      REVOKE ALL ON TABLES FROM ${capability};
+    ALTER DEFAULT PRIVILEGES FOR ROLE ${schemaOwner}
+      REVOKE ALL ON TABLES FROM ${login};
+    ALTER DEFAULT PRIVILEGES FOR ROLE ${schemaOwner}
+      REVOKE ALL ON SEQUENCES FROM PUBLIC;
+    ALTER DEFAULT PRIVILEGES FOR ROLE ${schemaOwner}
+      REVOKE ALL ON SEQUENCES FROM ${capability};
+    ALTER DEFAULT PRIVILEGES FOR ROLE ${schemaOwner}
+      REVOKE ALL ON SEQUENCES FROM ${login};
+    ALTER DEFAULT PRIVILEGES FOR ROLE ${schemaOwner}
+      REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+    ALTER DEFAULT PRIVILEGES FOR ROLE ${schemaOwner}
+      REVOKE EXECUTE ON FUNCTIONS FROM ${capability};
+    ALTER DEFAULT PRIVILEGES FOR ROLE ${schemaOwner}
+      REVOKE EXECUTE ON FUNCTIONS FROM ${login};
+    ALTER DEFAULT PRIVILEGES FOR ROLE ${schemaOwner} IN SCHEMA public
+      REVOKE ALL ON TABLES FROM ${capability};
+    ALTER DEFAULT PRIVILEGES FOR ROLE ${schemaOwner} IN SCHEMA public
+      REVOKE ALL ON SEQUENCES FROM ${capability};
+    ALTER DEFAULT PRIVILEGES FOR ROLE ${schemaOwner} IN SCHEMA public
+      REVOKE EXECUTE ON FUNCTIONS FROM ${capability};
+    GRANT USAGE ON SCHEMA public TO ${capability};
+    COMMIT;
+  `);
+  await admin.query(grantsSql);
+}
+
+async function dropFixtureResources(
+  config: PostgresIntegrationConfig,
+  controlPool: Pool
+): Promise<void> {
+  const targets = Object.values(config.targets);
+  const failures: unknown[] = [];
+  for (const target of targets) {
+    try {
+      await controlPool.query(
+        `SELECT pg_terminate_backend(pid)
+         FROM pg_stat_activity
+         WHERE datname = $1 AND pid <> pg_backend_pid()`,
+        [target.databaseName]
+      );
+      await controlPool.query(`DROP DATABASE IF EXISTS ${quoteIdentifier(target.databaseName)}`);
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  for (const target of targets) {
+    const revokeStatements = [
+      `REVOKE ${quoteIdentifier(target.capabilityRole)} FROM ${quoteIdentifier(target.login)} CASCADE`,
+      `REVOKE ${quoteIdentifier(target.capabilityRole)} FROM ${quoteIdentifier(target.staleAdminRole)} CASCADE`,
+      `REVOKE ${quoteIdentifier(target.staleAdminRole)} FROM ${quoteIdentifier(target.staleDependentRole)} CASCADE`,
+      `REVOKE pg_read_all_data FROM ${quoteIdentifier(target.login)} CASCADE`,
+      `REVOKE ${quoteIdentifier(target.unexpectedLoginGroup)} FROM ${quoteIdentifier(target.login)} CASCADE`
+    ];
+    for (const sql of revokeStatements) {
+      try {
+        await controlPool.query(sql);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+  }
+  const roles = targets.flatMap((target) => [
+    target.login,
+    target.capabilityRole,
+    target.staleAdminRole,
+    target.staleDependentRole,
+    target.unexpectedLoginGroup
+  ]);
+  roles.push(config.creatorRole, config.schemaOwnerRole);
+  for (const role of roles) {
+    try {
+      await controlPool.query(`DROP ROLE IF EXISTS ${quoteIdentifier(role)}`);
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length > 0) throw new AggregateError(failures, 'PostgreSQL fixture cleanup failed');
 }
 
 export async function startPostgresWorkerFixture(): Promise<PostgresWorkerFixture> {
   const config = await readPostgresIntegrationConfig();
-  const adminPools: Record<'edutrack_production' | 'ops', Pool> = {
+  const controlPool = createIntegrationPool(config.controlUrl, 2);
+  const adminPools: Record<IntegrationTargetId, Pool> = {
     edutrack_production: createIntegrationPool(config.targets.edutrack_production.adminUrl, 2),
     ops: createIntegrationPool(config.targets.ops.adminUrl, 2)
   };
-  const browserPools: Record<'edutrack_production' | 'ops', Pool> = {
+  const browserPools: Record<IntegrationTargetId, Pool> = {
     edutrack_production: createIntegrationPool(config.targets.edutrack_production.browserUrl, 2),
     ops: createIntegrationPool(config.targets.ops.browserUrl, 2)
   };
-  const snapshots = {} as Record<'edutrack_production' | 'ops', DatabaseExplorerSchemaSnapshot>;
+  const snapshots = {} as Record<IntegrationTargetId, DatabaseExplorerSchemaSnapshot>;
   const checksums: Partial<Record<DatabaseTargetId, string>> = {};
   const workerSocket = join(config.tempRoot, `worker-${process.pid}-${randomUUID()}.sock`);
   let worker: Awaited<ReturnType<typeof startOpsSqlWorker>> | undefined;
+  let closed = false;
+
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    const failures: unknown[] = [];
+    try {
+      await worker?.close();
+    } catch (error) {
+      failures.push(error);
+    }
+    const poolResults = await Promise.allSettled([
+      ...Object.values(browserPools).map((pool) => pool.end()),
+      ...Object.values(adminPools).map((pool) => pool.end())
+    ]);
+    failures.push(...poolResults.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : []
+    ));
+    try {
+      await dropFixtureResources(config, controlPool);
+    } catch (error) {
+      failures.push(error);
+    } finally {
+      try {
+        await controlPool.end();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length > 0) throw new AggregateError(failures, 'PostgreSQL fixture close failed');
+  };
 
   try {
     for (const targetId of ['edutrack_production', 'ops'] as const) {
@@ -233,7 +386,7 @@ export async function startPostgresWorkerFixture(): Promise<PostgresWorkerFixtur
 
       const availableTarget: AvailableTargetEntry = {
         id: targetId,
-        label: targetId === 'ops' ? 'Task 7 Ops fixture' : 'Task 7 Production fixture',
+        label: targetId === 'ops' ? 'OM-34 Ops fixture' : 'OM-34 Platform fixture',
         status: 'available',
         pool: pool as unknown as AvailableTargetEntry['pool'],
         databaseName: target.databaseName,
@@ -249,11 +402,8 @@ export async function startPostgresWorkerFixture(): Promise<PostgresWorkerFixtur
       });
       const snapshot = await readSnapshot();
       snapshots[targetId] = snapshot;
-      const grantSql = renderDatabaseExplorerGrants({ snapshot });
-      const grantsFile = join(config.tempRoot, `grants-${targetId}-${randomUUID()}.sql`);
-      await writeFile(grantsFile, grantSql, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-      await chmod(grantsFile, 0o600);
-      runRoleProvisioning(config, target, grantsFile);
+      const grantsSql = renderIntegrationGrants(snapshot, target.capabilityRole);
+      await provisionIntegrationRolePolicy(config, target, pool, grantsSql);
     }
 
     const policyApproval = JSON.stringify({
@@ -278,17 +428,18 @@ export async function startPostgresWorkerFixture(): Promise<PostgresWorkerFixtur
       OPS_DATABASE_POLICY_APPROVAL_REFERENCE: 'integration-policy-approval',
       OPS_DATABASE_EDUTRACK_ENABLED: 'true',
       OPS_DATABASE_EDUTRACK_URL_REFERENCE: 'integration-edutrack-database-url',
-      OPS_DATABASE_EDUTRACK_NAME: 'edutrack_production',
-      OPS_DATABASE_EDUTRACK_ROLE: 'ops_browser_edutrack',
+      OPS_DATABASE_EDUTRACK_NAME: config.targets.edutrack_production.databaseName,
+      OPS_DATABASE_EDUTRACK_ROLE: config.targets.edutrack_production.login,
       OPS_DATABASE_OPS_ENABLED: 'true',
       OPS_DATABASE_OPS_URL_REFERENCE: 'integration-ops-database-url',
-      OPS_DATABASE_OPS_NAME: 'edutrack_ops',
-      OPS_DATABASE_OPS_ROLE: 'ops_browser_ops',
+      OPS_DATABASE_OPS_NAME: config.targets.ops.databaseName,
+      OPS_DATABASE_OPS_ROLE: config.targets.ops.login,
       OPS_TELEMETRY_ENABLED: 'false'
     };
     worker = await startOpsSqlWorker({
       environment,
-      resolveSecret: async (reference) => secretValues[reference] ?? null
+      resolveSecret: async (reference) => secretValues[reference] ?? null,
+      createExplorerPool: (_targetId, databaseUrl) => createIntegrationPool(databaseUrl, 2)
     });
     const client = new SqlWorkerClient({ socketPath: workerSocket, secret: config.hmacSecret });
 
@@ -299,13 +450,20 @@ export async function startPostgresWorkerFixture(): Promise<PostgresWorkerFixtur
       browserPools,
       snapshots,
       socketPath: workerSocket,
-      close: async () => {
-        await worker?.close();
-        await Promise.all([
-          ...Object.values(browserPools).map((pool) => pool.end()),
-          ...Object.values(adminPools).map((pool) => pool.end())
-        ]);
-      }
+      setTargetAvailable: async (targetId, available) => {
+        const target = config.targets[targetId];
+        const database = quoteIdentifier(target.databaseName);
+        await controlPool.query(`ALTER DATABASE ${database} WITH ALLOW_CONNECTIONS ${available}`);
+        if (!available) {
+          await controlPool.query(
+            `SELECT pg_terminate_backend(pid)
+             FROM pg_stat_activity
+             WHERE datname = $1 AND pid <> pg_backend_pid()`,
+            [target.databaseName]
+          );
+        }
+      },
+      close
     };
   } catch (error) {
     captureOpsException(error, {
@@ -314,99 +472,16 @@ export async function startPostgresWorkerFixture(): Promise<PostgresWorkerFixtur
       status: 500,
       errorMode: 'code-only'
     });
-    await worker?.close().catch((error) => {
-      captureOpsException(error, {
+    try {
+      await close();
+    } catch (closeError) {
+      captureOpsException(closeError, {
         code: 'UNHANDLED_PROMISE_REJECTION',
-        source: 'job',
+        source: 'database',
         status: 500,
         errorMode: 'code-only'
       });
-      return undefined;
-    });
-    await Promise.all([
-      ...Object.values(browserPools).map((pool) =>
-        pool.end().catch((error) => {
-          captureOpsException(error, {
-            code: 'UNHANDLED_PROMISE_REJECTION',
-            source: 'database',
-            status: 500,
-            errorMode: 'code-only'
-          });
-          return undefined;
-        })
-      ),
-      ...Object.values(adminPools).map((pool) =>
-        pool.end().catch((error) => {
-          captureOpsException(error, {
-            code: 'UNHANDLED_PROMISE_REJECTION',
-            source: 'database',
-            status: 500,
-            errorMode: 'code-only'
-          });
-          return undefined;
-        })
-      )
-    ]);
+    }
     throw error;
   }
-}
-
-export function runTargetControl(
-  target: PostgresIntegrationTarget,
-  action: 'stop' | 'start'
-): void {
-  if (target.pgCtl && target.dataDirectory && target.logFile && target.socketDirectory) {
-    if (!target.caFile || !target.serverCertFile || !target.serverKeyFile) {
-      throw new Error(`TLS certificate paths are not configured for ${target.targetId}`);
-    }
-    const result =
-      action === 'stop'
-        ? spawnSync(target.pgCtl, ['-D', target.dataDirectory, '-m', 'fast', '-w', 'stop'], {
-            encoding: 'utf8'
-          })
-        : spawnSync(
-            target.pgCtl,
-            [
-              '-D',
-              target.dataDirectory,
-              '-l',
-              target.logFile,
-              '-o',
-              `-p ${target.port} -h 127.0.0.1 -c unix_socket_directories=${target.socketDirectory} -c ssl=on -c ssl_ca_file=${target.caFile} -c ssl_cert_file=${target.serverCertFile} -c ssl_key_file=${target.serverKeyFile} -c log_statement=none -c log_min_error_statement=panic -c log_connections=off -c log_disconnections=off`,
-              '-w',
-              'start'
-            ],
-            { encoding: 'utf8' }
-          );
-    if (result.error || result.status !== 0) {
-      throw new Error(
-        `Unable to ${action} isolated PostgreSQL fixture ${target.targetId}: ${result.stderr?.trim() ?? result.error?.message ?? 'pg_ctl failed'}`
-      );
-    }
-    return;
-  }
-  if (target.service && target.project && target.composeFile) {
-    const compose =
-      target.composeCommand === 'docker-compose' ? ['docker-compose'] : ['docker', 'compose'];
-    const result = spawnSync(
-      compose[0]!,
-      [
-        ...compose.slice(1),
-        '-p',
-        target.project,
-        '-f',
-        target.composeFile,
-        action === 'stop' ? 'stop' : 'start',
-        target.service
-      ],
-      { encoding: 'utf8' }
-    );
-    if (result.error || result.status !== 0) {
-      throw new Error(
-        `Unable to ${action} isolated PostgreSQL fixture ${target.targetId}: ${result.stderr?.trim() ?? result.error?.message ?? 'docker compose failed'}`
-      );
-    }
-    return;
-  }
-  throw new Error(`No isolated PostgreSQL ${action} control is configured for ${target.targetId}`);
 }

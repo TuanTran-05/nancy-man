@@ -24,9 +24,10 @@ import {
   createMutationPreviewer
 } from '../database/mutationPool.js';
 import { createProductionSchemaReader } from '../schema/introspectSchema.js';
-import { createExplorerSchemaReader } from '../explorer/schemaReader.js';
+import { createExplorerSchemaReader, invalidateExplorerSchemaCache } from '../explorer/schemaReader.js';
 import { readDatabaseRows } from '../explorer/rowReader.js';
 import { readRelatedRows } from '../explorer/relatedRowReader.js';
+import { executePlatformSqlRead } from '../execution/readExecution.js';
 import type { DatabasePolicyApproval } from '../explorer/policyApproval.js';
 import { startWorkerProtocolServer } from '../protocol/server.js';
 import { createSqlWorkerCommandHandler } from './commandHandler.js';
@@ -461,6 +462,18 @@ export async function startOpsSqlWorker(
             cursorKey: explorerCredentials.cursorKey,
             request
           });
+        },
+        previewRead: async ({ targetId, sql }) => {
+          const target = registry.get(targetId);
+          // SQL previews always compare against live metadata and the active target role grants.
+          invalidateExplorerSchemaCache(target);
+          const snapshot = await schemaReader(target.id);
+          const connection = await target.pool.connect();
+          try {
+            return await executePlatformSqlRead({ sql, snapshot, database: connection });
+          } finally {
+            connection.release();
+          }
         }
       };
     } else {

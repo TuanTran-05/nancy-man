@@ -15,6 +15,7 @@ import type { querySourceLogs } from '../logagent/reader.js';
 import type { BrokerAuthorizer, BrokerSessionRecheck } from './platformAuthorizer.js';
 import type { PlatformTotpRouteDependencies } from '../modules/auth/platformTotpRoutes.js';
 import type { BrokerPrivilegedAuditReader } from '../modules/audit/privilegedAuditRoutes.js';
+import type { PlatformDatabaseRouteDependencies } from '../modules/database/platformDatabaseRoutes.js';
 
 /** Reads ops_feature_flags; every key of the §F catalogue is present (missing rows read as false). */
 export type FlagReader = { read(): Promise<Record<string, boolean>> };
@@ -113,4 +114,6 @@ export type BrokerDependencies = {
   platformTotp?: PlatformTotpRouteDependencies;
   /** OM-35 projection reader supplied when the OM-37 privileged audit model is integrated. */
   privilegedAudit?: BrokerPrivilegedAuditReader;
+  /** OM-34 staff database explorer and read-only SQL preview handlers. */
+  platformDatabase?: Omit<PlatformDatabaseRouteDependencies, 'flags' | 'admission' | 'identities'>;
 };

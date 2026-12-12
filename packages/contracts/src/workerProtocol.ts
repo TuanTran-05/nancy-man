@@ -4,7 +4,15 @@ export type SqlWorkerActor = {
   role: 'ops_viewer' | 'ops_maintainer' | 'ops_owner';
 };
 
-export type WorkerCommand = {
+export type PlatformSqlWorkerActor = {
+  kind: 'platform_staff';
+  authUid: string;
+  sessionRef: string;
+  capability: 'database_read' | 'database_pii' | 'sql_read_preview';
+  targetId?: 'edutrack_production' | 'ops';
+};
+
+export type WorkerCommandV1 = {
   protocolVersion: 1;
   commandId: string;
   issuedAt: string;
@@ -24,7 +32,20 @@ export type WorkerCommand = {
   payload: unknown;
   signature: string;
 };
-export type WorkerResponse =
+export type PlatformWorkerCommand = {
+  protocolVersion: 2;
+  commandId: string;
+  issuedAt: string;
+  nonce: string;
+  actor: PlatformSqlWorkerActor;
+  kind: 'database.targets' | 'database.schema' | 'database.rows' | 'database.relatedRows' | 'sql.previewRead';
+  payload: unknown;
+  signature: string;
+};
+
+export type WorkerCommand = WorkerCommandV1 | PlatformWorkerCommand;
+
+export type WorkerResponseV1 =
   | { protocolVersion: 1; commandId: string; ok: true; result: unknown }
   | {
       protocolVersion: 1;
@@ -32,3 +53,14 @@ export type WorkerResponse =
       ok: false;
       error: { code: string; safeMessage: string; eventId?: string };
     };
+
+export type WorkerResponseV2 =
+  | { protocolVersion: 2; commandId: string; ok: true; result: unknown }
+  | {
+      protocolVersion: 2;
+      commandId: string;
+      ok: false;
+      error: { code: string; safeMessage: string; eventId?: string };
+    };
+
+export type WorkerResponse = WorkerResponseV1 | WorkerResponseV2;

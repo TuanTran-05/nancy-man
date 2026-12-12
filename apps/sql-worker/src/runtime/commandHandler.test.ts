@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import type { WorkerCommand } from '../../../../packages/contracts/src/workerProtocol.js';
+import type { PlatformWorkerCommand, WorkerCommand } from '../../../../packages/contracts/src/workerProtocol.js';
 
 import { createSqlWorkerCommandHandler } from './commandHandler.js';
 
@@ -494,5 +494,56 @@ describe('createSqlWorkerCommandHandler', () => {
       handler({ ...command({ kind: 'database.relatedRows', payload: {} }), actor: viewer })
     ).rejects.toMatchObject({ code: 'DATABASE_DATA_PERMISSION_DENIED' });
     expect(readerCalls).toBe(0);
+  });
+});
+
+describe('Platform worker protocol v2', () => {
+  const actor: PlatformWorkerCommand['actor'] = {
+    kind: 'platform_staff', authUid: 'staff-1', sessionRef: 'a'.repeat(64),
+    capability: 'sql_read_preview', targetId: 'ops'
+  };
+
+  it('dispatches only the target-bound SQL preview command', async () => {
+    const previewRead = vi.fn(async (payload: { targetId: string; sql: string }) => ({
+      rows: [{ safe_value: payload.sql }], encodedBytes: 40, truncated: false
+    }));
+    const handle = createSqlWorkerCommandHandler({
+      read: { enabled: false },
+      explorer: {
+        enabled: true,
+        targets: async () => [],
+        schema: async () => ({}),
+        rows: async () => ({}),
+        relatedRows: async () => ({}),
+        previewRead
+      }
+    });
+    const command: PlatformWorkerCommand = {
+      protocolVersion: 2, commandId: '00000000-0000-4000-8000-000000000001',
+      issuedAt: '2026-12-12T00:00:00.000Z', nonce: '00000000-0000-4000-8000-000000000002',
+      actor, kind: 'sql.previewRead', payload: { targetId: 'ops', sql: 'select safe_value from public.explorer_rows' },
+      signature: '0'.repeat(64)
+    };
+    await expect(handle(command)).resolves.toMatchObject({ rows: [{ safe_value: expect.any(String) }] });
+    expect(previewRead).toHaveBeenCalledWith(command.payload);
+    await expect(handle({ ...command, payload: { targetId: 'edutrack_production', sql: 'select 1' } }))
+      .rejects.toMatchObject({ code: 'WORKER_COMMAND_INVALID' });
+  });
+
+  it('refuses PII row projection unless the signed actor has the database_pii capability', async () => {
+    const rows = vi.fn(async () => ({ rows: [] }));
+    const handle = createSqlWorkerCommandHandler({
+      read: { enabled: false },
+      explorer: { enabled: true, schema: async () => ({}), rows, relatedRows: async () => ({}) }
+    });
+    const command: PlatformWorkerCommand = {
+      protocolVersion: 2, commandId: '00000000-0000-4000-8000-000000000003',
+      issuedAt: '2026-12-12T00:00:00.000Z', nonce: '00000000-0000-4000-8000-000000000004',
+      actor: { ...actor, capability: 'database_read', targetId: 'ops' }, kind: 'database.rows',
+      payload: { targetId: 'ops', schema: 'public', relation: 'explorer_rows', pageSize: 25, filters: [], piiMode: 'revealed' },
+      signature: '0'.repeat(64)
+    };
+    await expect(handle(command)).rejects.toMatchObject({ code: 'DATABASE_PII_REVEAL_REQUIRED' });
+    expect(rows).not.toHaveBeenCalled();
   });
 });

@@ -1,6 +1,7 @@
 \set ON_ERROR_STOP on
 
-GRANT USAGE, CREATE ON SCHEMA public TO explorer_fixture_owner;
+GRANT USAGE, CREATE ON SCHEMA public TO :"fixture_schema_owner";
+GRANT CREATE ON SCHEMA public TO PUBLIC;
 
 CREATE TABLE public.explorer_students (
   tenant_id text NOT NULL,
@@ -9,7 +10,7 @@ CREATE TABLE public.explorer_students (
 );
 INSERT INTO public.explorer_students (tenant_id, student_id)
 SELECT :'fixture_target', value FROM generate_series(1, 32) AS value;
-ALTER TABLE public.explorer_students OWNER TO explorer_fixture_owner;
+ALTER TABLE public.explorer_students OWNER TO :"fixture_schema_owner";
 
 CREATE TABLE public.explorer_rows (
   id integer PRIMARY KEY,
@@ -35,7 +36,7 @@ SELECT
   value,
   format('BLOCKED-SECRET-%s-%s', :'fixture_target', value)
 FROM generate_series(1, 32) AS value;
-ALTER TABLE public.explorer_rows OWNER TO explorer_fixture_owner;
+ALTER TABLE public.explorer_rows OWNER TO :"fixture_schema_owner";
 
 DO $wide_rows$
 DECLARE
@@ -59,25 +60,25 @@ BEGIN
   EXECUTE format('INSERT INTO public.wide_rows VALUES (1, %s)', value_expressions);
 END
 $wide_rows$;
-ALTER TABLE public.wide_rows OWNER TO explorer_fixture_owner;
+ALTER TABLE public.wide_rows OWNER TO :"fixture_schema_owner";
 
 CREATE TABLE public.cell_bound (id integer PRIMARY KEY, over_value text NOT NULL);
 INSERT INTO public.cell_bound VALUES (1, repeat('C', 65537));
-ALTER TABLE public.cell_bound OWNER TO explorer_fixture_owner;
+ALTER TABLE public.cell_bound OWNER TO :"fixture_schema_owner";
 
 CREATE VIEW public.timeout_probe AS
 SELECT CASE WHEN pg_catalog.pg_sleep(16) IS NULL THEN 'slow' ELSE 'slow' END::text AS safe_value;
-ALTER VIEW public.timeout_probe OWNER TO explorer_fixture_owner;
+ALTER VIEW public.timeout_probe OWNER TO :"fixture_schema_owner";
 
-ALTER DEFAULT PRIVILEGES FOR ROLE explorer_fixture_owner
+ALTER DEFAULT PRIVILEGES FOR ROLE :"fixture_schema_owner"
   GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLES TO PUBLIC;
-ALTER DEFAULT PRIVILEGES FOR ROLE explorer_fixture_owner
+ALTER DEFAULT PRIVILEGES FOR ROLE :"fixture_schema_owner"
   GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO PUBLIC;
-ALTER DEFAULT PRIVILEGES FOR ROLE explorer_fixture_owner
+ALTER DEFAULT PRIVILEGES FOR ROLE :"fixture_schema_owner"
   GRANT EXECUTE ON FUNCTIONS TO PUBLIC;
-ALTER DEFAULT PRIVILEGES FOR ROLE explorer_fixture_owner IN SCHEMA public
-  GRANT ALL ON TABLES TO ops_database_browser;
-ALTER DEFAULT PRIVILEGES FOR ROLE explorer_fixture_owner IN SCHEMA public
-  GRANT ALL ON SEQUENCES TO ops_database_browser;
-ALTER DEFAULT PRIVILEGES FOR ROLE explorer_fixture_owner IN SCHEMA public
-  GRANT EXECUTE ON FUNCTIONS TO ops_database_browser;
+ALTER DEFAULT PRIVILEGES FOR ROLE :"fixture_schema_owner" IN SCHEMA public
+  GRANT ALL ON TABLES TO :"fixture_browser_role";
+ALTER DEFAULT PRIVILEGES FOR ROLE :"fixture_schema_owner" IN SCHEMA public
+  GRANT ALL ON SEQUENCES TO :"fixture_browser_role";
+ALTER DEFAULT PRIVILEGES FOR ROLE :"fixture_schema_owner" IN SCHEMA public
+  GRANT EXECUTE ON FUNCTIONS TO :"fixture_browser_role";

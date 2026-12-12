@@ -9,7 +9,7 @@ import {
   type PostgresWorkerFixture
 } from '../../../../sql-worker/src/security/databaseExplorerPostgres.fixture.js';
 
-describe('Database Explorer API with isolated PostgreSQL 16 worker', () => {
+describe('Database Explorer API with disposable orch_om34 PostgreSQL worker', () => {
   let fixture: PostgresWorkerFixture;
   let app: express.Express;
 
