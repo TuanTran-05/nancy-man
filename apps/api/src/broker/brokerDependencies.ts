@@ -16,6 +16,7 @@ import type { BrokerAuthorizer, BrokerSessionRecheck } from './platformAuthorize
 import type { PlatformTotpRouteDependencies } from '../modules/auth/platformTotpRoutes.js';
 import type { BrokerPrivilegedAuditReader } from '../modules/audit/privilegedAuditRoutes.js';
 import type { PlatformDatabaseRouteDependencies } from '../modules/database/platformDatabaseRoutes.js';
+import type { StaffOpsContext } from '../../../../packages/contracts/src/platformOpsGrants.js';
 
 /** Reads ops_feature_flags; every key of the §F catalogue is present (missing rows read as false). */
 export type FlagReader = { read(): Promise<Record<string, boolean>> };
@@ -95,6 +96,66 @@ export type BrokerExportAudit = {
   }): Promise<unknown>;
 };
 
+/** Platform-facing variables/config API. Values and write admission stay behind this service boundary. */
+export type BrokerPlatformVariables = {
+  /** False means OM-37 transaction/audit and the v2 Config Agent adapter are not ready. */
+  operationsReady?: boolean;
+  getCatalog(ctx: StaffOpsContext): Promise<unknown>;
+  getVariableInventory(input: { ctx: StaffOpsContext; grantId: string; signal: AbortSignal }): Promise<unknown>;
+  createConfigChange(input: { ctx: StaffOpsContext; body: Record<string, unknown> }): Promise<unknown>;
+  updateConfigChangeItems(input: {
+    ctx: StaffOpsContext;
+    changeId: string;
+    body: Record<string, unknown>;
+  }): Promise<unknown>;
+  validateConfigChange(input: {
+    ctx: StaffOpsContext;
+    changeId: string;
+    body: Record<string, unknown>;
+  }): Promise<unknown>;
+  saveConfigChange(input: {
+    ctx: StaffOpsContext;
+    changeId: string;
+    body: Record<string, unknown>;
+  }): Promise<unknown>;
+  applyPlatformConfigChange(input: {
+    ctx: StaffOpsContext;
+    changeId: string;
+    grantId: string;
+    reservationId: string;
+    recheckSession: () => ReturnType<BrokerSessionRecheck>;
+  }): Promise<{
+    operationId: string;
+    runId: string;
+    state: 'requested' | 'running' | 'succeeded' | 'rolled_back' | 'rollback_failed' | 'unknown';
+  }>;
+  findPlatformConfigApply?(input: {
+    ctx: StaffOpsContext;
+    changeId: string;
+  }): Promise<{
+    operationId: string;
+    runId: string;
+    state: 'requested' | 'running' | 'succeeded' | 'rolled_back' | 'rollback_failed' | 'unknown';
+  } | null>;
+  getConfigChange(input: { ctx: StaffOpsContext; changeId: string }): Promise<unknown>;
+  getConfigChangeEvents(input: {
+    ctx: StaffOpsContext;
+    changeId: string;
+    afterEventId?: string;
+  }): Promise<{
+    state: string;
+    sequence: number;
+    events: readonly Readonly<{
+      eventId: string;
+      sequence: number;
+      state: string;
+      reasonCode: string;
+      occurredAt: string;
+    }>[];
+  }>;
+  deleteConfigChange(input: { ctx: StaffOpsContext; changeId: string }): Promise<void>;
+};
+
 export type BrokerDependencies = {
   authorize: BrokerAuthorizer;
   recheckSession?: BrokerSessionRecheck;
@@ -116,4 +177,6 @@ export type BrokerDependencies = {
   privilegedAudit?: BrokerPrivilegedAuditReader;
   /** OM-34 staff database explorer and read-only SQL preview handlers. */
   platformDatabase?: Omit<PlatformDatabaseRouteDependencies, 'flags' | 'admission' | 'identities'>;
+  /** OM-33 Platform staff variables/config routes; omitted until the audited service is ready. */
+  platformVariables?: BrokerPlatformVariables;
 };

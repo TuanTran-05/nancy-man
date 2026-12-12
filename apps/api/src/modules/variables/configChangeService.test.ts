@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ChangeValidationResponse } from '../../../../../packages/config-contracts/src/changeProtocol.js';
 import {
   ConfigChangeService,
+  dispatchWithCurrentPlatformSession,
+  PlatformApplySessionError,
   type ConfigChangeRecord,
   type ConfigChangeRepository
 } from './configChangeService.js';
@@ -16,6 +18,7 @@ const principal = {
 };
 const digest = `hmac-sha256:v1:${'a'.repeat(64)}`;
 const fingerprint = `hmac-sha256:v1:${'b'.repeat(64)}`;
+const platformPrincipal = { kind: 'platform_staff' as const, authUid: 'staff-apply', sessionRef: 'd'.repeat(64) };
 const record: ConfigChangeRecord = {
   id: '11111111-1111-4111-8111-111111111111',
   applicationId: 'edutrack',
@@ -120,6 +123,37 @@ function serviceFor(overrides: Partial<ConfigChangeRepository> = {}) {
 }
 
 describe('ConfigChangeService', () => {
+  it('does not send apply IPC when the final session recheck reports a revoke', async () => {
+    const dispatch = vi.fn(async () => 'sent');
+    await expect(dispatchWithCurrentPlatformSession({
+      principal: platformPrincipal,
+      recheckSession: async () => ({ ok: false, status: 401, code: 'SESSION_INACTIVE' }),
+      dispatch
+    })).rejects.toMatchObject(new PlatformApplySessionError('SESSION_INACTIVE', 401));
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('only sends apply IPC after the current check confirms the same Platform principal', async () => {
+    const dispatch = vi.fn(async () => 'sent');
+    await expect(dispatchWithCurrentPlatformSession({
+      principal: platformPrincipal,
+      recheckSession: async () => ({ ok: true, principal: { ref: platformPrincipal } }),
+      dispatch
+    })).resolves.toBe('sent');
+    expect(dispatch).toHaveBeenCalledTimes(1);
+
+    const changedSessionDispatch = vi.fn(async () => 'sent');
+    await expect(dispatchWithCurrentPlatformSession({
+      principal: platformPrincipal,
+      recheckSession: async () => ({
+        ok: true,
+        principal: { ref: { ...platformPrincipal, sessionRef: 'e'.repeat(64) } }
+      }),
+      dispatch: changedSessionDispatch
+    })).rejects.toMatchObject({ code: 'SESSION_CHANGED', status: 401 });
+    expect(changedSessionDispatch).not.toHaveBeenCalled();
+  });
+
   it('forwards the value only to the agent and persists value-free metadata', async () => {
     const value = serviceFor();
     await value.service.validate({ principal, body });

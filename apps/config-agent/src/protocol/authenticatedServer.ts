@@ -7,6 +7,8 @@ import { dirname } from 'node:path';
 
 import {
   AgentCapabilitiesResponseSchema,
+  AgentApplyV2RequestSchema,
+  AgentApplyV2ResponseSchema,
   AgentRequestSchema,
   AgentResponseSchema,
   ChangeApplyStartedResponseSchema,
@@ -16,12 +18,15 @@ import {
   ChangeValidationResponseSchema,
   ApplyBlockClearedResponseSchema,
   type AgentActor,
+  type AgentApplyV2RequestEnvelope,
+  type AgentApplyV2ResponseEnvelope,
   type ChangeApplyRequest,
   type ChangeCancelRequest,
   type ChangeSaveRequest,
   type ChangeStatusRequest,
   type ChangeValidateRequest,
   type ClearApplyBlockRequest,
+  type PlatformChangeApplyRequest,
   encodeFrame,
   FrameDecoder,
   MAX_FRAME_BYTES,
@@ -54,6 +59,7 @@ export type AgentMutationHandlers = Readonly<{
   validate?: (request: ChangeValidateRequest, actor: AgentActor) => Promise<unknown>;
   save?: (request: ChangeSaveRequest, actor: AgentActor) => Promise<unknown>;
   apply?: (request: ChangeApplyRequest, actor: AgentActor) => Promise<unknown>;
+  applyV2?: (request: PlatformChangeApplyRequest) => Promise<unknown>;
   cancel?: (request: ChangeCancelRequest, actor: AgentActor) => Promise<unknown>;
   status?: (request: ChangeStatusRequest, actor: AgentActor) => Promise<unknown>;
   clearApplyBlock?: (request: ClearApplyBlockRequest, actor: AgentActor) => Promise<unknown>;
@@ -130,6 +136,17 @@ export function signAgentRequest(
 ): AgentRequestEnvelope {
   const value = { ...request } as Record<string, unknown>;
   return AgentRequestSchema.parse({ ...value, signature: signatureFor(bytes(protocolKey), value) });
+}
+
+export function signAgentApplyV2Request(
+  request: Omit<AgentApplyV2RequestEnvelope, 'signature'>,
+  protocolKey: string | Uint8Array
+): AgentApplyV2RequestEnvelope {
+  const value = { ...request } as Record<string, unknown>;
+  return AgentApplyV2RequestSchema.parse({
+    ...value,
+    signature: signatureFor(bytes(protocolKey), value)
+  });
 }
 
 function groupId(name: string): number | undefined {
@@ -316,7 +333,93 @@ export function createAuthenticatedServer(
       protocolFailure(socket);
     };
 
-    const dispatch = async (value: unknown): Promise<AgentResponseEnvelope> => {
+    const dispatchV2 = async (
+      request: AgentApplyV2RequestEnvelope
+    ): Promise<AgentApplyV2ResponseEnvelope> => {
+      const current = now();
+      const issuedAt = Date.parse(request.issuedAt);
+      const expiresAt = Date.parse(request.expiresAt);
+      if (
+        !Number.isFinite(issuedAt) ||
+        !Number.isFinite(expiresAt) ||
+        issuedAt > current.getTime() + clockSkewMs ||
+        issuedAt < current.getTime() - requestTtlMs - clockSkewMs ||
+        expiresAt <= issuedAt ||
+        expiresAt < current.getTime() ||
+        expiresAt > current.getTime() + requestTtlMs + clockSkewMs ||
+        request.hmacKeyId !== options.protocolKeyId
+      ) {
+        throw new ProtocolServerError('AGENT_PROTOCOL_REJECTED');
+      }
+      const supplied = /^hmac-sha256:v1:([a-f0-9]{64})$/u.exec(request.signature)?.[1];
+      if (!supplied) throw new ProtocolServerError('AGENT_PROTOCOL_REJECTED');
+      const expected = Buffer.from(signatureFor(protocolKey, request), 'utf8');
+      const actual = Buffer.from(request.signature, 'utf8');
+      if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+        throw new ProtocolServerError('AGENT_PROTOCOL_REJECTED');
+      }
+      for (const [requestId, expiry] of replayedRequests) {
+        if (expiry <= current.getTime()) replayedRequests.delete(requestId);
+      }
+      if (replayedRequests.has(request.requestId)) {
+        throw new ProtocolServerError('AGENT_PROTOCOL_REJECTED');
+      }
+      if (replayedRequests.size >= 2_048) {
+        const oldest = replayedRequests.keys().next().value;
+        if (oldest) replayedRequests.delete(oldest);
+      }
+      replayedRequests.set(request.requestId, expiresAt);
+      const responseIssuedAt = current.toISOString();
+      const responseExpiresAt = new Date(current.getTime() + requestTtlMs).toISOString();
+      try {
+        const handler = options.changeHandlers?.applyV2;
+        if (!handler) throw new ProtocolServerError('AGENT_PROTOCOL_REJECTED');
+        const body = ChangeApplyStartedResponseSchema.parse(await handler(request.body));
+        const unsigned = {
+          version: 2 as const,
+          requestId: request.requestId,
+          issuedAt: responseIssuedAt,
+          expiresAt: responseExpiresAt,
+          operation: request.operation,
+          ok: true as const,
+          body,
+          hmacKeyId: options.protocolKeyId
+        };
+        return AgentApplyV2ResponseSchema.parse({
+          ...unsigned,
+          signature: signatureFor(protocolKey, unsigned)
+        });
+      } catch (error) {
+        captureOpsException(error, {
+          code: 'UNHANDLED_OPS_EXCEPTION',
+          source: 'job',
+          status: 500
+        });
+        const unsigned = {
+          version: 2 as const,
+          requestId: request.requestId,
+          issuedAt: responseIssuedAt,
+          expiresAt: responseExpiresAt,
+          operation: request.operation,
+          ok: false as const,
+          error: {
+            code: protocolErrorCode(request.operation, error),
+            safeMessage: 'Config Agent operation failed'
+          },
+          hmacKeyId: options.protocolKeyId
+        };
+        return AgentApplyV2ResponseSchema.parse({
+          ...unsigned,
+          signature: signatureFor(protocolKey, unsigned)
+        });
+      }
+    };
+
+    const dispatch = async (
+      value: unknown
+    ): Promise<AgentResponseEnvelope | AgentApplyV2ResponseEnvelope> => {
+      const parsedV2 = AgentApplyV2RequestSchema.safeParse(value);
+      if (parsedV2.success) return dispatchV2(parsedV2.data);
       const parsed = AgentRequestSchema.safeParse(value);
       if (!parsed.success) throw new ProtocolServerError('AGENT_PROTOCOL_REJECTED');
       const request = parsed.data;
@@ -368,10 +471,11 @@ export function createAuthenticatedServer(
           ['change.status', options.changeHandlers?.status],
           ['application.clearApplyBlock', options.changeHandlers?.clearApplyBlock]
         ] as const;
-        const supportedOperations = [
+        const supportedOperations = [...new Set([
           'inventory.read',
-          ...mutationOperations.filter(([, handler]) => handler).map(([operation]) => operation)
-        ];
+          ...mutationOperations.filter(([, handler]) => handler).map(([operation]) => operation),
+          ...(options.changeHandlers?.applyV2 ? ['change.apply'] : [])
+        ])];
         const body = AgentCapabilitiesResponseSchema.parse({
           protocolVersion: 1,
           readOnly: mutationOperations.every(([, handler]) => !handler),

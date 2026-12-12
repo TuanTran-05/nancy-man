@@ -75,7 +75,7 @@ export type ReservationRow = {
 };
 
 export interface ReservationStore {
-  insert(kind: ReservationKind, owner: string): Promise<{ id: string }>;
+  insert(kind: ReservationKind, owner: string): Promise<{ id: string; created?: boolean }>;
   remove(id: string): Promise<void>;
   finish(id: string, reason: FinishReason): Promise<boolean>;
   reconcile(id: string, reason: FinishReason): Promise<boolean>;
@@ -140,12 +140,12 @@ export function createWriteAdmission(input: {
 
   async function reservePrivileged(kind: ReservationKind, owner: string) {
     if (await liveFrozen(readGate)) throw new FreezeError(); // (1) uncached read
-    const { id } = await store.insert(kind, owner); // (2) committed insert
+    const { id, created } = await store.insert(kind, owner); // (2) committed insert
     try {
       await input.hooks?.afterInsert?.();
       if (await liveFrozen(readGate)) throw new FreezeError(); // (3) uncached re-read
     } catch (error) {
-      await store.remove(id).catch(() => undefined);
+      if (created !== false) await store.remove(id).catch(() => undefined);
       throw error;
     }
     return { id, release: async () => void (await store.finish(id, 'completed')) };
@@ -214,6 +214,26 @@ export async function recoverOwnedStaleReservations(
   for (const row of await store.listActive(input.staleMs)) {
     if (!row.stale || row.kind !== 'workflow' || !row.owner.startsWith(input.ownerPrefix)) continue;
     if (await store.finish(row.id, 'owner_restarted')) closed += 1;
+  }
+  return closed;
+}
+
+/**
+ * A Platform config reservation without a run reference never reached the Agent: OM-33 commits
+ * the operation and subject_ref together before its first IPC write. Close only stale, unambiguous
+ * rows from that exact owner namespace; linked or ambiguous runs remain fenced for reconciliation.
+ */
+export async function recoverUnclaimedPlatformConfigReservations(
+  store: ReservationStore,
+  input: { staleMs: number }
+): Promise<number> {
+  let closed = 0;
+  for (const row of await store.listActive(input.staleMs)) {
+    if (
+      !row.stale || row.kind !== 'config_apply' ||
+      !row.owner.startsWith('platform:config-apply:') || row.subjectRef !== null || row.ambiguousAt
+    ) continue;
+    if (await store.finish(row.id, 'dispatch_failed')) closed += 1;
   }
   return closed;
 }

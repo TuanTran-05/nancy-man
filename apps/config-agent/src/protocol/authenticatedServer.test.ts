@@ -2,9 +2,10 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import {
+  AgentApplyV2ResponseSchema,
   AgentResponseSchema,
   encodeFrame,
   type AgentRequestEnvelope
@@ -12,6 +13,7 @@ import {
 import { createFingerprintKey } from '../inventory/fingerprint.js';
 import {
   createAuthenticatedServer,
+  signAgentApplyV2Request,
   signAgentRequest,
   type AuthenticatedServer
 } from './authenticatedServer.js';
@@ -99,6 +101,61 @@ async function exchange(socketPath: string, value: unknown): Promise<Buffer> {
 }
 
 describe('authenticated Config Agent server', () => {
+  test('accepts one signed v2 apply carrying the stable operation, run, digest and real actor', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'edutrack-config-agent-v2-'));
+    const socketPath = join(root, 'agent.sock');
+    const applyV2 = vi.fn(async () => ({
+      changeId: '2a08f167-38ae-4750-80ca-a9798a87d79f',
+      runId: '8a08f167-38ae-4750-80ca-a9798a87d79f',
+      state: 'APPLYING' as const
+    }));
+    const server = createAuthenticatedServer({
+      socketPath,
+      socketGroupId: typeof process.getgid === 'function' ? process.getgid() : undefined,
+      protocolKey: 'protocol-secret',
+      protocolKeyId: 'config-agent-protocol-v1',
+      fingerprintKey: createFingerprintKey('fingerprint-secret', 'v1'),
+      loaded,
+      now: () => new Date('2026-08-31T13:10:05.000Z'),
+      inventoryService: { read: async () => ({
+        catalogVersion: '2026-08-31', manifestVersion: '2026-08-31',
+        generatedAt: '2026-08-31T13:10:05.000Z', items: []
+      }) },
+      changeHandlers: { applyV2 }
+    });
+    await server.start();
+    try {
+      const requestV2 = signAgentApplyV2Request({
+        version: 2,
+        requestId: 'REQ_20260831_V2',
+        issuedAt: '2026-08-31T13:10:00.000Z',
+        expiresAt: '2026-08-31T13:10:30.000Z',
+        actor,
+        operation: 'change.apply',
+        body: {
+          changeId: '2a08f167-38ae-4750-80ca-a9798a87d79f',
+          operationId: '7a08f167-38ae-4750-80ca-a9798a87d79f',
+          runId: '8a08f167-38ae-4750-80ca-a9798a87d79f',
+          expectedDigest: `hmac-sha256:v1:${'a'.repeat(64)}`,
+          actor: { kind: 'platform_staff', authUid: 'staff-7', sessionRef: 'b'.repeat(64) }
+        },
+        hmacKeyId: 'config-agent-protocol-v1'
+      }, 'protocol-secret');
+      const response = AgentApplyV2ResponseSchema.parse(
+        JSON.parse((await exchange(socketPath, requestV2)).subarray(4).toString('utf8'))
+      );
+      expect(response).toMatchObject({ version: 2, operation: 'change.apply', ok: true });
+      expect(applyV2).toHaveBeenCalledOnce();
+      expect(applyV2.mock.calls[0]?.[0]).toMatchObject({
+        operationId: '7a08f167-38ae-4750-80ca-a9798a87d79f',
+        expectedDigest: `hmac-sha256:v1:${'a'.repeat(64)}`,
+        actor: { kind: 'platform_staff', authUid: 'staff-7' }
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
   test('serves capabilities and inventory over a mode-0660 Unix socket', async () => {
     const { server, socketPath } = await start();
     try {

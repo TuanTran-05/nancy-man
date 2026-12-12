@@ -33,6 +33,7 @@ const terminalChangeStates = new Set([
 ]);
 
 type Principal = { userId: string; sessionId: string; role: OpsRole };
+type LegacyConfigChangePrincipal = Extract<ConfigChangePrincipal, { userId: string }>;
 type StepUpGrant = {
   grantId: string;
   capability: 'variables_apply';
@@ -86,7 +87,7 @@ function actor(
   value: Principal,
   request: Request,
   hashClientIp: (ip: string) => string
-): ConfigChangePrincipal {
+): LegacyConfigChangePrincipal {
   const ip = request.ip || request.socket.remoteAddress || 'unknown';
   const userAgent = request.get('user-agent') ?? 'unknown';
   return {
@@ -154,7 +155,7 @@ export function createConfigChangeRouter(input: {
     response: Response,
     mutation = true,
     permission: 'variables:write' | 'variables:apply' = 'variables:write'
-  ): Promise<{ principal: Principal; actor: ConfigChangePrincipal } | null> {
+  ): Promise<{ principal: Principal; actor: LegacyConfigChangePrincipal } | null> {
     noStore(response);
     if (mutation && request.get('origin') !== allowedOrigin) {
       response.status(403).json({ code: 'ORIGIN_DENIED' });

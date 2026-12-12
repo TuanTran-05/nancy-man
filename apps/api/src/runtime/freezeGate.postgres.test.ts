@@ -24,9 +24,44 @@ const OWNER_ROLE = 'orch_om19b_owner';
 describe.skipIf(!adminUrl)('OM-19b reservations + admission (real PostgreSQL, >=2 connections)', () => {
   let admin: Client;
   let pool: Pool;
-  const query = async <T>(sql: string, parameters: readonly unknown[] = []) => ({
-    rows: (await pool.query(sql, [...parameters] as never[])).rows as T[]
-  });
+  let createdRetentionRole = false;
+  const ownerRoleApplied = new WeakSet<object>();
+  const setOwnerRole = async (client: { query: (sql: string) => Promise<unknown> }) => {
+    if (ownerRoleApplied.has(client)) return;
+    await client.query(`SET ROLE ${OWNER_ROLE}`);
+    ownerRoleApplied.add(client);
+  };
+  const query = async <T>(sql: string, parameters: readonly unknown[] = []) => {
+    const client = await pool.connect();
+    try {
+      await setOwnerRole(client);
+      return { rows: (await client.query(sql, [...parameters] as never[])).rows as T[] };
+    } finally {
+      client.release();
+    }
+  };
+  const transaction = async <T>(operation: (database: {
+    query: <R>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: R[] }>;
+  }) => Promise<T>): Promise<T> => {
+    const client = await pool.connect();
+    await setOwnerRole(client);
+    await client.query('BEGIN');
+    const database = {
+      query: async <R>(sql: string, parameters: readonly unknown[] = []) => ({
+        rows: (await client.query(sql, [...parameters] as never[])).rows as R[]
+      })
+    };
+    try {
+      const result = await operation(database);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  };
 
   beforeAll(async () => {
     admin = new Client({ connectionString: adminUrl });
@@ -35,19 +70,34 @@ describe.skipIf(!adminUrl)('OM-19b reservations + admission (real PostgreSQL, >=
     const role = await admin.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [OWNER_ROLE]);
     if (role.rowCount === 0) await admin.query(`CREATE ROLE ${OWNER_ROLE} NOSUPERUSER NOLOGIN`);
     await admin.query(`GRANT ${OWNER_ROLE} TO deploy`).catch(() => undefined);
+    const retentionRole = await admin.query('SELECT 1 FROM pg_roles WHERE rolname = $1', ['ops_retention_job']);
+    if (retentionRole.rowCount === 0) {
+      await admin.query('CREATE ROLE ops_retention_job NOSUPERUSER NOLOGIN');
+      createdRetentionRole = true;
+    }
     await admin.query(`CREATE DATABASE ${databaseName} OWNER ${OWNER_ROLE}`);
     const url = new URL(adminUrl!);
     url.pathname = `/${databaseName}`;
     pool = new Pool({ connectionString: url.toString(), max: 8 });
-    pool.on('connect', (client) => void client.query(`SET ROLE ${OWNER_ROLE}`)); // non-superuser on every connection
     const sup = await query<{ rolsuper: boolean }>('SELECT rolsuper FROM pg_roles WHERE rolname = current_user');
     expect(sup.rows[0]!.rolsuper).toBe(false);
-    await migrateOpsDatabase({ query });
+    const migrationClient = await pool.connect();
+    try {
+      await setOwnerRole(migrationClient);
+      await migrateOpsDatabase({
+        query: async <T>(sql: string, parameters: readonly unknown[] = []) => ({
+          rows: (await migrationClient.query(sql, [...parameters] as never[])).rows as T[]
+        })
+      });
+    } finally {
+      migrationClient.release();
+    }
   }, 120_000);
 
   afterAll(async () => {
     await pool?.end();
     await admin?.query(`DROP DATABASE IF EXISTS ${databaseName}`);
+    if (createdRetentionRole) await admin?.query('DROP ROLE IF EXISTS ops_retention_job');
     await admin?.end();
   });
 
@@ -67,7 +117,7 @@ describe.skipIf(!adminUrl)('OM-19b reservations + admission (real PostgreSQL, >=
   });
 
   it('store: insert/count/ambiguous/stale/finish/remove behave as the in-memory contract', async () => {
-    const store = createPostgresReservationStore({ query });
+    const store = createPostgresReservationStore({ query, transaction });
     const before = await store.countActive();
     const a = await store.insert('workflow', 'legacy:a');
     const b = await store.insert('config_apply', 'legacy:b');
@@ -94,6 +144,62 @@ describe.skipIf(!adminUrl)('OM-19b reservations + admission (real PostgreSQL, >=
     expect(await check({ ...base, id: randomUUID(), kind: 'workflow', subjectRef: randomUUID() })).toBe(false);
     const store = createPostgresReservationStore({ query });
     expect(await reconcileTerminalRuns(store, check)).toBe(0);
+  });
+
+  it('keeps concurrent unclaimed owners separate and reuses the durable run reservation', async () => {
+    const backendPids: number[] = [];
+    let arrivals = 0;
+    let releaseBarrier!: () => void;
+    const bothStarted = new Promise<void>((resolve) => { releaseBarrier = resolve; });
+    const concurrentTransaction = async <T>(operation: (database: {
+      query: <R>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: R[] }>;
+    }) => Promise<T>): Promise<T> => {
+      const client = await pool.connect();
+      await setOwnerRole(client);
+      await client.query('BEGIN');
+      const pid = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      backendPids.push(pid.rows[0]!.pid);
+      arrivals += 1;
+      if (arrivals === 2) releaseBarrier();
+      await bothStarted;
+      const database = {
+        query: async <R>(sql: string, parameters: readonly unknown[] = []) => ({
+          rows: (await client.query(sql, [...parameters] as never[])).rows as R[]
+        })
+      };
+      try {
+        const result = await operation(database);
+        await client.query('COMMIT');
+        return result;
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+    };
+    const store = createPostgresReservationStore({ query, transaction: concurrentTransaction });
+    const owner = `platform:config-apply:${randomUUID()}`;
+
+    const results = await Promise.all([
+      store.insert('config_apply', owner),
+      store.insert('config_apply', owner)
+    ]);
+
+    expect(new Set(backendPids).size).toBe(2);
+    expect(results[0]!.id).not.toBe(results[1]!.id);
+    expect(results.every((result) => result.created === true)).toBe(true);
+    const open = await query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM ops_privileged_reservations
+        WHERE kind = 'config_apply' AND owner = $1 AND finished_at IS NULL`,
+      [owner]
+    );
+    expect(open.rows[0]?.count).toBe('2');
+    await store.setSubjectRef(results[0]!.id, randomUUID());
+    expect(await store.finish(results[1]!.id, 'dispatch_failed')).toBe(true);
+    const retry = await store.insert('config_apply', owner);
+    expect(retry).toEqual({ id: results[0]!.id, created: false });
+    expect(await store.finish(retry.id, 'completed')).toBe(true);
   });
 
   it('admission over real connections: after the flag is on and countActive() reaches 0, every admitted write has already finished', async () => {

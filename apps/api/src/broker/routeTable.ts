@@ -15,6 +15,7 @@ export type BrokerRouteEntry = {
 };
 
 const ID = '([A-Za-z0-9_-]{1,128})';
+const UUID = '([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})';
 
 function entry(
   method: BrokerRouteEntry['method'],
@@ -54,6 +55,16 @@ export const BROKER_ROUTES: ReadonlyArray<BrokerRouteEntry> = Object.freeze([
   { ...entry('POST', '^database/pii-reveal$', 'database/pii-reveal'), mutation: true, stream: false, fresh: true, grantHeader: true },
   { ...entry('DELETE', '^database/pii-reveal$', 'database/pii-reveal'), mutation: true, stream: false, fresh: true },
   { ...entry('POST', '^sql/read-preview$', 'sql/read-preview'), mutation: true, stream: false, fresh: true, grantHeader: true },
+  entry('GET', '^variables/catalog$', 'variables/catalog'),
+  { ...entry('GET', '^variables$', 'variables'), mutation: true, grantHeader: true },
+  entry('POST', '^config-changes$', 'config-changes'),
+  { ...entry('PUT', `^config-changes/${UUID}/items$`, 'config-changes/:changeId/items'), maxBodyBytes: 131_072 },
+  entry('POST', `^config-changes/${UUID}/validate$`, 'config-changes/:changeId/validate'),
+  entry('POST', `^config-changes/${UUID}/save$`, 'config-changes/:changeId/save'),
+  { ...entry('POST', `^config-changes/${UUID}/apply$`, 'config-changes/:changeId/apply'), grantHeader: true },
+  entry('GET', `^config-changes/${UUID}$`, 'config-changes/:changeId'),
+  { ...entry('GET', `^config-changes/${UUID}/events$`, 'config-changes/:changeId/events'), mutation: false, stream: true },
+  entry('DELETE', `^config-changes/${UUID}$`, 'config-changes/:changeId'),
   entry('GET', '^zalo/link$', 'zalo/link'),
   entry('POST', '^zalo/link-code$', 'zalo/link-code'),
   entry('DELETE', '^zalo/link$', 'zalo/link')

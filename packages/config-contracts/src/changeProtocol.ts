@@ -189,6 +189,29 @@ export const ChangeApplyRequestSchema = z
   .strict();
 export type ChangeApplyRequest = z.infer<typeof ChangeApplyRequestSchema>;
 
+/** Apply RPC authenticated by the broker's protocol key and admitted operation ID. */
+export const PlatformChangeApplyRequestSchema = z
+  .object({
+    changeId,
+    operationId: z.string().uuid(),
+    runId: z.string().uuid(),
+    expectedDigest: changeDigest,
+    actor: z.discriminatedUnion('kind', [
+      z.object({
+        kind: z.literal('platform_staff'),
+        authUid: z.string().min(1).max(256),
+        sessionRef: z.string().regex(/^[a-f0-9]{64}$/u)
+      }).strict(),
+      z.object({
+        kind: z.literal('ops_user'),
+        userId: z.string().uuid(),
+        sessionId: z.string().uuid()
+      }).strict()
+    ])
+  })
+  .strict();
+export type PlatformChangeApplyRequest = z.infer<typeof PlatformChangeApplyRequestSchema>;
+
 export const ChangeCancelRequestSchema = z.object({ changeId, eventId }).strict();
 export type ChangeCancelRequest = z.infer<typeof ChangeCancelRequestSchema>;
 export const ChangeStatusRequestSchema = z

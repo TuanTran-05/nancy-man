@@ -45,20 +45,23 @@ describe('BROKER_ROUTES', () => {
 
   it('the fixture is the byte-identical copy Platform pins (sha256)', () => {
     expect(createHash('sha256').update(readFileSync(FIXTURE_PATH)).digest('hex')).toBe(
-      '55cf3d85a64b9674906dc9ea600d94dc332fd7baf6c566d1aef32f70047efbb3'
+      '8198b539c0b0670fbebb03a56fdc36cf2f2e27defeb4facd2ff75c61cd5eb7ab'
     );
   });
 
   it('marks every GET as read and allows explicit read-only POST routes', () => {
     for (const entry of BROKER_ROUTES) {
-      if (entry.method === 'GET') expect(entry.mutation, entry.suffix).toBe(false);
-      if (entry.mutation) expect(entry.method, entry.suffix).not.toBe('GET');
+      if (entry.method === 'GET' && entry.suffix !== 'variables') expect(entry.mutation, entry.suffix).toBe(false);
+      if (entry.mutation && entry.method === 'GET') expect(entry.suffix).toBe('variables');
     }
     expect(BROKER_ROUTES.find((entry) => entry.suffix === 'logs/query')?.mutation).toBe(false);
     expect(BROKER_ROUTES.filter((entry) => entry.grantHeader).map((entry) => entry.suffix)).toEqual([
       'database/pii-reveal',
-      'sql/read-preview'
+      'sql/read-preview',
+      'variables',
+      'config-changes/:changeId/apply'
     ]);
+    expect(BROKER_ROUTES.find((entry) => entry.suffix === 'variables')?.mutation).toBe(true);
   });
 
   it('matches by method and path, reports a method mismatch, refuses the rest', () => {

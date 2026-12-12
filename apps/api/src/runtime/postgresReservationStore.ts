@@ -6,8 +6,11 @@ import {
   type ReservationStore
 } from './freezeGate.js';
 
-type QueryDatabase = {
+type QueryExecutor = {
   query: <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
+};
+type QueryDatabase = QueryExecutor & {
+  transaction?: <T>(operation: (database: QueryExecutor) => Promise<T>) => Promise<T>;
 };
 
 type Row = {
@@ -27,7 +30,7 @@ const COLUMNS = `id, kind, owner, subject_ref AS "subjectRef", started_at AS "st
   heartbeat_at AS "heartbeatAt", finished_at AS "finishedAt", finished_reason AS "finishedReason",
   ambiguous_at AS "ambiguousAt"`;
 
-/** ReservationStore over `ops_privileged_reservations` (migration 0029). Each call auto-commits. */
+/** ReservationStore over `ops_privileged_reservations` (migration 0029). */
 export function createPostgresReservationStore(database: QueryDatabase): ReservationStore {
   const finish = async (id: string, reason: FinishReason): Promise<boolean> => {
     const { rows } = await database.query<{ id: string }>(
@@ -42,11 +45,39 @@ export function createPostgresReservationStore(database: QueryDatabase): Reserva
   return {
     async insert(kind, owner) {
       const id = newReservationId();
-      await database.query(
-        `INSERT INTO ops_privileged_reservations (id, kind, owner) VALUES ($1, $2, $3)`,
-        [id, kind, owner]
-      );
-      return { id };
+      if (kind !== 'config_apply') {
+        await database.query(
+          `INSERT INTO ops_privileged_reservations (id, kind, owner) VALUES ($1, $2, $3)`,
+          [id, kind, owner]
+        );
+        return { id, created: true };
+      }
+      if (!database.transaction) throw new Error('CONFIG_APPLY_RESERVATION_TRANSACTION_REQUIRED');
+      return database.transaction(async (tx) => {
+        await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [owner]);
+        const { rows: existing } = await tx.query<{ id: string }>(
+          `SELECT id FROM ops_privileged_reservations
+            WHERE kind = 'config_apply' AND owner = $1 AND finished_at IS NULL
+              AND subject_ref IS NOT NULL
+            ORDER BY started_at DESC LIMIT 2 FOR UPDATE`,
+          [owner]
+        );
+        if (existing.length > 1) throw new Error('CONFIG_APPLY_RESERVATION_DUPLICATE');
+        if (existing[0]) {
+          await tx.query(
+            `UPDATE ops_privileged_reservations SET heartbeat_at = now() WHERE id = $1`,
+            [existing[0].id]
+          );
+          return { id: existing[0].id, created: false };
+        }
+        const inserted = await tx.query<{ id: string }>(
+          `INSERT INTO ops_privileged_reservations (id, kind, owner)
+           VALUES ($1, 'config_apply', $2) RETURNING id`,
+          [id, owner]
+        );
+        if (!inserted.rows[0]) throw new Error('CONFIG_APPLY_RESERVATION_INSERT_FAILED');
+        return { id: inserted.rows[0].id, created: true };
+      });
     },
     async remove(id) {
       await database.query(

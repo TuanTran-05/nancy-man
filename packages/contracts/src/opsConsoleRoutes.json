@@ -165,6 +165,71 @@
   },
   {
     "method": "GET",
+    "pattern": "^variables/catalog$",
+    "suffix": "variables/catalog",
+    "mutation": false
+  },
+  {
+    "method": "GET",
+    "pattern": "^variables$",
+    "suffix": "variables",
+    "mutation": true,
+    "grantHeader": true
+  },
+  {
+    "method": "POST",
+    "pattern": "^config-changes$",
+    "suffix": "config-changes",
+    "mutation": true
+  },
+  {
+    "method": "PUT",
+    "pattern": "^config-changes/([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/items$",
+    "suffix": "config-changes/:changeId/items",
+    "mutation": true,
+    "maxBodyBytes": 131072
+  },
+  {
+    "method": "POST",
+    "pattern": "^config-changes/([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/validate$",
+    "suffix": "config-changes/:changeId/validate",
+    "mutation": true
+  },
+  {
+    "method": "POST",
+    "pattern": "^config-changes/([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/save$",
+    "suffix": "config-changes/:changeId/save",
+    "mutation": true
+  },
+  {
+    "method": "POST",
+    "pattern": "^config-changes/([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/apply$",
+    "suffix": "config-changes/:changeId/apply",
+    "mutation": true,
+    "grantHeader": true
+  },
+  {
+    "method": "GET",
+    "pattern": "^config-changes/([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$",
+    "suffix": "config-changes/:changeId",
+    "mutation": false
+  },
+  {
+    "method": "GET",
+    "pattern": "^config-changes/([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/events$",
+    "suffix": "config-changes/:changeId/events",
+    "mutation": false,
+    "maxBodyBytes": 65536,
+    "stream": true
+  },
+  {
+    "method": "DELETE",
+    "pattern": "^config-changes/([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$",
+    "suffix": "config-changes/:changeId",
+    "mutation": true
+  },
+  {
+    "method": "GET",
     "pattern": "^zalo/link$",
     "suffix": "zalo/link",
     "mutation": false

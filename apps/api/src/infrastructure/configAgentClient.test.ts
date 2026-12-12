@@ -126,6 +126,47 @@ function responseFor(
 }
 
 describe('ConfigAgentClient', () => {
+  it('sends the Platform apply identity over protocol v2 and verifies its acknowledgement', async () => {
+    const expectedBody = {
+      changeId: '2a08f167-38ae-4750-80ca-a9798a87d79f',
+      runId: '8a08f167-38ae-4750-80ca-a9798a87d79f',
+      state: 'APPLYING'
+    };
+    await withSocket(
+      (request, socket) => {
+        expect(request.version).toBe(2);
+        expect(request.operation).toBe('change.apply');
+        expect(request.body).toMatchObject({
+          operationId: '7a08f167-38ae-4750-80ca-a9798a87d79f',
+          runId: '8a08f167-38ae-4750-80ca-a9798a87d79f',
+          expectedDigest: `hmac-sha256:v1:${'a'.repeat(64)}`,
+          actor: { kind: 'platform_staff', authUid: 'staff-33', sessionRef: 'b'.repeat(64) }
+        });
+        const response = {
+          version: 2 as const,
+          requestId: request.requestId,
+          issuedAt: '2026-08-31T13:10:01.000Z',
+          expiresAt: '2026-08-31T13:10:31.000Z',
+          operation: 'change.apply',
+          ok: true as const,
+          body: expectedBody,
+          hmacKeyId: 'config-agent-2026-08-31'
+        };
+        socket.end(encodeFrame({ ...response, signature: signAgentEnvelope(response, 'agent-protocol-secret') }));
+      },
+      async (socketPath) => {
+        const client = new ConfigAgentClient(options(socketPath));
+        await expect(client.applyPlatformChange({
+          operationId: '7a08f167-38ae-4750-80ca-a9798a87d79f',
+          runId: '8a08f167-38ae-4750-80ca-a9798a87d79f',
+          changeId: '2a08f167-38ae-4750-80ca-a9798a87d79f',
+          expectedDigest: `hmac-sha256:v1:${'a'.repeat(64)}`,
+          actor: { kind: 'platform_staff', authUid: 'staff-33', sessionRef: 'b'.repeat(64) }
+        })).resolves.toEqual(expectedBody);
+      }
+    );
+  });
+
   it('signs framed inventory requests and validates the correlated HMAC response', async () => {
     await withSocket(
       (request, socket) => {

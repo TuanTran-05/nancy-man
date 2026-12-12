@@ -440,6 +440,7 @@ export async function startOpsApi(
           },
           platformGrants: runtime.platformGrants,
           ...(runtime.platformDatabase ? { platformDatabase: runtime.platformDatabase } : {}),
+          platformVariables: runtime.platformVariables,
           ...(freeze ? { admission: freeze.admission } : {})
         })
       : undefined;

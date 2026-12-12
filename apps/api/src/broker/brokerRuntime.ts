@@ -12,6 +12,7 @@ import { PostgresRealtimeBrowserMetricsRepository } from '../modules/monitoring/
 import { createRealtimeBrowserMetricsService } from '../modules/monitoring/realtimeBrowserMetrics.js';
 import type { PlatformGrantService } from '../modules/auth/platformGrantService.js';
 import type { PlatformDatabaseRouteDependencies } from '../modules/database/platformDatabaseRoutes.js';
+import type { BrokerPlatformVariables } from './brokerDependencies.js';
 import type { WriteAdmission } from '../runtime/freezeGate.js';
 import type { TransactionalQueryDatabase } from '../runtime/poolDatabase.js';
 import { createBrokerApi } from './brokerApp.js';
@@ -48,6 +49,8 @@ export function createBrokerRuntime(input: {
   /** Server-side factor/grant service shared by direct TOTP and later broker operations. */
   platformGrants?: PlatformGrantService;
   platformDatabase?: Omit<PlatformDatabaseRouteDependencies, 'flags' | 'admission' | 'identities'>;
+  /** OM-33 Platform variables/config service; it fails closed until audited adapters are available. */
+  platformVariables?: BrokerPlatformVariables;
   /** Platform database DSN for role ops_broker_verifier; omitted only by tests that inject a pool. */
   verifierDatabaseUrl?: string;
   createVerifierPool?: (connectionString: string) => VerifierPool;
@@ -107,7 +110,8 @@ export function createBrokerRuntime(input: {
             ...(input.admission ? { admission: input.admission } : {})
           }
         }
-      : {})
+      : {}),
+    ...(input.platformVariables ? { platformVariables: input.platformVariables } : {})
   });
   let closing: Promise<void> | undefined;
   return {

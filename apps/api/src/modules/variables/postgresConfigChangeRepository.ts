@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import type { ParameterizedDatabase } from '../../../../../packages/db/src/repositories/opsUsers.js';
 import type {
@@ -8,6 +8,8 @@ import type {
   OpsConfigChangeStrategy,
   OpsConfigImpactPlan
 } from '../../../../../packages/db/src/schema/auth.js';
+import type { OpsTransaction } from '../audit/privilegedOperationService.js';
+import type { OpsPrincipalRef } from '../../../../../packages/contracts/src/opsPrincipal.js';
 import {
   createTransitionId,
   transitionChange,
@@ -66,8 +68,9 @@ export type ImpactPlan = OpsConfigImpactPlan;
 export type ConfigChangeCreateInput = {
   id: string;
   supersedesChangeId?: string;
-  actorUserId: string;
-  actorSessionId: string;
+  actorUserId?: string;
+  actorSessionId?: string;
+  actor?: OpsPrincipalRef;
   applicationId: string;
   reason: string;
   changeDigest?: ConfigDigest;
@@ -93,8 +96,9 @@ export type ConfigChangeItem = {
 export type ConfigChangeRecord = {
   id: string;
   supersedesChangeId: string | null;
-  actorUserId: string;
-  actorSessionId: string;
+  actorUserId: string | null;
+  actorSessionId: string | null;
+  actor: OpsPrincipalRef;
   applicationId: string;
   state: ChangeState;
   reason: string;
@@ -125,8 +129,9 @@ export type ConfigChangeTransitionInput = ConfigChangeTransitionMetadata & {
   transitionId: string;
   eventId: string;
   runId: string;
-  actorUserId: string;
-  actorSessionId: string;
+  actorUserId?: string;
+  actorSessionId?: string;
+  actor?: OpsPrincipalRef;
   expectedVersion: number;
   to: ChangeState;
 };
@@ -141,6 +146,14 @@ export type ConfigChangeTransitionResult = {
   eventId: string;
   idempotent: boolean;
 };
+
+export type ConfigApplyRunRecord = Readonly<{
+  changeId: string;
+  operationId: string;
+  runId: string;
+  changeDigest: string;
+  reservationId: string;
+}>;
 
 export type ConfigApplicationBlock = {
   applicationId: string;
@@ -300,6 +313,7 @@ function validateCreateInput(input: ConfigChangeCreateInput): void {
       'supersedesChangeId',
       'actorUserId',
       'actorSessionId',
+      'actor',
       'applicationId',
       'reason',
       'changeDigest',
@@ -313,8 +327,7 @@ function validateCreateInput(input: ConfigChangeCreateInput): void {
     'CONFIG_CHANGE_METADATA_INVALID'
   );
   assertUuid(input.id, 'CONFIG_CHANGE_ID_INVALID');
-  assertUuid(input.actorUserId, 'CONFIG_ACTOR_INVALID');
-  assertUuid(input.actorSessionId, 'CONFIG_SESSION_INVALID');
+  actorColumns(input.actor, input.actorUserId, input.actorSessionId);
   assertIdentifier(input.applicationId, 'CONFIG_APPLICATION_INVALID');
   if (input.supersedesChangeId)
     assertUuid(input.supersedesChangeId, 'CONFIG_SUPERSEDES_ID_INVALID');
@@ -334,6 +347,51 @@ function validateCreateInput(input: ConfigChangeCreateInput): void {
   if (input.impactPlan.applicationId !== input.applicationId) {
     throw new ConfigMetadataError('CONFIG_IMPACT_APPLICATION_MISMATCH');
   }
+}
+
+function actorColumns(
+  actor: OpsPrincipalRef | undefined,
+  actorUserId?: string,
+  actorSessionId?: string
+): {
+  actorUserId: string | null;
+  actorSessionId: string | null;
+  actorKind: 'ops_user' | 'platform_staff';
+  actorPlatformUid: string | null;
+  actorSessionRef: string | null;
+  actorKey: string;
+} {
+  if (actor?.kind === 'platform_staff') {
+    const hasControlCharacters = [...actor.authUid].some((character) => {
+      const codePoint = character.codePointAt(0) ?? 0;
+      return codePoint < 32 || codePoint === 127;
+    });
+    if (
+      !actor.authUid || actor.authUid.length > 256 || hasControlCharacters ||
+      !/^[a-f0-9]{64}$/u.test(actor.sessionRef)
+    ) throw new ConfigMetadataError('CONFIG_ACTOR_INVALID');
+    return {
+      actorUserId: null,
+      actorSessionId: null,
+      actorKind: 'platform_staff',
+      actorPlatformUid: actor.authUid,
+      actorSessionRef: actor.sessionRef,
+      actorKey: `platform_staff:${actor.authUid}`
+    };
+  }
+  const userId = actor?.kind === 'ops_user' ? actor.userId : actorUserId;
+  const sessionId = actor?.kind === 'ops_user' ? actor.sessionId : actorSessionId;
+  if (!userId || !sessionId) throw new ConfigMetadataError('CONFIG_ACTOR_INVALID');
+  assertUuid(userId, 'CONFIG_ACTOR_INVALID');
+  assertUuid(sessionId, 'CONFIG_SESSION_INVALID');
+  return {
+    actorUserId: userId,
+    actorSessionId: sessionId,
+    actorKind: 'ops_user',
+    actorPlatformUid: null,
+    actorSessionRef: null,
+    actorKey: `ops_user:${userId}`
+  };
 }
 
 function validateItem(input: ConfigChangeItem): void {
@@ -390,11 +448,24 @@ function mapChange(row: ConfigChangeRow): ConfigChangeRecord {
   if (!Number.isSafeInteger(version) || version < 0) {
     throw new ConfigMetadataError('CONFIG_VERSION_INVALID');
   }
+  const actorKind = row.actorKind ?? 'ops_user';
+  const actor: OpsPrincipalRef = actorKind === 'platform_staff'
+    ? {
+        kind: 'platform_staff',
+        authUid: row.actorPlatformUid ?? '',
+        sessionRef: row.actorSessionRef ?? ''
+      }
+    : {
+        kind: 'ops_user',
+        userId: row.actorUserId ?? '',
+        sessionId: row.actorSessionId ?? ''
+      };
   return {
     id: row.id,
     supersedesChangeId: row.supersedesChangeId,
     actorUserId: row.actorUserId,
     actorSessionId: row.actorSessionId,
+    actor,
     applicationId: row.applicationId,
     state,
     reason: row.reason,
@@ -414,8 +485,11 @@ function mapChange(row: ConfigChangeRow): ConfigChangeRecord {
 type ConfigChangeRow = {
   id: string;
   supersedesChangeId: string | null;
-  actorUserId: string;
-  actorSessionId: string;
+  actorUserId: string | null;
+  actorSessionId: string | null;
+  actorKind?: 'ops_user' | 'platform_staff';
+  actorPlatformUid?: string | null;
+  actorSessionRef?: string | null;
   applicationId: string;
   state: string;
   reason: string;
@@ -445,8 +519,192 @@ export class PostgresConfigChangeRepository {
     return this.database.transaction(operation);
   }
 
+  async findConfigRunByChange(
+    tx: OpsTransaction,
+    changeId: string
+  ): Promise<ConfigApplyRunRecord | null> {
+    assertUuid(changeId, 'CONFIG_CHANGE_ID_INVALID');
+    const { rows } = await tx.query<ConfigApplyRunRecord>(
+      `SELECT c.id AS "changeId", o.operation_id AS "operationId", o.run_id AS "runId",
+              c.change_digest AS "changeDigest", reservation.id AS "reservationId"
+         FROM ops_config_changes c
+         JOIN ops_privileged_operations o
+           ON o.action = 'variables_apply' AND o.safe_target = c.id::text
+         JOIN ops_privileged_reservations reservation
+           ON reservation.kind = 'config_apply'
+          AND reservation.owner = 'platform:config-apply:' || c.id::text
+          AND reservation.subject_ref = o.run_id
+        WHERE c.id = $1 AND o.run_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM ops_config_runs run
+             WHERE run.change_id = c.id AND run.run_id = o.run_id
+          )
+        ORDER BY o.admitted_at ASC LIMIT 1`,
+      [changeId]
+    );
+    return rows[0] ?? null;
+  }
+
+  async getChangeWithinTransaction(
+    tx: OpsTransaction,
+    changeId: string,
+    lock = false
+  ): Promise<ConfigChangeRecord | null> {
+    assertUuid(changeId, 'CONFIG_CHANGE_ID_INVALID');
+    const { rows } = await tx.query<ConfigChangeRow>(
+      `SELECT id, supersedes_change_id AS "supersedesChangeId", actor_user_id AS "actorUserId",
+              actor_session_id AS "actorSessionId", actor_kind AS "actorKind",
+              actor_platform_uid AS "actorPlatformUid", actor_session_ref AS "actorSessionRef",
+              application_id AS "applicationId", state, reason, change_digest AS "changeDigest",
+              catalog_version AS "catalogVersion", manifest_version AS "manifestVersion",
+              key_version AS "keyVersion", impact_plan AS "impactPlan",
+              agent_envelope_id AS "agentEnvelopeId", expires_at AS "expiresAt",
+              created_at AS "createdAt", updated_at AS "updatedAt", version
+         FROM ops_config_changes WHERE id = $1 ${lock ? 'FOR UPDATE' : ''}`,
+      [changeId]
+    );
+    return rows[0] ? mapChange(rows[0]) : null;
+  }
+
+  async reserveConfigRun(input: {
+    tx: OpsTransaction;
+    operationId: string;
+    runId: string;
+    changeId: string;
+    changeDigest: string;
+    reservationId: string;
+  }): Promise<'reserved' | 'existing'> {
+    assertUuid(input.operationId, 'CONFIG_OPERATION_ID_INVALID');
+    assertUuid(input.runId, 'CONFIG_RUN_ID_INVALID');
+    assertUuid(input.changeId, 'CONFIG_CHANGE_ID_INVALID');
+    assertUuid(input.reservationId, 'CONFIG_RESERVATION_ID_INVALID');
+    configDigest(input.changeDigest);
+    const subjectDigest = createHash('sha256')
+      .update(`ops-grant-subject-v1\nvariables_apply\n${input.changeId}\n${input.changeDigest}\npolicy=1`, 'utf8')
+      .digest('hex');
+    const { rows: operationRows } = await input.tx.query<{ operationId: string }>(
+      `SELECT operation_id AS "operationId"
+         FROM ops_privileged_operations
+        WHERE operation_id = $1 AND run_id = $2 AND action = 'variables_apply'
+          AND safe_target = $3 AND subject_digest = $4 AND state = 'requested'
+        FOR UPDATE`,
+      [input.operationId, input.runId, input.changeId, subjectDigest]
+    );
+    if (operationRows.length !== 1) {
+      throw new ConfigMetadataError('CONFIG_APPLY_OPERATION_CONFLICT');
+    }
+    const { rows: reservationRows } = await input.tx.query<{ id: string }>(
+      `UPDATE ops_privileged_reservations
+          SET subject_ref = $2, heartbeat_at = now()
+        WHERE id = $1 AND kind = 'config_apply' AND finished_at IS NULL
+          AND owner = $3
+          AND (subject_ref IS NULL OR subject_ref = $2)
+        RETURNING id`,
+      [input.reservationId, input.runId, `platform:config-apply:${input.changeId}`]
+    );
+    if (reservationRows.length !== 1) {
+      throw new ConfigMetadataError('CONFIG_APPLY_RESERVATION_UNAVAILABLE');
+    }
+    return 'reserved';
+  }
+
+  async finishUnclaimedConfigReservation(
+    tx: OpsTransaction,
+    reservationId: string,
+    changeId: string
+  ): Promise<void> {
+    assertUuid(reservationId, 'CONFIG_RESERVATION_ID_INVALID');
+    assertUuid(changeId, 'CONFIG_CHANGE_ID_INVALID');
+    const { rows } = await tx.query<{ id: string }>(
+      `UPDATE ops_privileged_reservations
+          SET finished_at = now(), finished_reason = 'dispatch_failed'
+        WHERE id = $1 AND kind = 'config_apply'
+          AND owner = $2 AND subject_ref IS NULL AND finished_at IS NULL
+        RETURNING id`,
+      [reservationId, `platform:config-apply:${changeId}`]
+    );
+    if (rows.length !== 1) throw new ConfigMetadataError('CONFIG_APPLY_RESERVATION_CONFLICT');
+  }
+
+  async startPlatformApplyWithinTransaction(input: {
+    tx: OpsTransaction;
+    changeId: string;
+    applicationId: string;
+    runId: string;
+    actor: OpsPrincipalRef;
+    expectedVersion: number;
+    transitionId: string;
+    eventId: string;
+  }): Promise<{ state: ChangeState; version: number }> {
+    assertUuid(input.changeId, 'CONFIG_CHANGE_ID_INVALID');
+    assertIdentifier(input.applicationId, 'CONFIG_APPLICATION_INVALID');
+    assertUuid(input.runId, 'CONFIG_RUN_ID_INVALID');
+    const transitionId = createTransitionId(input.transitionId);
+    const eventId = createTransitionId(input.eventId);
+    const actor = actorColumns(input.actor);
+    const current = await this.getChangeWithinTransaction(input.tx, input.changeId, true);
+    if (!current || current.applicationId !== input.applicationId) {
+      throw new ConfigMetadataError('CONFIG_CHANGE_NOT_FOUND');
+    }
+    if (
+      current.state !== 'SAVED' ||
+      current.version !== input.expectedVersion ||
+      current.actor.kind !== input.actor.kind ||
+      (input.actor.kind === 'platform_staff' &&
+        (current.actor.kind !== 'platform_staff' ||
+          current.actor.authUid !== input.actor.authUid ||
+          current.actor.sessionRef !== input.actor.sessionRef)) ||
+      (input.actor.kind === 'ops_user' &&
+        (current.actor.kind !== 'ops_user' ||
+          current.actor.userId !== input.actor.userId ||
+          current.actor.sessionId !== input.actor.sessionId))
+    ) {
+      throw new ConfigMetadataError('CONFIG_CHANGE_INVALID_STATE');
+    }
+    const { rows: blocked } = await input.tx.query<{ applicationId: string }>(
+      `SELECT application_id AS "applicationId" FROM ops_config_application_blocks
+       WHERE application_id = $1 AND cleared_at IS NULL FOR SHARE`,
+      [input.applicationId]
+    );
+    if (blocked[0]) throw new ConfigMetadataError('CONFIG_APPLICATION_BLOCKED');
+    const next = transitionChange({
+      snapshot: {
+        changeId: current.id,
+        applicationId: current.applicationId,
+        state: current.state,
+        version: current.version,
+        events: []
+      },
+      to: 'APPLYING',
+      expectedVersion: input.expectedVersion,
+      transitionId,
+      eventId,
+      actorUserId: actor.actorKey,
+      occurredAt: new Date().toISOString()
+    });
+    const updated = await input.tx.query<{ id: string }>(
+      `UPDATE ops_config_changes SET state = 'APPLYING', version = $3, updated_at = now()
+       WHERE id = $1 AND application_id = $2 AND state = 'SAVED' AND version = $4 RETURNING id`,
+      [input.changeId, input.applicationId, next.version, input.expectedVersion]
+    );
+    if (!updated.rows[0]) throw new ConfigMetadataError('CONFIG_VERSION_CONFLICT');
+    await input.tx.query(
+      `INSERT INTO ops_config_runs (
+         id, change_id, run_id, transition_id, event_id, sequence_number, from_state, state,
+         actor_user_id, actor_session_id, actor_kind, actor_platform_uid, actor_session_ref
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'SAVED', 'APPLYING', $7, $8, $9, $10, $11)`,
+      [
+        randomUUID(), input.changeId, input.runId, transitionId, eventId, next.version,
+        actor.actorUserId, actor.actorSessionId, actor.actorKind, actor.actorPlatformUid,
+        actor.actorSessionRef
+      ]
+    );
+    return { state: next.state, version: next.version };
+  }
+
   async createChange(input: ConfigChangeCreateInput): Promise<ConfigChangeRecord> {
     validateCreateInput(input);
+    const actor = actorColumns(input.actor, input.actorUserId, input.actorSessionId);
     return this.inTransaction(async (database) => {
       if (input.supersedesChangeId) {
         const { rows } = await database.query<Pick<ConfigChangeRow, 'applicationId' | 'state'>>(
@@ -464,12 +722,15 @@ export class PostgresConfigChangeRepository {
       }
       const { rows } = await database.query<ConfigChangeRow>(
         `INSERT INTO ops_config_changes (
-           id, supersedes_change_id, actor_user_id, actor_session_id, application_id,
+           id, supersedes_change_id, actor_user_id, actor_session_id, actor_kind,
+           actor_platform_uid, actor_session_ref, application_id,
            state, reason, change_digest, catalog_version, manifest_version, key_version,
            impact_plan, agent_envelope_id, expires_at
-         ) VALUES ($1, $2, $3, $4, $5, 'DRAFT', $6, $7, $8, $9, $10, $11::jsonb, $12, $13)
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'DRAFT', $9, $10, $11, $12, $13::jsonb, $14, $15)
          RETURNING id, supersedes_change_id AS "supersedesChangeId", actor_user_id AS "actorUserId",
-           actor_session_id AS "actorSessionId", application_id AS "applicationId", state, reason,
+           actor_session_id AS "actorSessionId", actor_kind AS "actorKind",
+           actor_platform_uid AS "actorPlatformUid", actor_session_ref AS "actorSessionRef",
+           application_id AS "applicationId", state, reason,
            change_digest AS "changeDigest", catalog_version AS "catalogVersion",
            manifest_version AS "manifestVersion", key_version AS "keyVersion", impact_plan AS "impactPlan",
            agent_envelope_id AS "agentEnvelopeId", expires_at AS "expiresAt", created_at AS "createdAt",
@@ -477,8 +738,11 @@ export class PostgresConfigChangeRepository {
         [
           input.id,
           optionalParameter(input.supersedesChangeId),
-          input.actorUserId,
-          input.actorSessionId,
+          actor.actorUserId,
+          actor.actorSessionId,
+          actor.actorKind,
+          actor.actorPlatformUid,
+          actor.actorSessionRef,
           input.applicationId,
           input.reason.trim(),
           optionalParameter(input.changeDigest),
@@ -499,7 +763,9 @@ export class PostgresConfigChangeRepository {
     assertUuid(changeId, 'CONFIG_CHANGE_ID_INVALID');
     const { rows } = await this.database.query<ConfigChangeRow>(
       `SELECT id, supersedes_change_id AS "supersedesChangeId", actor_user_id AS "actorUserId",
-         actor_session_id AS "actorSessionId", application_id AS "applicationId", state, reason,
+         actor_session_id AS "actorSessionId", actor_kind AS "actorKind",
+         actor_platform_uid AS "actorPlatformUid", actor_session_ref AS "actorSessionRef",
+         application_id AS "applicationId", state, reason,
          change_digest AS "changeDigest", catalog_version AS "catalogVersion",
          manifest_version AS "manifestVersion", key_version AS "keyVersion", impact_plan AS "impactPlan",
          agent_envelope_id AS "agentEnvelopeId", expires_at AS "expiresAt", created_at AS "createdAt",
@@ -513,6 +779,63 @@ export class PostgresConfigChangeRepository {
   /** Compatibility name used by the API service boundary. */
   async findById(changeId: string): Promise<ConfigChangeRecord | null> {
     return this.getChange(changeId);
+  }
+
+  async findApplyRunId(changeId: string): Promise<string | null> {
+    assertUuid(changeId, 'CONFIG_CHANGE_ID_INVALID');
+    const { rows } = await this.database.query<{ runId: string }>(
+      `SELECT o.run_id AS "runId"
+         FROM ops_privileged_operations o
+         JOIN ops_config_changes c ON c.id::text = o.safe_target
+        WHERE c.id = $1 AND o.action = 'variables_apply' AND o.run_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM ops_config_runs run
+             WHERE run.change_id = c.id AND run.run_id = o.run_id
+          )
+        ORDER BY o.admitted_at ASC LIMIT 1`,
+      [changeId]
+    );
+    return rows[0]?.runId ?? null;
+  }
+
+  async listPendingApplyOperations(limit = 100): Promise<Array<{
+    changeId: string;
+    operationId: string;
+    runId: string;
+    actor: OpsPrincipalRef;
+  }>> {
+    const { rows } = await this.database.query<{
+      changeId: string;
+      operationId: string;
+      runId: string;
+      actorKind: 'ops_user' | 'platform_staff';
+      actorUserId: string | null;
+      actorSessionId: string | null;
+      actorPlatformUid: string | null;
+      actorSessionRef: string | null;
+    }>(
+      `SELECT c.id AS "changeId", o.operation_id AS "operationId", o.run_id AS "runId",
+              c.actor_kind AS "actorKind", c.actor_user_id AS "actorUserId",
+              c.actor_session_id AS "actorSessionId", c.actor_platform_uid AS "actorPlatformUid",
+              c.actor_session_ref AS "actorSessionRef"
+         FROM ops_privileged_operations o
+         JOIN ops_config_changes c ON c.id::text = o.safe_target
+        WHERE o.action = 'variables_apply' AND o.state = 'requested' AND o.run_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM ops_config_runs run
+             WHERE run.change_id = c.id AND run.run_id = o.run_id
+          )
+        ORDER BY o.admitted_at ASC LIMIT $1`,
+      [Math.max(1, Math.min(500, Math.floor(limit)))]
+    );
+    return rows.map((row) => ({
+      changeId: row.changeId,
+      operationId: row.operationId,
+      runId: row.runId,
+      actor: row.actorKind === 'platform_staff'
+        ? { kind: 'platform_staff' as const, authUid: row.actorPlatformUid ?? '', sessionRef: row.actorSessionRef ?? '' }
+        : { kind: 'ops_user' as const, userId: row.actorUserId ?? '', sessionId: row.actorSessionId ?? '' }
+    }));
   }
 
   async updateValidation(input: {
@@ -594,14 +917,19 @@ export class PostgresConfigChangeRepository {
 
   async cancel(input: {
     changeId: string;
-    actorUserId: string;
-    actorSessionId: string;
+    actorUserId?: string;
+    actorSessionId?: string;
+    actor?: OpsPrincipalRef;
   }): Promise<void> {
+    const actor = actorColumns(input.actor, input.actorUserId, input.actorSessionId);
     const current = await this.getChange(input.changeId);
     if (
       !current ||
-      current.actorUserId !== input.actorUserId ||
-      current.actorSessionId !== input.actorSessionId
+      current.actor.kind !== actor.actorKind ||
+      (current.actor.kind === 'ops_user' &&
+        (current.actor.userId !== actor.actorUserId || current.actor.sessionId !== actor.actorSessionId)) ||
+      (current.actor.kind === 'platform_staff' &&
+        (current.actor.authUid !== actor.actorPlatformUid || current.actor.sessionRef !== actor.actorSessionRef))
     ) {
       throw new Error('CONFIG_CHANGE_NOT_FOUND');
     }
@@ -655,8 +983,7 @@ export class PostgresConfigChangeRepository {
     const transitionId = createTransitionId(input.transitionId);
     const eventId = createTransitionId(input.eventId);
     assertUuid(input.runId, 'CONFIG_RUN_ID_INVALID');
-    assertUuid(input.actorUserId, 'CONFIG_ACTOR_INVALID');
-    assertUuid(input.actorSessionId, 'CONFIG_SESSION_INVALID');
+    const actor = actorColumns(input.actor, input.actorUserId, input.actorSessionId);
     if (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 0) {
       throw new ConfigMetadataError('CONFIG_VERSION_INVALID');
     }
@@ -670,6 +997,7 @@ export class PostgresConfigChangeRepository {
         'runId',
         'actorUserId',
         'actorSessionId',
+        'actor',
         'expectedVersion',
         'to',
         'actionId',
@@ -701,7 +1029,9 @@ export class PostgresConfigChangeRepository {
 
       const { rows: currentRows } = await database.query<ConfigChangeRow>(
         `SELECT id, supersedes_change_id AS "supersedesChangeId", actor_user_id AS "actorUserId",
-           actor_session_id AS "actorSessionId", application_id AS "applicationId", state, reason,
+           actor_session_id AS "actorSessionId", actor_kind AS "actorKind",
+           actor_platform_uid AS "actorPlatformUid", actor_session_ref AS "actorSessionRef",
+           application_id AS "applicationId", state, reason,
            change_digest AS "changeDigest", catalog_version AS "catalogVersion",
            manifest_version AS "manifestVersion", key_version AS "keyVersion", impact_plan AS "impactPlan",
            agent_envelope_id AS "agentEnvelopeId", expires_at AS "expiresAt", created_at AS "createdAt",
@@ -720,10 +1050,14 @@ export class PostgresConfigChangeRepository {
         runId: string;
         actorUserId: string;
         actorSessionId: string;
+        actorKind?: 'ops_user' | 'platform_staff';
+        actorPlatformUid?: string | null;
+        actorSessionRef?: string | null;
       }>(
         `SELECT transition_id AS "transitionId", event_id AS "eventId", state,
            sequence_number AS sequence, run_id AS "runId", actor_user_id AS "actorUserId",
-           actor_session_id AS "actorSessionId"
+           actor_session_id AS "actorSessionId", actor_kind AS "actorKind",
+           actor_platform_uid AS "actorPlatformUid", actor_session_ref AS "actorSessionRef"
          FROM ops_config_runs
          WHERE change_id = $1 AND (transition_id = $2 OR event_id = $3)
          LIMIT 1`,
@@ -736,8 +1070,11 @@ export class PostgresConfigChangeRepository {
           (existing.transitionId === input.transitionId &&
             (existing.eventId !== input.eventId ||
               existing.runId !== input.runId ||
-              existing.actorUserId !== input.actorUserId ||
-              existing.actorSessionId !== input.actorSessionId))
+              existing.actorKind !== actor.actorKind ||
+              existing.actorUserId !== actor.actorUserId ||
+              existing.actorSessionId !== actor.actorSessionId ||
+              existing.actorPlatformUid !== actor.actorPlatformUid ||
+              existing.actorSessionRef !== actor.actorSessionRef))
         ) {
           throw new Error('CHANGE_IDEMPOTENCY_CONFLICT');
         }
@@ -778,7 +1115,7 @@ export class PostgresConfigChangeRepository {
         expectedVersion: input.expectedVersion,
         transitionId,
         eventId,
-        actorUserId: input.actorUserId,
+        actorUserId: actor.actorKey,
         occurredAt: new Date().toISOString()
       });
       const update = await database.query<{ id: string }>(
@@ -799,9 +1136,9 @@ export class PostgresConfigChangeRepository {
       await database.query(
         `INSERT INTO ops_config_runs (
            id, change_id, run_id, transition_id, event_id, sequence_number, from_state, state,
-           actor_user_id, actor_session_id, action_id, check_id, result_code, result_summary,
-           snapshot_reference, rollback_result
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+           actor_user_id, actor_session_id, actor_kind, actor_platform_uid, actor_session_ref,
+           action_id, check_id, result_code, result_summary, snapshot_reference, rollback_result
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
         [
           randomUUID(),
           input.changeId,
@@ -811,8 +1148,11 @@ export class PostgresConfigChangeRepository {
           next.version,
           currentRecord.state,
           next.state,
-          input.actorUserId,
-          input.actorSessionId,
+          actor.actorUserId,
+          actor.actorSessionId,
+          actor.actorKind,
+          actor.actorPlatformUid,
+          actor.actorSessionRef,
           input.actionId ?? null,
           input.checkId ?? null,
           input.resultCode ?? null,
@@ -867,19 +1207,34 @@ export class PostgresConfigChangeRepository {
     failedRunId: string;
     failedChangeId: string;
     reasonCode: string;
-    blockedActorUserId: string;
+    blockedActorUserId?: string;
+    blockedActor?: OpsPrincipalRef;
   }): Promise<boolean> {
     assertIdentifier(input.applicationId, 'CONFIG_APPLICATION_INVALID');
     assertUuid(input.failedRunId, 'CONFIG_RUN_ID_INVALID');
     assertUuid(input.failedChangeId, 'CONFIG_CHANGE_ID_INVALID');
-    assertUuid(input.blockedActorUserId, 'CONFIG_ACTOR_INVALID');
+    const actor = input.blockedActor
+      ? actorColumns(input.blockedActor)
+      : (() => {
+          if (!input.blockedActorUserId) throw new ConfigMetadataError('CONFIG_ACTOR_INVALID');
+          assertUuid(input.blockedActorUserId, 'CONFIG_ACTOR_INVALID');
+          return {
+            actorUserId: input.blockedActorUserId,
+            actorSessionId: null,
+            actorKind: 'ops_user' as const,
+            actorPlatformUid: null,
+            actorSessionRef: null,
+            actorKey: `ops_user:${input.blockedActorUserId}`
+          };
+        })();
     if (!/^[A-Z0-9][A-Z0-9._:-]{2,127}$/u.test(input.reasonCode)) {
       throw new ConfigMetadataError('CONFIG_BLOCK_REASON_INVALID');
     }
     const { rows } = await this.database.query<{ applicationId: string }>(
       `INSERT INTO ops_config_application_blocks (
-         application_id, failed_run_id, failed_change_id, reason_code, blocked_actor_user_id
-       ) VALUES ($1, $2, $3, $4, $5)
+         application_id, failed_run_id, failed_change_id, reason_code,
+         blocked_actor_user_id, blocked_actor_kind, blocked_actor_platform_uid, blocked_actor_session_ref
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (application_id) WHERE cleared_at IS NULL DO NOTHING
        RETURNING application_id AS "applicationId"`,
       [
@@ -887,7 +1242,10 @@ export class PostgresConfigChangeRepository {
         input.failedRunId,
         input.failedChangeId,
         input.reasonCode,
-        input.blockedActorUserId
+        actor.actorUserId,
+        actor.actorKind,
+        actor.actorPlatformUid,
+        actor.actorSessionRef
       ]
     );
     return rows.length === 1;

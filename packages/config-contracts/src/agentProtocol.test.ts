@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import {
   AgentCapabilitiesResponseSchema,
+  AgentApplyV2RequestSchema,
+  AgentApplyV2ResponseSchema,
   AgentRequestSchema,
   AgentResponseSchema,
   InventoryReadRequestSchema,
@@ -50,6 +52,60 @@ const inventoryItem = {
 } as const;
 
 describe('agent protocol schemas', () => {
+  it('accepts only digest-bound v2 apply requests with a namespaced principal', () => {
+    const request = {
+      version: 2,
+      requestId: 'REQ_20261212_001',
+      issuedAt: '2026-12-12T10:00:00.000Z',
+      expiresAt: '2026-12-12T10:00:30.000Z',
+      actor,
+      operation: 'change.apply',
+      body: {
+        changeId: '2a08f167-38ae-4750-80ca-a9798a87d79f',
+        operationId: '7a08f167-38ae-4750-80ca-a9798a87d79f',
+        runId: '8a08f167-38ae-4750-80ca-a9798a87d79f',
+        expectedDigest: `hmac-sha256:v1:${'a'.repeat(64)}`,
+        actor: {
+          kind: 'platform_staff',
+          authUid: 'admin-uid',
+          sessionRef: 'b'.repeat(64)
+        }
+      },
+      hmacKeyId: 'config-agent-2026-12-12',
+      signature: `hmac-sha256:v1:${'c'.repeat(64)}`
+    };
+    expect(AgentApplyV2RequestSchema.parse(request)).toMatchObject({
+      version: 2,
+      body: { operationId: request.body.operationId, actor: { kind: 'platform_staff' } }
+    });
+    expect(() => AgentApplyV2RequestSchema.parse({
+      ...request,
+      body: { ...request.body, expectedDigest: 'browser-controlled' }
+    })).toThrow();
+    expect(() => AgentApplyV2RequestSchema.parse({
+      ...request,
+      body: { ...request.body, actor: { kind: 'platform_staff', authUid: 'admin-uid', sessionRef: 'bad' } }
+    })).toThrow();
+  });
+
+  it('accepts a signed v2 apply acknowledgement without changing the v1 response contract', () => {
+    expect(AgentApplyV2ResponseSchema.parse({
+      version: 2,
+      requestId: 'REQ_20261212_001',
+      issuedAt: '2026-12-12T10:00:00.000Z',
+      expiresAt: '2026-12-12T10:00:30.000Z',
+      operation: 'change.apply',
+      ok: true,
+      body: {
+        changeId: '2a08f167-38ae-4750-80ca-a9798a87d79f',
+        runId: '8a08f167-38ae-4750-80ca-a9798a87d79f',
+        state: 'APPLYING'
+      },
+      hmacKeyId: 'config-agent-2026-12-12',
+      signature: `hmac-sha256:v1:${'c'.repeat(64)}`
+    })).toMatchObject({ version: 2, operation: 'change.apply', ok: true });
+  });
+
   it('rejects unsupported operations and versions', () => {
     expect(() => AgentRequestSchema.parse({ version: 1, operation: 'shell.exec' })).toThrow();
 
