@@ -9,6 +9,12 @@ export type RecoveryRecord = Readonly<{
   hasWrites: boolean;
   sequence?: number;
   changeDigest?: string;
+  operationId?: string;
+  actor?: Readonly<{
+    kind: 'platform_staff';
+    authUid: string;
+    sessionRef: string;
+  }> | Readonly<{ kind: 'ops_user'; userId: string; sessionId: string }>;
   buildReleaseId?: string;
   previousReleaseId?: string;
 }>;

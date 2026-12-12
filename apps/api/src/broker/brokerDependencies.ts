@@ -99,7 +99,7 @@ export type BrokerPlatformVariables = {
   /** False means OM-37 transaction/audit and the v2 Config Agent adapter are not ready. */
   operationsReady?: boolean;
   getCatalog(ctx: StaffOpsContext): Promise<unknown>;
-  getVariableInventory(input: { ctx: StaffOpsContext; grantId: string }): Promise<unknown>;
+  getVariableInventory(input: { ctx: StaffOpsContext; grantId: string; signal: AbortSignal }): Promise<unknown>;
   createConfigChange(input: { ctx: StaffOpsContext; body: Record<string, unknown> }): Promise<unknown>;
   updateConfigChangeItems(input: {
     ctx: StaffOpsContext;
@@ -121,12 +121,20 @@ export type BrokerPlatformVariables = {
     changeId: string;
     grantId: string;
     reservationId: string;
-    setSubjectRef: (subjectRef: string) => Promise<void>;
+    recheckSession: () => ReturnType<BrokerSessionRecheck>;
   }): Promise<{
     operationId: string;
     runId: string;
     state: 'requested' | 'running' | 'succeeded' | 'rolled_back' | 'rollback_failed' | 'unknown';
   }>;
+  findPlatformConfigApply?(input: {
+    ctx: StaffOpsContext;
+    changeId: string;
+  }): Promise<{
+    operationId: string;
+    runId: string;
+    state: 'requested' | 'running' | 'succeeded' | 'rolled_back' | 'rollback_failed' | 'unknown';
+  } | null>;
   getConfigChange(input: { ctx: StaffOpsContext; changeId: string }): Promise<unknown>;
   getConfigChangeEvents(input: {
     ctx: StaffOpsContext;

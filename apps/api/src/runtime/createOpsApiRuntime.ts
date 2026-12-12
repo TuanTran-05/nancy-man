@@ -33,7 +33,7 @@ import { SqlReadPreviewService } from '../modules/sql/readPreviewService.js';
 import { SqlWorkerClient } from '../modules/sql/workerClient.js';
 import { AccountService } from '../modules/accounts/accountService.js';
 import { PostgresAccountRepository } from '../modules/accounts/postgresAccountRepository.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { LegacyMonitoringClient } from '../modules/monitoring/legacyMonitoringClient.js';
 import { PostgresRealtimeBrowserMetricsRepository } from '../modules/monitoring/postgresRealtimeBrowserMetricsRepository.js';
 import { createRealtimeBrowserMetricsService } from '../modules/monitoring/realtimeBrowserMetrics.js';
@@ -41,7 +41,11 @@ import { ConfigAgentClient } from '../infrastructure/configAgentClient.js';
 import { StepUpError, type StepUpBinding } from '../modules/auth/stepUpService.js';
 import type { Catalog } from '../../../../packages/config-contracts/src/catalog.js';
 import { VariablesService } from '../modules/variables/variablesService.js';
-import { ConfigChangeService } from '../modules/variables/configChangeService.js';
+import {
+  ConfigChangeService,
+  dispatchWithCurrentPlatformSession,
+  PlatformApplySessionError
+} from '../modules/variables/configChangeService.js';
 import {
   PostgresConfigChangeRepository,
   configFingerprint
@@ -62,6 +66,7 @@ import { type TransactionalQueryDatabase } from './poolDatabase.js';
 import { type OpsRuntimeConfig } from './runtimeConfig.js';
 import type { RuntimeTelemetry } from '../telemetry/runtimeTelemetry.js';
 import type { BrokerPlatformVariables } from '../broker/brokerDependencies.js';
+import { markDispatchNotSent } from './freezeGate.js';
 
 export type OpsRuntimeDatabase = TransactionalQueryDatabase;
 
@@ -99,6 +104,9 @@ export function createOpsApiRuntime(input: {
     repository: stepUpRepository,
     encryptionKey: input.mfaEncryptionKey
   });
+  const configChangeRepository = input.configAgent
+    ? new PostgresConfigChangeRepository(input.database)
+    : undefined;
   const platformGrants = createPlatformGrantService({
     repository: new PostgresPlatformGrantRepository(input.database),
     encryptionKey: input.mfaEncryptionKey,
@@ -114,6 +122,30 @@ export function createOpsApiRuntime(input: {
             )
           },
           targetLabel: 'Variables inventory'
+        };
+      }
+      if (requested.capability === 'variables_apply' && configChangeRepository) {
+        const change = await configChangeRepository.getChange(requested.targetKey);
+        if (
+          !change ||
+          change.actor.kind !== 'platform_staff' ||
+          change.actor.authUid !== _context.principal.authUid ||
+          change.actor.sessionRef !== _context.principal.sessionRef ||
+          change.state !== 'SAVED' ||
+          !change.changeDigest ||
+          Date.parse(change.expiresAt) <= Date.now()
+        ) {
+          throw new Error('CONFIG_CHANGE_NOT_FOUND');
+        }
+        return {
+          subject: {
+            capability: requested.capability,
+            targetKey: change.id,
+            subjectDigest: opsGrantDigest(
+              `ops-grant-subject-v1\nvariables_apply\n${change.id}\n${change.changeDigest}\npolicy=1`
+            )
+          },
+          targetLabel: `Configuration change ${change.id.slice(0, 8)}`
         };
       }
       if (
@@ -313,9 +345,6 @@ export function createOpsApiRuntime(input: {
         })
       : undefined;
 
-  const configChangeRepository = input.configAgent
-    ? new PostgresConfigChangeRepository(input.database)
-    : undefined;
   const incidentStore = new PostgresIncidentStore(input.database);
   const configChangeService =
     input.configAgent && configChangeRepository
@@ -330,6 +359,7 @@ export function createOpsApiRuntime(input: {
                     applicationId: value.applicationId,
                     actorUserId: value.actorUserId,
                     actorSessionId: value.actorSessionId,
+                    actor: value.actor,
                     state: value.state,
                     reason: value.reason,
                     changeDigest: value.changeDigest,
@@ -376,8 +406,13 @@ export function createOpsApiRuntime(input: {
               return {
                 id: result.changeId,
                 applicationId: result.applicationId,
-                actorUserId: value.actorUserId,
-                actorSessionId: value.actorSessionId,
+                actorUserId: value.actorUserId ?? null,
+                actorSessionId: value.actorSessionId ?? null,
+                actor: value.actor ?? {
+                  kind: 'ops_user' as const,
+                  userId: value.actorUserId!,
+                  sessionId: value.actorSessionId!
+                },
                 state: result.state,
                 reason: '',
                 changeDigest: null,
@@ -412,7 +447,8 @@ export function createOpsApiRuntime(input: {
               });
             },
             blockApplication: (value) => configChangeRepository.blockApplication(value),
-            findLatestRunId: (changeId) => configChangeRepository.findLatestRunId(changeId)
+            findLatestRunId: (changeId) => configChangeRepository.findLatestRunId(changeId),
+            findApplyRunId: (changeId) => configChangeRepository.findApplyRunId(changeId)
           },
           agent: input.configAgent.client,
           catalogVersion: input.configAgent.catalog.catalogVersion,
@@ -450,22 +486,313 @@ export function createOpsApiRuntime(input: {
       code: 'PLATFORM_VARIABLE_SERVICE_UNAVAILABLE'
     });
   };
+  const platformAgentActor = {
+    userId: '00000000-0000-0000-0000-000000000000',
+    sessionId: '00000000-0000-0000-0000-000000000000',
+    role: 'ops_owner' as const,
+    ipHash: `sha256:${'0'.repeat(64)}`,
+    userAgentHash: `sha256:${'0'.repeat(64)}`
+  };
+  const platformPrincipal = (ctx: import('../../../../packages/contracts/src/platformOpsGrants.js').StaffOpsContext) => ctx.principal;
+  const ownedPlatformChange = async (
+    ctx: import('../../../../packages/contracts/src/platformOpsGrants.js').StaffOpsContext,
+    changeId: string
+  ) => {
+    if (!configChangeRepository) return platformVariablesUnavailable();
+    const record = await configChangeRepository.getChange(changeId);
+    if (
+      !record || record.actor.kind !== 'platform_staff' ||
+      record.actor.authUid !== ctx.principal.authUid ||
+      record.actor.sessionRef !== ctx.principal.sessionRef
+    ) throw Object.assign(new Error('CONFIG_CHANGE_NOT_FOUND'), { code: 'CONFIG_CHANGE_NOT_FOUND' });
+    return record;
+  };
+  const configApplySubjectDigest = (changeId: string, digest: string) => opsGrantDigest(
+    `ops-grant-subject-v1\nvariables_apply\n${changeId}\n${digest}\npolicy=1`
+  );
   const platformVariables: BrokerPlatformVariables = {
-    operationsReady: false,
+    operationsReady: Boolean(input.configAgent && configChangeRepository && configChangeService),
     getCatalog: async () => {
       if (!input.configAgent) return platformVariablesUnavailable();
       return input.configAgent.catalog;
     },
-    getVariableInventory: platformVariablesUnavailable,
-    createConfigChange: platformVariablesUnavailable,
-    updateConfigChangeItems: platformVariablesUnavailable,
-    validateConfigChange: platformVariablesUnavailable,
-    saveConfigChange: platformVariablesUnavailable,
-    applyPlatformConfigChange: platformVariablesUnavailable,
-    getConfigChange: platformVariablesUnavailable,
-    getConfigChangeEvents: platformVariablesUnavailable,
-    deleteConfigChange: platformVariablesUnavailable
+    getVariableInventory: async ({ ctx, grantId, signal }) => {
+      if (!input.configAgent) return platformVariablesUnavailable();
+      const subjectDigest = opsGrantDigest(
+        'ops-grant-subject-v1\nvariables_reveal\ninventory\npolicy=1'
+      );
+      const operationId = randomUUID();
+      const subject = { capability: 'variables_reveal' as const, targetKey: 'inventory', subjectDigest };
+      await privilegedOperations.admitPrivilegedOperation({
+        operationId,
+        actor: platformPrincipal(ctx),
+        action: 'variables_reveal',
+        safeTarget: 'inventory',
+        subjectDigest,
+        requestId: ctx.requestId,
+        grant: { grantId, expiresAt: ctx.deadline.toISOString(), subject, reusable: true },
+        grantContext: ctx
+      });
+      try {
+        const value = await input.configAgent.client.readInventory(platformAgentActor, {}, signal);
+        await privilegedOperations.completePrivilegedOperation({
+          operationId, phase: 'succeeded', resultCode: 'INVENTORY_REVEALED', observedAt: new Date()
+        });
+        return value;
+      } catch (error) {
+        await privilegedOperations.completePrivilegedOperation({
+          operationId, phase: 'failed', resultCode: 'INVENTORY_REVEAL_FAILED', observedAt: new Date()
+        });
+        throw error;
+      }
+    },
+    createConfigChange: async ({ ctx, body }) => {
+      if (!configChangeService) return platformVariablesUnavailable();
+      return configChangeService.createDraft({
+        principal: platformPrincipal(ctx),
+        applicationId: String(body.appId ?? ''),
+        reason: String(body.reason ?? ''),
+        ...(typeof body.supersedesChangeId === 'string' ? { supersedesChangeId: body.supersedesChangeId } : {})
+      });
+    },
+    updateConfigChangeItems: async ({ ctx, changeId, body }) => {
+      if (!configChangeService) return platformVariablesUnavailable();
+      return configChangeService.replaceItems({
+        principal: platformPrincipal(ctx), changeId, body: body as never
+      });
+    },
+    validateConfigChange: async ({ ctx, changeId, body }) => {
+      if (!configChangeService) return platformVariablesUnavailable();
+      await ownedPlatformChange(ctx, changeId);
+      return configChangeService.validate({ principal: platformPrincipal(ctx), body: body as never });
+    },
+    saveConfigChange: async ({ ctx, changeId, body }) => {
+      if (!configChangeService) return platformVariablesUnavailable();
+      await ownedPlatformChange(ctx, changeId);
+      return configChangeService.save({ principal: platformPrincipal(ctx), body: body as never });
+    },
+    findPlatformConfigApply: async ({ ctx, changeId }) => {
+      if (!configChangeRepository) return platformVariablesUnavailable();
+      const record = await ownedPlatformChange(ctx, changeId);
+      const run = await input.database.transaction((tx) =>
+        configChangeRepository.findConfigRunByChange(tx, changeId)
+      );
+      if (!run) return null;
+      const state = record.state === 'COMPLETED' ? 'succeeded'
+        : record.state === 'ROLLED_BACK' ? 'rolled_back'
+          : record.state === 'ROLLBACK_FAILED' ? 'rollback_failed'
+            : record.state === 'APPLYING' || record.state === 'SNAPSHOTTED' || record.state === 'WRITTEN' ||
+              record.state === 'ACTION_RUNNING' || record.state === 'HEALTH_CHECKING' || record.state === 'ROLLING_BACK'
+              ? 'running' : 'unknown';
+      return { operationId: run.operationId, runId: run.runId, state };
+    },
+    applyPlatformConfigChange: async ({ ctx, changeId, grantId, reservationId, recheckSession }) => {
+      if (!input.configAgent || !configChangeRepository || !configChangeService || !input.writeAdmission) {
+        return platformVariablesUnavailable();
+      }
+      let admitted: { operationId: string; runId: string; changeDigest: string; version: number; existing: boolean };
+      try {
+        admitted = await input.database.transaction(async (tx) => {
+          const record = await configChangeRepository.getChangeWithinTransaction(tx, changeId, true);
+          if (
+            !record || record.actor.kind !== 'platform_staff' ||
+            record.actor.authUid !== ctx.principal.authUid || record.actor.sessionRef !== ctx.principal.sessionRef ||
+            !record.changeDigest
+          ) throw Object.assign(new Error('CONFIG_CHANGE_INVALID_STATE'), { code: 'CONFIG_CHANGE_INVALID_STATE' });
+          const existing = await configChangeRepository.findConfigRunByChange(tx, changeId);
+          if (existing) {
+            if (existing.changeDigest !== record.changeDigest) {
+              throw Object.assign(new Error('CONFIG_APPLY_RUN_CONFLICT'), { code: 'CONFIG_APPLY_RUN_CONFLICT' });
+            }
+            if (existing.reservationId !== reservationId) {
+              await configChangeRepository.finishUnclaimedConfigReservation(tx, reservationId, changeId);
+            }
+            return {
+              operationId: existing.operationId, runId: existing.runId,
+              changeDigest: existing.changeDigest, version: record.version, existing: true
+            };
+          }
+          if (record.state !== 'SAVED' || Date.parse(record.expiresAt) <= Date.now()) {
+            throw Object.assign(new Error('CONFIG_CHANGE_INVALID_STATE'), { code: 'CONFIG_CHANGE_INVALID_STATE' });
+          }
+          const operationId = randomUUID();
+          const runId = randomUUID();
+          const subjectDigest = configApplySubjectDigest(changeId, record.changeDigest);
+          const subject = { capability: 'variables_apply' as const, targetKey: changeId, subjectDigest };
+          await privilegedOperations.admitPrivilegedOperationWithinTransaction(tx, {
+            operationId,
+            runId,
+            actor: platformPrincipal(ctx),
+            action: 'variables_apply',
+            safeTarget: changeId,
+            subjectDigest,
+            requestId: ctx.requestId,
+            grant: { grantId, expiresAt: ctx.deadline.toISOString(), subject, reusable: false },
+            grantContext: ctx
+          });
+          const reserved = await configChangeRepository.reserveConfigRun({
+            tx, operationId, runId, changeId, changeDigest: record.changeDigest, reservationId
+          });
+          if (reserved !== 'reserved') throw Object.assign(new Error('CONFIG_APPLY_RUN_CONFLICT'), { code: 'CONFIG_APPLY_RUN_CONFLICT' });
+          const started = await configChangeRepository.startPlatformApplyWithinTransaction({
+            tx, changeId, applicationId: record.applicationId, runId,
+            actor: platformPrincipal(ctx), expectedVersion: record.version,
+            transitionId: randomUUID(), eventId: randomUUID()
+          });
+          return { operationId, runId, changeDigest: record.changeDigest, version: started.version, existing: false };
+        });
+      } catch (error) {
+        if (error instanceof Error) throw markDispatchNotSent(error);
+        throw error;
+      }
+      if (admitted.existing) {
+        return { operationId: admitted.operationId, runId: admitted.runId, state: 'running' as const };
+      }
+
+      const failBeforeDispatch = async (resultCode: string): Promise<void> => {
+        const current = await configChangeRepository.getChange(changeId);
+        if (current?.state === 'APPLYING') {
+          const rollingBack = await configChangeRepository.transition({
+            changeId,
+            applicationId: current.applicationId,
+            transitionId: randomUUID(),
+            eventId: randomUUID(),
+            runId: admitted.runId,
+            actor: platformPrincipal(ctx),
+            expectedVersion: current.version,
+            to: 'ROLLING_BACK',
+            resultCode
+          });
+          await configChangeRepository.transition({
+            changeId,
+            applicationId: rollingBack.applicationId,
+            transitionId: randomUUID(),
+            eventId: randomUUID(),
+            runId: admitted.runId,
+            actor: platformPrincipal(ctx),
+            expectedVersion: rollingBack.version,
+            to: 'ROLLED_BACK',
+            resultCode,
+            rollbackResult: 'not_started'
+          });
+        }
+        await privilegedOperations.completePrivilegedOperation({
+          operationId: admitted.operationId,
+          phase: 'failed',
+          resultCode,
+          observedAt: new Date()
+        });
+      };
+
+      try {
+        await dispatchWithCurrentPlatformSession({
+          principal: platformPrincipal(ctx),
+          recheckSession,
+          dispatch: () => input.configAgent!.client.applyPlatformChange({
+            operationId: admitted.operationId,
+            runId: admitted.runId,
+            changeId,
+            expectedDigest: admitted.changeDigest,
+            actor: platformPrincipal(ctx)
+          })
+        });
+      } catch (error) {
+        if (error instanceof PlatformApplySessionError) {
+          await failBeforeDispatch(error.code === 'SESSION_CHECK_UNAVAILABLE' ? error.code : 'SESSION_REVOKED');
+          throw markDispatchNotSent(error);
+        }
+        const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+        if (/^AGENT_CONNECT_(?:FAILED|TIMEOUT)$/u.test(code)) {
+          await failBeforeDispatch('AGENT_NOT_SENT');
+          if (error instanceof Error) throw markDispatchNotSent(error);
+          throw markDispatchNotSent(new Error('AGENT_CONNECT_FAILED'));
+        }
+        throw error;
+      }
+      void (async () => {
+        for (let attempt = 0; attempt < 300; attempt += 1) {
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, 1_000);
+            timer.unref?.();
+          });
+          try {
+            const status = await configChangeService.status({
+              principal: platformPrincipal(ctx), body: { changeId }
+            });
+            if (!['COMPLETED', 'ROLLED_BACK', 'ROLLBACK_FAILED'].includes(status.state)) continue;
+            await privilegedOperations.completePrivilegedOperation({
+              operationId: admitted.operationId,
+              phase: status.state === 'COMPLETED' ? 'succeeded' : 'failed',
+              resultCode: `CONFIG_${status.state}`,
+              observedAt: new Date()
+            });
+            return;
+          } catch {
+            // Agent recovery and database reconciliation remain authoritative after transient loss.
+          }
+        }
+      })().catch(() => undefined);
+      return { operationId: admitted.operationId, runId: admitted.runId, state: 'requested' as const };
+    },
+    getConfigChange: async ({ ctx, changeId }) => {
+      const record = await ownedPlatformChange(ctx, changeId);
+      return {
+        changeId: record.id, applicationId: record.applicationId, state: record.state,
+        reason: record.reason, changeDigest: record.changeDigest, impactPlan: record.impactPlan,
+        version: record.version, expiresAt: record.expiresAt
+      };
+    },
+    getConfigChangeEvents: async ({ ctx, changeId, afterEventId }) => {
+      if (!configChangeService) return platformVariablesUnavailable();
+      await ownedPlatformChange(ctx, changeId);
+      const status = await configChangeService.status({
+        principal: platformPrincipal(ctx), body: { changeId, ...(afterEventId ? { afterEventId } : {}) }
+      });
+      return {
+        state: status.state, sequence: status.sequence,
+        events: status.events.map((event) => ({
+          eventId: event.eventId, sequence: event.sequence, state: event.state,
+          reasonCode: event.reasonCode, occurredAt: event.occurredAt
+        }))
+      };
+    },
+    deleteConfigChange: async ({ ctx, changeId }) => {
+      if (!configChangeService) return platformVariablesUnavailable();
+      await ownedPlatformChange(ctx, changeId);
+      return configChangeService.cancel({
+        principal: platformPrincipal(ctx), body: { changeId, eventId: randomUUID() }
+      }).then(() => undefined);
+    }
   };
+
+  if (configChangeRepository && configChangeService && input.configAgent) {
+    const reconcilePendingPlatformApplies = async (): Promise<void> => {
+      const pending = await configChangeRepository.listPendingApplyOperations();
+      for (const item of pending) {
+        if (item.actor.kind !== 'platform_staff') continue;
+        try {
+          const status = await configChangeService.status({
+            principal: item.actor,
+            body: { changeId: item.changeId }
+          });
+          if (!['COMPLETED', 'ROLLED_BACK', 'ROLLBACK_FAILED'].includes(status.state)) continue;
+          await privilegedOperations.completePrivilegedOperation({
+            operationId: item.operationId,
+            phase: status.state === 'COMPLETED' ? 'succeeded' : 'failed',
+            resultCode: `CONFIG_${status.state}`,
+            observedAt: new Date()
+          });
+        } catch {
+          // A disconnected agent or database leaves the requested operation pending for the next pass.
+        }
+      }
+    };
+    const timer = setInterval(() => {
+      void reconcilePendingPlatformApplies().catch(() => undefined);
+    }, 5_000);
+    timer.unref?.();
+    void reconcilePendingPlatformApplies().catch(() => undefined);
+  }
 
   const ingest = { browser, server, browserCorsOrigins: input.config.browserCorsOrigins };
   return {

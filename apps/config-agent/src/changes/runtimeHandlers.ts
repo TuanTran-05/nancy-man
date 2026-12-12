@@ -27,6 +27,7 @@ import type {
   ChangeStatusRequest,
   ChangeValidateRequest,
   ClearApplyBlockRequest,
+  PlatformChangeApplyRequest,
   ChangeStatusResponse
 } from '../../../../packages/config-contracts/src/index.js';
 import type { LoadedCatalogAndManifest } from '../manifestLoader.js';
@@ -434,10 +435,32 @@ export function createRuntimeMutationHandlers(
         !recoveryStates.has(value.state as RuntimeEvent['state']) ||
         typeof value.hasWrites !== 'boolean' ||
         (value.sequence !== undefined &&
-          (!Number.isSafeInteger(value.sequence) || Number(value.sequence) < 1)) ||
-        (value.changeDigest !== undefined && typeof value.changeDigest !== 'string')
+          (!Number.isSafeInteger(value.sequence) || Number(value.sequence) < 0)) ||
+        (value.changeDigest !== undefined && typeof value.changeDigest !== 'string') ||
+        (value.operationId !== undefined &&
+          (typeof value.operationId !== 'string' ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(
+              value.operationId
+            )))
       )
         throw new Error('CONFIG_AGENT_JOURNAL_INVALID');
+      const journalActor = value.actor;
+      const actor =
+        journalActor && typeof journalActor === 'object' && !Array.isArray(journalActor)
+          ? (journalActor as Record<string, unknown>)
+          : undefined;
+      if (
+        actor &&
+        ((actor.kind === 'platform_staff' &&
+          (typeof actor.authUid !== 'string' ||
+            typeof actor.sessionRef !== 'string' ||
+            !/^[a-f0-9]{64}$/u.test(actor.sessionRef))) ||
+          (actor.kind === 'ops_user' &&
+            (typeof actor.userId !== 'string' || typeof actor.sessionId !== 'string')) ||
+          (actor.kind !== 'platform_staff' && actor.kind !== 'ops_user'))
+      ) {
+        throw new Error('CONFIG_AGENT_JOURNAL_INVALID');
+      }
       const record = {
         changeId: value.changeId,
         runId: value.runId,
@@ -446,6 +469,24 @@ export function createRuntimeMutationHandlers(
         hasWrites: value.hasWrites,
         ...(value.sequence === undefined ? {} : { sequence: Number(value.sequence) }),
         ...(value.changeDigest ? { changeDigest: value.changeDigest } : {}),
+        ...(typeof value.operationId === 'string' ? { operationId: value.operationId } : {}),
+        ...(actor?.kind === 'platform_staff'
+          ? {
+              actor: {
+                kind: 'platform_staff' as const,
+                authUid: actor.authUid as string,
+                sessionRef: actor.sessionRef as string
+              }
+            }
+          : actor?.kind === 'ops_user'
+            ? {
+                actor: {
+                  kind: 'ops_user' as const,
+                  userId: actor.userId as string,
+                  sessionId: actor.sessionId as string
+                }
+              }
+            : {}),
         ...(typeof value.buildReleaseId === 'string'
           ? { buildReleaseId: value.buildReleaseId }
           : {}),
@@ -808,6 +849,8 @@ export function createRuntimeMutationHandlers(
         ].includes(event.state),
       sequence: event.sequence,
       ...(current.changeDigest ? { changeDigest: current.changeDigest } : {}),
+      ...(existing?.operationId ? { operationId: existing.operationId } : {}),
+      ...(existing?.actor ? { actor: existing.actor } : {}),
       ...(buildIdentities.get(event.runId)
         ? { buildReleaseId: buildIdentities.get(event.runId)!.releaseId }
         : existing?.buildReleaseId
@@ -832,6 +875,12 @@ export function createRuntimeMutationHandlers(
 
   const coordinator = createApplyCoordinator({
     ...(options.verifyReservation ? { verifyReservation: options.verifyReservation } : {}),
+    findExistingRun: async (runId) => {
+      const existing = journalRecords().find((record) => record.runId === runId);
+      return existing && existing.changeDigest
+        ? { changeId: existing.changeId, changeDigest: existing.changeDigest, state: existing.state }
+        : null;
+    },
     readStaged: async (changeId) => {
       const staged = await draftStore.readStaged<ValidatedChangeDraft>(changeId);
       return staged ? asStaged(staged) : null;
@@ -1141,6 +1190,93 @@ export function createRuntimeMutationHandlers(
           return undefined;
         });
       return { changeId: request.changeId, runId: request.runId, state: 'APPLYING' as const };
+    },
+    applyV2: async (request: PlatformChangeApplyRequest) => {
+      await awaitRecovery();
+      const release = await locks(`platform-apply:${request.runId}`);
+      try {
+        const existing = journalRecords().find((entry) => entry.runId === request.runId);
+        if (existing) {
+          if (
+            existing.changeId !== request.changeId ||
+            existing.operationId !== request.operationId ||
+            existing.changeDigest !== request.expectedDigest ||
+            JSON.stringify(existing.actor) !== JSON.stringify(request.actor)
+          ) {
+            throw Object.assign(new Error('APPLY_IDENTITY_CONFLICT'), {
+              code: 'APPLY_IDENTITY_CONFLICT'
+            });
+          }
+          return {
+            changeId: request.changeId,
+            runId: request.runId,
+            state: 'APPLYING' as const
+          };
+        }
+
+        const staged = await draftStore.readStaged<ValidatedChangeDraft>(request.changeId);
+        if (!staged || staged.changeDigest !== request.expectedDigest) {
+          throw Object.assign(new Error('CONFIG_CHANGE_INVALID_STATE'), {
+            code: 'CONFIG_CHANGE_INVALID_STATE'
+          });
+        }
+        if (Date.parse(staged.expiresAt) <= Date.now()) {
+          throw Object.assign(new Error('CONFIG_CHANGE_INVALID_STATE'), {
+            code: 'CONFIG_CHANGE_INVALID_STATE'
+          });
+        }
+        if (blockedApplications.has(staged.appId)) {
+          throw Object.assign(new Error('CONFIG_APPLICATION_BLOCKED'), {
+            code: 'CONFIG_APPLICATION_BLOCKED'
+          });
+        }
+
+        runChanges.set(request.runId, request.changeId);
+        record({
+          changeId: staged.changeId,
+          appId: staged.appId,
+          state: 'APPLYING',
+          reasonCode: 'APPLY_ADMITTED',
+          sequence: 0,
+          changeDigest: staged.changeDigest
+        });
+        const records = journalRecords();
+        writeJournal([
+          ...records,
+          {
+            changeId: request.changeId,
+            runId: request.runId,
+            appId: staged.appId,
+            state: 'APPLYING',
+            hasWrites: false,
+            sequence: 0,
+            changeDigest: staged.changeDigest,
+            operationId: request.operationId,
+            actor: request.actor
+          }
+        ]);
+        void coordinator
+          .resume({
+            changeId: request.changeId,
+            runId: request.runId,
+            changeDigest: request.expectedDigest
+          })
+          .catch((error) => {
+            captureOpsException(error, {
+              code: 'UNHANDLED_PROMISE_REJECTION',
+              source: 'job',
+              status: 500
+            });
+            return undefined;
+          });
+        return {
+          changeId: request.changeId,
+          runId: request.runId,
+          state: 'APPLYING' as const
+        };
+      } finally {
+        await release();
+      }
     },
     cancel: async (request: ChangeCancelRequest) => {
       await awaitRecovery();

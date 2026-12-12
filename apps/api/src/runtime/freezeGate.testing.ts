@@ -16,6 +16,15 @@ export function createInMemoryReservationStore(
   return {
     rows: () => [...table.values()],
     async insert(kind: ReservationKind, owner: string) {
+      if (kind === 'config_apply') {
+        const existing = [...table.values()].find(
+          (row) => row.kind === kind && row.owner === owner && !row.finishedAt && row.subjectRef !== null
+        );
+        if (existing) {
+          existing.heartbeatAt = now();
+          return { id: existing.id, created: false };
+        }
+      }
       const id = newReservationId();
       table.set(id, {
         id,
@@ -28,7 +37,7 @@ export function createInMemoryReservationStore(
         finishedReason: null,
         ambiguousAt: null
       });
-      return { id };
+      return { id, created: true };
     },
     async remove(id) {
       table.delete(id);

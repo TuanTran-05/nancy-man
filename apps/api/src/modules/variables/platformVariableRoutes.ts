@@ -52,6 +52,10 @@ function grantHeader(request: Request): string | null {
 }
 
 function errorStatus(error: unknown): number {
+  if (error && typeof error === 'object' && 'status' in error &&
+      (error.status === 401 || error.status === 403 || error.status === 503)) {
+    return error.status;
+  }
   const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
     ? error.code
     : '';
@@ -152,9 +156,12 @@ export function createPlatformVariableRoutes(deps: RouteDeps): BrokerHandlerMap 
       const grantId = grantHeader(request);
       if (!grantId) return sendError(response, context.requestId, 403, 'GRANT_REQUIRED');
       if (!operationsAvailable(service, context, response)) return;
+      const controller = new AbortController();
+      const abort = () => { if (!response.writableEnded) controller.abort(); };
+      response.once('close', abort);
       const result = await safeWrite(deps, context, response, () =>
-        service.getVariableInventory({ ctx: staffContext(context), grantId })
-      );
+        service.getVariableInventory({ ctx: staffContext(context), grantId, signal: controller.signal })
+      ).finally(() => response.off('close', abort));
       if (result) response.status(200).json(result.value);
     },
     'POST config-changes': async (context, request, response) => {
@@ -211,20 +218,28 @@ export function createPlatformVariableRoutes(deps: RouteDeps): BrokerHandlerMap 
       if (!changeId || !changeIdPattern.test(changeId) || !emptyBodySchema.safeParse(parseBody(request)).success) {
         return sendError(response, context.requestId, 400, 'INVALID_REQUEST');
       }
-      const grantId = grantHeader(request);
-      if (!grantId) return sendError(response, context.requestId, 403, 'GRANT_REQUIRED');
       if (!operationsAvailable(service, context, response)) return;
       try {
+        const ctx = staffContext(context);
+        const existing = await service.findPlatformConfigApply?.({ ctx, changeId });
+        if (existing) {
+          response.status(202).json(existing);
+          return;
+        }
+        const grantId = grantHeader(request);
+        if (!grantId) return sendError(response, context.requestId, 403, 'GRANT_REQUIRED');
         const started = await admitWrite(deps.admission, {
           kind: 'config_apply',
-          owner: `platform:config-apply:${context.requestId}`,
+          owner: `platform:config-apply:${changeId}`,
           holdUntil: 'reconciled',
-          work: async (reservationId, admission) => service.applyPlatformConfigChange({
-            ctx: staffContext(context),
+          work: async (reservationId) => service.applyPlatformConfigChange({
+            ctx,
             changeId,
             grantId,
             reservationId,
-            setSubjectRef: (subjectRef) => admission.setSubjectRef(subjectRef)
+            recheckSession: async () => deps.recheckSession
+              ? deps.recheckSession(context.principal)
+              : { ok: false, status: 503, code: 'SESSION_CHECK_UNAVAILABLE' }
           })
         });
         response.status(202).json(started);

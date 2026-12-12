@@ -6,6 +6,8 @@ import { createConnection, type Socket } from 'node:net';
 import {
   AGENT_PROTOCOL_VERSION,
   AgentActorSchema,
+  AgentApplyV2RequestSchema,
+  AgentApplyV2ResponseSchema,
   AgentCapabilitiesResponseSchema,
   AgentRequestSchema,
   AgentResponseSchema,
@@ -13,6 +15,7 @@ import {
   type AgentOperation,
   type AgentCapabilitiesResponse,
   type AgentRequestEnvelope,
+  type AgentApplyV2ResponseEnvelope,
   type AgentResponseEnvelope,
   type InventoryReadRequest,
   type InventoryReadResponse
@@ -24,10 +27,12 @@ import {
   ChangeSavedResponseSchema,
   ChangeStatusResponseSchema,
   ChangeValidationResponseSchema,
-  ApplyBlockClearedResponseSchema
+  ApplyBlockClearedResponseSchema,
+  PlatformChangeApplyRequestSchema
 } from '../../../../packages/config-contracts/src/changeProtocol.js';
 import type {
   ChangeApplyRequest,
+  PlatformChangeApplyRequest,
   ChangeCancelRequest,
   ChangeSaveRequest,
   ChangeStatusRequest,
@@ -86,6 +91,7 @@ export class ConfigAgentError extends Error {
       | 'AGENT_RESPONSE_MISMATCH'
       | 'AGENT_RESPONSE_SIGNATURE_INVALID'
       | 'AGENT_RESPONSE_EXPIRED'
+      | 'AGENT_ABORTED'
       | 'AGENT_REQUEST_INVALID'
       | 'CONFIG_AGENT_INCOMPATIBLE'
       | 'CONFIG_AGENT_REJECTED'
@@ -126,7 +132,10 @@ export function signAgentEnvelope(value: unknown, key: string | Buffer): string 
   return `hmac-sha256:v1:${digest}`;
 }
 
-function verifySignature(value: AgentResponseEnvelope, key: string | Buffer): boolean {
+function verifySignature(
+  value: AgentResponseEnvelope | AgentApplyV2ResponseEnvelope,
+  key: string | Buffer
+): boolean {
   const expected = Buffer.from(signAgentEnvelope(value, key), 'utf8');
   const actual = Buffer.from(value.signature, 'utf8');
   return expected.length === actual.length && timingSafeEqual(expected, actual);
@@ -224,12 +233,14 @@ export class ConfigAgentClient {
 
   async readInventory(
     actor: AgentActor,
-    filters: Omit<InventoryReadRequest, 'includeValues'> = {}
+    filters: Omit<InventoryReadRequest, 'includeValues'> = {},
+    signal?: AbortSignal
   ): Promise<InventoryReadResponse> {
     const response = await this.request({
       operation: 'inventory.read',
       body: { includeValues: true, ...filters },
-      actor
+      actor,
+      ...(signal ? { signal } : {})
     });
     if (!response.ok || response.operation !== 'inventory.read') {
       throw new ConfigAgentError('CONFIG_AGENT_REJECTED');
@@ -271,6 +282,52 @@ export class ConfigAgentClient {
     return parsed.data;
   }
 
+  async applyPlatformChange(input: PlatformChangeApplyRequest) {
+    const body = PlatformChangeApplyRequestSchema.parse(input);
+    const issuedAt = this.now();
+    const requestId = this.requestId();
+    const unsigned = {
+      version: 2 as const,
+      requestId,
+      issuedAt: issuedAt.toISOString(),
+      expiresAt: new Date(issuedAt.getTime() + Math.min(this.totalTimeoutMs, 30_000)).toISOString(),
+      actor: this.startupActor,
+      operation: 'change.apply' as const,
+      body,
+      hmacKeyId: this.hmacKeyId
+    };
+    const request = { ...unsigned, signature: signAgentEnvelope(unsigned, this.hmacKey) };
+    if (!AgentApplyV2RequestSchema.safeParse(request).success) {
+      throw new ConfigAgentError('AGENT_REQUEST_INVALID');
+    }
+    const response = await this.exchange(encodeFrame(request), requestId);
+    const parsed = AgentApplyV2ResponseSchema.safeParse(response);
+    if (!parsed.success) throw new ConfigAgentError('AGENT_PROTOCOL_INVALID');
+    if (
+      parsed.data.requestId !== requestId ||
+      parsed.data.operation !== 'change.apply' ||
+      parsed.data.hmacKeyId !== this.hmacKeyId ||
+      !verifySignature(parsed.data, this.hmacKey)
+    ) {
+      throw new ConfigAgentError('AGENT_RESPONSE_SIGNATURE_INVALID');
+    }
+    const issued = Date.parse(parsed.data.issuedAt);
+    const expires = Date.parse(parsed.data.expiresAt);
+    const currentTime = this.now().getTime();
+    if (
+      !Number.isFinite(issued) ||
+      !Number.isFinite(expires) ||
+      issued > currentTime + 30_000 ||
+      expires <= issued ||
+      expires > issued + 60_000 ||
+      expires <= currentTime
+    ) {
+      throw new ConfigAgentError('AGENT_RESPONSE_EXPIRED');
+    }
+    if (!parsed.data.ok) this.rejectResponse(parsed.data as never);
+    return ChangeApplyStartedResponseSchema.parse(parsed.data.body);
+  }
+
   async cancelChange(actor: AgentActor, input: ChangeCancelRequest) {
     const response = await this.request({ operation: 'change.cancel', body: input, actor });
     if (!response.ok || response.operation !== 'change.cancel') this.rejectResponse(response);
@@ -307,6 +364,7 @@ export class ConfigAgentClient {
     operation: AgentRequestEnvelope['operation'];
     body: Record<string, unknown>;
     actor: AgentActor;
+    signal?: AbortSignal;
   }): Promise<AgentResponseEnvelope> {
     const issuedAt = this.now();
     const requestId = this.requestId();
@@ -324,7 +382,7 @@ export class ConfigAgentClient {
     if (!AgentRequestSchema.safeParse(request).success) {
       throw new ConfigAgentError('AGENT_REQUEST_INVALID');
     }
-    const response = await this.exchange(encodeFrame(request), requestId);
+    const response = await this.exchange(encodeFrame(request), requestId, input.signal);
     const parsed = AgentResponseSchema.safeParse(response);
     if (!parsed.success) throw new ConfigAgentError('AGENT_PROTOCOL_INVALID');
     if (parsed.data.requestId !== requestId || parsed.data.operation !== input.operation) {
@@ -369,7 +427,7 @@ export class ConfigAgentClient {
     throw new ConfigAgentError('CONFIG_AGENT_REJECTED');
   }
 
-  private exchange(frame: Buffer, requestId: string): Promise<unknown> {
+  private exchange(frame: Buffer, requestId: string, signal?: AbortSignal): Promise<unknown> {
     return new Promise((resolve, reject) => {
       let socket: Socket | undefined;
       let settled = false;
@@ -379,12 +437,14 @@ export class ConfigAgentClient {
       const decoder = new FrameDecoder();
       let connectTimer: ReturnType<typeof setTimeout> | undefined;
       let readTimer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => fail('AGENT_ABORTED');
       const totalTimer = setTimeout(() => fail('AGENT_TOTAL_TIMEOUT'), this.totalTimeoutMs);
 
       const clearTimers = () => {
         clearTimeout(connectTimer);
         clearTimeout(readTimer);
         clearTimeout(totalTimer);
+        signal?.removeEventListener('abort', onAbort);
       };
       const fail = (code: ConfigAgentError['code']) => {
         if (settled) return;
@@ -397,6 +457,12 @@ export class ConfigAgentClient {
         clearTimeout(readTimer);
         readTimer = setTimeout(() => fail('AGENT_READ_TIMEOUT'), this.readTimeoutMs);
       };
+
+      if (signal?.aborted) {
+        fail('AGENT_ABORTED');
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       try {
         connectTimer = setTimeout(() => fail('AGENT_CONNECT_TIMEOUT'), this.connectTimeoutMs);

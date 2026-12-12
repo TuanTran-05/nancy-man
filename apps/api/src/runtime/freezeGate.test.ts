@@ -7,6 +7,7 @@ import {
   markDispatchNotSent,
   reconcileTerminalRuns,
   recoverOwnedStaleReservations,
+  recoverUnclaimedPlatformConfigReservations,
   startFreezeStateWriter
 } from './freezeGate.js';
 import { createInMemoryReservationStore } from './freezeGate.testing.js';
@@ -73,6 +74,27 @@ describe('withWriteAdmission', () => {
     expect(seen).toEqual([1]);
     expect(await store.countActive()).toBe(0);
     expect(store.rows()[0]).toMatchObject({ finishedReason: 'completed' });
+  });
+
+  it('reuses one open config apply reservation for the same stable owner', async () => {
+    const { store, admission } = setup();
+    const ids: string[] = [];
+    const work = async (reservationId: string) => {
+      await store.setSubjectRef(reservationId, 'run-stable');
+      ids.push(reservationId);
+      return { runId: 'run-stable' };
+    };
+    await admission.withWriteAdmission({
+      kind: 'config_apply', owner: 'platform:config-apply:change-33',
+      holdUntil: 'reconciled', work
+    });
+    await admission.withWriteAdmission({
+      kind: 'config_apply', owner: 'platform:config-apply:change-33',
+      holdUntil: 'reconciled', work
+    });
+    expect(ids[0]).toBe(ids[1]);
+    expect(store.rows()).toHaveLength(1);
+    expect(await store.countActive()).toBe(1);
   });
 
   it('frozen on first read => 503, no reservation, work not called', async () => {
@@ -271,6 +293,22 @@ describe('stale reservations', () => {
     expect(rows.find((r) => r.id === mine.id)?.finishedReason).toBe('owner_restarted');
     expect(rows.find((r) => r.id === broker.id)?.finishedAt).toBeNull();
     expect(rows.find((r) => r.id === apply.id)?.finishedAt).toBeNull();
+  });
+
+  it('releases only stale unclaimed Platform config reservations before IPC', async () => {
+    let t = Date.parse('2026-12-09T10:00:00Z');
+    const store = createInMemoryReservationStore({ now: () => new Date(t) });
+    const unclaimed = await store.insert('config_apply', 'platform:config-apply:change-unclaimed');
+    const claimed = await store.insert('config_apply', 'platform:config-apply:change-claimed');
+    await store.setSubjectRef(claimed.id, 'run-claimed');
+    const otherOwner = await store.insert('config_apply', 'legacy:apply');
+    t += 61_000;
+
+    await expect(recoverUnclaimedPlatformConfigReservations(store, { staleMs: 60_000 })).resolves.toBe(1);
+    const rows = store.rows();
+    expect(rows.find((row) => row.id === unclaimed.id)?.finishedReason).toBe('dispatch_failed');
+    expect(rows.find((row) => row.id === claimed.id)?.finishedAt).toBeNull();
+    expect(rows.find((row) => row.id === otherOwner.id)?.finishedAt).toBeNull();
   });
 });
 

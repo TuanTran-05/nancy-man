@@ -6,6 +6,7 @@ import {
   type ApplyCoordinatorDependencies,
   type StagedChangePayload
 } from './applyCoordinator.js';
+import type { ApplyState } from './applyStateMachine.js';
 
 const staged: StagedChangePayload = {
   changeId: 'CHG_APPLY_1',
@@ -200,6 +201,56 @@ describe('config-agent apply coordinator', () => {
     expect(new Set(verifiedRunIds)).toEqual(new Set(['RUN_APPLY_CONCURRENT_1']));
     expect(calls.filter((call) => call === 'write')).toHaveLength(1);
     expect(calls.filter((call) => call === 'action')).toHaveLength(1);
+  });
+
+  test('restartAfterDispatchDoesNotApplyTwice', async () => {
+    const persisted = new Map<string, { state: ApplyState; changeDigest: string; changeId: string }>();
+    let publishClaim!: () => void;
+    let releaseWrite!: () => void;
+    let writes = 0;
+    const claimPublished = new Promise<void>((resolve) => { publishClaim = resolve; });
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    const initial = dependencies({
+      persistEvent: async (event) => {
+        persisted.set(event.runId, {
+          state: event.state,
+          changeDigest: staged.changeDigest,
+          changeId: event.changeId
+        });
+        if (event.state === 'APPLYING') publishClaim();
+      },
+      writeSource: async () => { writes += 1; await writeGate; }
+    });
+    const firstCoordinator = createApplyCoordinator(initial.deps);
+    const input = {
+      changeId: staged.changeId,
+      runId: 'RUN_APPLY_RESTART',
+      changeDigest: staged.changeDigest
+    };
+    const firstOperation = firstCoordinator.resume(input);
+    await claimPublished;
+
+    const restarted = dependencies({
+      persistEvent: async () => undefined
+    });
+    Object.assign(restarted.deps, {
+      findExistingRun: async (runId: string) => {
+        const existing = persisted.get(runId);
+        return existing ? { changeId: existing.changeId, runId, ...existing } : null;
+      }
+    });
+    const existing = await restarted.deps.findExistingRun!(input.runId);
+    await expect(createApplyCoordinator(restarted.deps).apply(input)).rejects.toMatchObject({
+      code: 'APPLY_ALREADY_RUNNING'
+    });
+    expect(existing?.runId).toBe(input.runId);
+    expect(existing?.state).toBe('APPLYING');
+    expect(restarted.calls.filter((call) => call === 'write')).toHaveLength(0);
+    expect(restarted.calls.filter((call) => call === 'action')).toHaveLength(0);
+    releaseWrite();
+    const first = await firstOperation;
+    expect(first.runId).toBe(input.runId);
+    expect(writes).toBe(1);
   });
 
   test('checks the same reservation before rollback side effects', async () => {

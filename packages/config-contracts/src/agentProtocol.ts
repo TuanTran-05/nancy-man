@@ -10,6 +10,7 @@ import {
 import {
   AgentChangeOperationSchema,
   ChangeApplyRequestSchema,
+  PlatformChangeApplyRequestSchema,
   ChangeCancelRequestSchema,
   ChangeSaveRequestSchema,
   ChangeStatusRequestSchema,
@@ -207,6 +208,14 @@ export const AgentRequestSchema = z.discriminatedUnion('operation', [
 ]);
 export type AgentRequestEnvelope = z.infer<typeof AgentRequestSchema>;
 
+const platformApplyRequestEnvelopeSchema = requestEnvelopeBaseSchema.extend({
+  version: z.literal(2),
+  operation: z.literal('change.apply'),
+  body: PlatformChangeApplyRequestSchema
+});
+export const AgentApplyV2RequestSchema = platformApplyRequestEnvelopeSchema;
+export type AgentApplyV2RequestEnvelope = z.infer<typeof AgentApplyV2RequestSchema>;
+
 const responseEnvelopeBaseSchema = z
   .object({
     version: z.literal(AGENT_PROTOCOL_VERSION),
@@ -306,3 +315,18 @@ export const AgentResponseSchema = z.union([
   failedChangeResponseSchema
 ]);
 export type AgentResponseEnvelope = z.infer<typeof AgentResponseSchema>;
+
+const responseV2BaseSchema = responseEnvelopeBaseSchema.extend({ version: z.literal(2) });
+export const AgentApplyV2ResponseSchema = z.union([
+  responseV2BaseSchema.extend({
+    operation: z.literal('change.apply'),
+    ok: z.literal(true),
+    body: ChangeApplyStartedResponseSchema
+  }),
+  responseV2BaseSchema.extend({
+    operation: z.literal('change.apply'),
+    ok: z.literal(false),
+    error: protocolErrorSchema
+  })
+]);
+export type AgentApplyV2ResponseEnvelope = z.infer<typeof AgentApplyV2ResponseSchema>;

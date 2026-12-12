@@ -19,6 +19,7 @@ import {
   type ConfigChangeState
 } from '../../../../../packages/config-contracts/src/changeProtocol.js';
 import type { OpsRole } from '../../../../../packages/security/src/sessions.js';
+import type { OpsPrincipalRef } from '../../../../../packages/contracts/src/opsPrincipal.js';
 import { markDispatchNotSent } from '../../runtime/freezeGate.js';
 
 export type ConfigChangePrincipal = Readonly<{
@@ -27,13 +28,47 @@ export type ConfigChangePrincipal = Readonly<{
   role: OpsRole;
   ipHash: string;
   userAgentHash: string;
-}>;
+}> | Extract<OpsPrincipalRef, { kind: 'platform_staff' }>;
+
+export type PlatformApplySessionCheck =
+  | { ok: true; principal: { ref: Extract<OpsPrincipalRef, { kind: 'platform_staff' }> } }
+  | { ok: false; status: 401 | 403 | 503; code: string };
+
+export class PlatformApplySessionError extends Error {
+  constructor(readonly code: string, readonly status: 401 | 403 | 503) {
+    super(code);
+    this.name = 'PlatformApplySessionError';
+  }
+}
+
+/** Perform BrokerSessionRecheck immediately before the Config Agent IPC write. */
+export async function dispatchWithCurrentPlatformSession<T>(input: {
+  principal: Extract<OpsPrincipalRef, { kind: 'platform_staff' }>;
+  recheckSession: () => Promise<PlatformApplySessionCheck>;
+  dispatch: () => Promise<T>;
+}): Promise<T> {
+  let checked: PlatformApplySessionCheck;
+  try {
+    checked = await input.recheckSession();
+  } catch {
+    throw new PlatformApplySessionError('SESSION_CHECK_UNAVAILABLE', 503);
+  }
+  if (!checked.ok) throw new PlatformApplySessionError(checked.code, checked.status);
+  if (
+    checked.principal.ref.authUid !== input.principal.authUid ||
+    checked.principal.ref.sessionRef !== input.principal.sessionRef
+  ) {
+    throw new PlatformApplySessionError('SESSION_CHANGED', 401);
+  }
+  return input.dispatch();
+}
 
 export type ConfigChangeRepository = {
   createChange: (input: {
     id: string;
-    actorUserId: string;
-    actorSessionId: string;
+    actorUserId?: string;
+    actorSessionId?: string;
+    actor?: OpsPrincipalRef;
     applicationId: string;
     reason: string;
     supersedesChangeId?: string;
@@ -63,8 +98,9 @@ export type ConfigChangeRepository = {
     transitionId: string;
     eventId: string;
     runId: string;
-    actorUserId: string;
-    actorSessionId: string;
+    actorUserId?: string;
+    actorSessionId?: string;
+    actor?: OpsPrincipalRef;
     expectedVersion: number;
     to: ConfigChangeRecord['state'];
     resultCode?: string;
@@ -77,8 +113,9 @@ export type ConfigChangeRepository = {
   ) => Promise<readonly ChangeStatusEventRecord[]>;
   cancel?: (input: {
     changeId: string;
-    actorUserId: string;
-    actorSessionId: string;
+    actorUserId?: string;
+    actorSessionId?: string;
+    actor?: OpsPrincipalRef;
   }) => Promise<void>;
   clearApplyBlock?: (input: {
     appId: string;
@@ -91,16 +128,19 @@ export type ConfigChangeRepository = {
     failedRunId: string;
     failedChangeId: string;
     reasonCode: string;
-    blockedActorUserId: string;
+    blockedActorUserId?: string;
+    blockedActor?: OpsPrincipalRef;
   }) => Promise<boolean>;
   findLatestRunId?: (changeId: string) => Promise<string | null>;
+  findApplyRunId?: (changeId: string) => Promise<string | null>;
 };
 
 export type ConfigChangeRecord = Readonly<{
   id: string;
   applicationId: string;
-  actorUserId: string;
-  actorSessionId: string;
+  actorUserId: string | null;
+  actorSessionId: string | null;
+  actor: OpsPrincipalRef;
   state: ConfigChangeState;
   reason: string;
   changeDigest?: string | null;
@@ -173,6 +213,15 @@ export class ConfigChangeServiceError extends Error {
 }
 
 function actorFor(principal: ConfigChangePrincipal): AgentActor {
+  if ('kind' in principal) {
+    return {
+      userId: '00000000-0000-0000-0000-000000000000',
+      sessionId: '00000000-0000-0000-0000-000000000000',
+      role: 'ops_owner',
+      ipHash: `sha256:${'0'.repeat(64)}`,
+      userAgentHash: `sha256:${'0'.repeat(64)}`
+    };
+  }
   return {
     userId: principal.userId,
     sessionId: principal.sessionId,
@@ -180,6 +229,47 @@ function actorFor(principal: ConfigChangePrincipal): AgentActor {
     ipHash: principal.ipHash,
     userAgentHash: principal.userAgentHash
   };
+}
+
+function principalRef(principal: ConfigChangePrincipal): OpsPrincipalRef {
+  return 'kind' in principal
+    ? principal
+    : { kind: 'ops_user', userId: principal.userId, sessionId: principal.sessionId };
+}
+
+function repositoryActorFields(actor: OpsPrincipalRef):
+  | { actorUserId: string; actorSessionId: string }
+  | { actor: Extract<OpsPrincipalRef, { kind: 'platform_staff' }> } {
+  return actor.kind === 'platform_staff'
+    ? { actor }
+    : { actorUserId: actor.userId, actorSessionId: actor.sessionId };
+}
+
+function actorForRecord(record: ConfigChangeRecord): OpsPrincipalRef {
+  if (record.actor) return record.actor;
+  if (record.actorUserId && record.actorSessionId) {
+    return {
+      kind: 'ops_user',
+      userId: record.actorUserId,
+      sessionId: record.actorSessionId
+    };
+  }
+  throw new ConfigChangeServiceError('CONFIG_CHANGE_NOT_FOUND');
+}
+
+function ownsRecord(record: ConfigChangeRecord, principal: ConfigChangePrincipal): boolean {
+  const actor = principalRef(principal);
+  const owner = actorForRecord(record);
+  if (actor.kind !== owner.kind) return false;
+  return actor.kind === 'platform_staff' && owner.kind === 'platform_staff'
+    ? actor.authUid === owner.authUid && actor.sessionRef === owner.sessionRef
+    : actor.kind === 'ops_user' && owner.kind === 'ops_user'
+      ? actor.userId === owner.userId && actor.sessionId === owner.sessionId
+      : false;
+}
+
+function legacyActorUserId(actor: OpsPrincipalRef): string | undefined {
+  return actor.kind === 'ops_user' ? actor.userId : undefined;
 }
 
 function uuid(): string {
@@ -255,14 +345,14 @@ export class ConfigChangeService {
     reasonCode?: string;
   }): Promise<ConfigChangeRecord> {
     if (input.record.state === input.state) return input.record;
+    const applyRunId = await this.input.repository.findApplyRunId?.(input.record.id);
     const result = await this.input.repository.transition({
       changeId: input.record.id,
       applicationId: input.record.applicationId,
       transitionId: databaseUuid(`config-reconcile-transition:${input.seed}`),
       eventId: databaseUuid(`config-reconcile-event:${input.seed}`),
-      runId: databaseUuid(`config-reconcile-run:${input.record.id}`),
-      actorUserId: input.record.actorUserId,
-      actorSessionId: input.record.actorSessionId,
+      runId: applyRunId ?? databaseUuid(`config-reconcile-run:${input.record.id}`),
+      ...repositoryActorFields(actorForRecord(input.record)),
       expectedVersion: input.record.version,
       to: input.state,
       ...(input.reasonCode ? { resultCode: input.reasonCode.toUpperCase() } : {})
@@ -304,11 +394,14 @@ export class ConfigChangeService {
         failedRunId,
         failedChangeId: record.id,
         reasonCode: 'ROLLBACK_FAILED',
-        blockedActorUserId: record.actorUserId
+        blockedActor: actorForRecord(record),
+        ...(legacyActorUserId(actorForRecord(record))
+          ? { blockedActorUserId: legacyActorUserId(actorForRecord(record))! }
+          : {})
       });
-      if (blocked) {
+      if (blocked && legacyActorUserId(actorForRecord(record))) {
         await this.input.incident?.create({
-          actorUserId: record.actorUserId,
+          actorUserId: legacyActorUserId(record.actor)!,
           title: `Configuration rollback failed for ${record.applicationId}`,
           severity: 'critical',
           summary: 'Automatic configuration rollback failed; remediation is required.',
@@ -368,11 +461,14 @@ export class ConfigChangeService {
         failedRunId,
         failedChangeId: record.id,
         reasonCode: 'DISPATCH_FAILED',
-        blockedActorUserId: record.actorUserId
+        blockedActor: actorForRecord(record),
+        ...(legacyActorUserId(actorForRecord(record))
+          ? { blockedActorUserId: legacyActorUserId(actorForRecord(record))! }
+          : {})
       });
-      if (blocked) {
+      if (blocked && legacyActorUserId(actorForRecord(record))) {
         await this.input.incident?.create({
-          actorUserId: record.actorUserId,
+          actorUserId: legacyActorUserId(record.actor)!,
           title: `Configuration dispatch failed for ${record.applicationId}`,
           severity: 'critical',
           summary: 'Config Agent dispatch failed after database apply state was recorded.',
@@ -423,8 +519,7 @@ export class ConfigChangeService {
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1_000).toISOString();
     await this.input.repository.createChange({
       id: changeId,
-      actorUserId: input.principal.userId,
-      actorSessionId: input.principal.sessionId,
+      ...repositoryActorFields(principalRef(input.principal)),
       applicationId: input.applicationId,
       reason: input.reason,
       ...(input.supersedesChangeId ? { supersedesChangeId: input.supersedesChangeId } : {}),
@@ -452,10 +547,7 @@ export class ConfigChangeService {
   }): Promise<ChangeValidationResponse> {
     if (!this.input.draftEnabled) throw new ConfigChangeServiceError('CONFIG_CONTROL_DEGRADED');
     const record = requireOwnerRecord(await this.input.repository.findById(input.body.changeId));
-    if (
-      record.actorUserId !== input.principal.userId ||
-      record.actorSessionId !== input.principal.sessionId
-    ) {
+    if (!ownsRecord(record, input.principal)) {
       throw new ConfigChangeServiceError('CONFIG_CHANGE_NOT_FOUND');
     }
     try {
@@ -517,11 +609,7 @@ export class ConfigChangeService {
   async save(input: { principal: ConfigChangePrincipal; body: ChangeSaveRequest }) {
     if (!this.input.draftEnabled) throw new ConfigChangeServiceError('CONFIG_CONTROL_DEGRADED');
     const record = requireOwnerRecord(await this.input.repository.findById(input.body.changeId));
-    if (
-      record.state !== 'READY' ||
-      record.actorUserId !== input.principal.userId ||
-      record.actorSessionId !== input.principal.sessionId
-    ) {
+    if (record.state !== 'READY' || !ownsRecord(record, input.principal)) {
       throw new ConfigChangeServiceError('CONFIG_CHANGE_INVALID_STATE');
     }
     const saved = await this.input.agent.saveChange(actorFor(input.principal), input.body);
@@ -540,8 +628,7 @@ export class ConfigChangeService {
     if (
       record.state !== 'SAVED' ||
       record.changeDigest !== input.body.changeDigest ||
-      record.actorUserId !== input.principal.userId ||
-      record.actorSessionId !== input.principal.sessionId
+      !ownsRecord(record, input.principal)
     ) {
       throw new ConfigChangeServiceError('CONFIG_CHANGE_INVALID_STATE');
     }
@@ -558,8 +645,7 @@ export class ConfigChangeService {
         ),
         eventId: databaseUuid(`config-event:${input.body.changeId}:${input.body.idempotencyKey}`),
         runId: configApplyRunId(input.body.changeId, input.body.runId),
-        actorUserId: input.principal.userId,
-        actorSessionId: input.principal.sessionId,
+        ...repositoryActorFields(principalRef(input.principal)),
         expectedVersion: record.version,
         to: 'APPLYING'
       });
@@ -644,8 +730,7 @@ export class ConfigChangeService {
   async cancel(input: { principal: ConfigChangePrincipal; body: ChangeCancelRequest }) {
     const record = requireOwnerRecord(await this.input.repository.findById(input.body.changeId));
     if (
-      record.actorUserId !== input.principal.userId ||
-      record.actorSessionId !== input.principal.sessionId ||
+      !ownsRecord(record, input.principal) ||
       !['DRAFT', 'READY', 'SAVED'].includes(record.state)
     ) {
       throw new ConfigChangeServiceError('CONFIG_CHANGE_INVALID_STATE');
@@ -654,8 +739,7 @@ export class ConfigChangeService {
       const result = await this.input.agent.cancelChange(actorFor(input.principal), input.body);
       await this.input.repository.cancel?.({
         changeId: input.body.changeId,
-        actorUserId: input.principal.userId,
-        actorSessionId: input.principal.sessionId
+        ...repositoryActorFields(principalRef(input.principal))
       });
       return result;
     } catch (error) {
@@ -678,7 +762,7 @@ export class ConfigChangeService {
   }
 
   async clearApplyBlock(input: { principal: ConfigChangePrincipal; body: ClearApplyBlockRequest }) {
-    if (input.principal.role !== 'ops_owner')
+    if ('kind' in input.principal || input.principal.role !== 'ops_owner')
       throw new ConfigChangeServiceError('CONFIG_APPLICATION_BLOCKED');
     const cleared = await this.input.repository.clearApplyBlock?.({
       appId: input.body.appId,

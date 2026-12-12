@@ -81,6 +81,12 @@ export type ApplyCoordinatorDependencies = Readonly<{
   ) => Promise<void>;
   verifyReservation?: (input: Readonly<{ changeId: string; runId: string }>) =>
     Promise<ReservationVerifierDecision>;
+  /** Reads the durable per-run journal before a new RPC is allowed to dispatch. */
+  findExistingRun?: (runId: string) => Promise<Readonly<{
+    changeId: string;
+    changeDigest: string;
+    state: ApplyState;
+  }> | null>;
 }>;
 
 export type ApplyCoordinatorResult = Readonly<{
@@ -177,6 +183,29 @@ export function createApplyCoordinator(dependencies: ApplyCoordinatorDependencie
     if (prior) return prior;
     const running = runs.get(input.runId);
     if (running) return running;
+    const existing = await dependencies.findExistingRun?.(input.runId);
+    if (existing) {
+      if (existing.changeId !== input.changeId || existing.changeDigest !== input.changeDigest) {
+        throw new ApplyCoordinatorError('CHANGE_DIGEST_MISMATCH');
+      }
+      const outcome =
+        existing.state === 'COMPLETED'
+          ? 'completed'
+          : existing.state === 'ROLLED_BACK'
+            ? 'rolled_back'
+            : existing.state === 'ROLLBACK_FAILED'
+              ? 'rollback_failed'
+              : null;
+      if (!outcome) throw new ApplyCoordinatorError('APPLY_ALREADY_RUNNING');
+      const result = {
+        changeId: existing.changeId,
+        runId: input.runId,
+        state: existing.state,
+        outcome
+      } as const;
+      results.set(input.runId, result);
+      return result;
+    }
     const operation = performApply(input);
     runs.set(input.runId, operation);
     try {
@@ -420,7 +449,19 @@ export function createApplyCoordinator(dependencies: ApplyCoordinatorDependencie
   async function resume(
     input: Readonly<{ changeId: string; runId: string; changeDigest: string }>
   ): Promise<ApplyCoordinatorResult> {
-    return apply(input);
+    const prior = results.get(input.runId);
+    if (prior) return prior;
+    const running = runs.get(input.runId);
+    if (running) return running;
+    const operation = performApply(input);
+    runs.set(input.runId, operation);
+    try {
+      const completed = await operation;
+      results.set(input.runId, completed);
+      return completed;
+    } finally {
+      runs.delete(input.runId);
+    }
   }
 
   return { apply, resume };

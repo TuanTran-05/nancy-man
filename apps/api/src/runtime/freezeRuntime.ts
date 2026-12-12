@@ -7,6 +7,7 @@ import {
   createWriteAdmission,
   reconcileTerminalRuns,
   recoverOwnedStaleReservations,
+  recoverUnclaimedPlatformConfigReservations,
   startFreezeStateWriter,
   type ReadGate,
   type ReservationStore,
@@ -94,6 +95,7 @@ export function createFreezeRuntime(input: {
     store,
     async start() {
       await recoverOwnedStaleReservations(store, { ownerPrefix: 'legacy:', staleMs: 60_000 });
+      await recoverUnclaimedPlatformConfigReservations(store, { staleMs: 60_000 });
       writer = startFreezeStateWriter({
         readGate,
         write: (content) => writeStateFile(input.stateFilePath, content)
@@ -101,6 +103,7 @@ export function createFreezeRuntime(input: {
       void writer.tick();
       reconciler = setInterval(() => {
         void (async () => {
+          await recoverUnclaimedPlatformConfigReservations(store, { staleMs: 60_000 });
           // keep heartbeats of long-running apply reservations fresh while this daemon watches them
           for (const row of await store.listActive(60_000)) {
             if (!row.ambiguousAt && row.subjectRef) await store.heartbeat(row.id);
