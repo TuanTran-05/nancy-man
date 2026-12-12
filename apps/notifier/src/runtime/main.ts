@@ -123,19 +123,30 @@ export async function startOpsNotifier(
     const finished = (async () => {
       while (!stopping) {
         const now = new Date();
+        const currentRecipients = await alertRuntime.verifier
+          .listCurrentAdminRecipients()
+          .catch(() => ({
+            status: 'unavailable' as const,
+            reasonCode: 'VERIFIER_UNAVAILABLE' as const
+          }));
         await partitionScheduler.schedule(now);
         await withOpsAdmission({
           database,
           schemaVersion: generation.schemaVersion,
           epoch: generation.epoch,
-          work: async (transaction) =>
-            new PostgresAlertScheduler({
-              database: transaction,
-              outbox: new PostgresAlertOutbox({
-                query: transaction.query,
-                transaction: (operation) => operation(transaction)
-              })
-            }).schedule(now)
+          work: async (transaction) => {
+            const outbox = new PostgresAlertOutbox({
+              query: transaction.query,
+              transaction: (operation) => operation(transaction)
+            });
+            await new PostgresAlertScheduler({ database: transaction, outbox }).schedule(now);
+            if (currentRecipients.status === 'available') {
+              await outbox.enqueuePrivilegedEvents({
+                recipients: currentRecipients.recipients,
+                occurredAt: now
+              });
+            }
+          }
         });
         const senderEnabled = (await featureFlags.read()).alert_sender_pg === true;
         if (senderEnabled && !senderAbort.signal.aborted) {

@@ -1,4 +1,9 @@
 import type { TransactionalQueryDatabase } from '../../runtime/poolDatabase.js';
+import {
+  createPrivilegedOperationService,
+  type AdmitPrivilegedOperationInput,
+  type PrivilegedOperationService
+} from '../audit/privilegedOperationService.js';
 import type {
   PlatformTotpMode,
   PlatformTotpPendingFactor,
@@ -10,7 +15,21 @@ type QueryDatabase = Pick<TransactionalQueryDatabase, 'query' | 'transaction'>;
 const LOCK_NAMESPACE = 31_071;
 
 export class PostgresPlatformTotpRepository implements PlatformTotpRepository {
-  constructor(private readonly database: QueryDatabase) {}
+  private readonly privilegedOperations: Pick<
+    PrivilegedOperationService,
+    'admitPrivilegedOperationWithinTransaction' | 'completePrivilegedOperationWithinTransaction'
+  >;
+
+  constructor(
+    private readonly database: QueryDatabase,
+    privilegedOperations?: Pick<
+      PrivilegedOperationService,
+      'admitPrivilegedOperationWithinTransaction' | 'completePrivilegedOperationWithinTransaction'
+    >
+  ) {
+    this.privilegedOperations =
+      privilegedOperations ?? createPrivilegedOperationService({ database });
+  }
 
   async beginEnrollment(input: {
     authUid: string;
@@ -19,9 +38,27 @@ export class PostgresPlatformTotpRepository implements PlatformTotpRepository {
     encryptedSecret: string;
     expiresAt: Date;
     now: Date;
+    operation: AdmitPrivilegedOperationInput;
   }): Promise<{ factorGeneration: number }> {
     const result = await this.database.transaction(async (tx) => {
       await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, $2))', [input.authUid, LOCK_NAMESPACE]);
+      const expired = await tx.query<{ factorId: string; operationId: string | null }>(
+        `SELECT factor.factor_id AS "factorId", operation.operation_id AS "operationId"
+           FROM ops_platform_totp_factors AS factor
+           LEFT JOIN ops_privileged_operations AS operation ON operation.operation_id = factor.factor_id
+          WHERE factor.auth_uid = $1 AND factor.state = 'pending' AND factor.expires_at <= $2
+          ORDER BY factor.generation FOR UPDATE OF factor`,
+        [input.authUid, input.now]
+      );
+      for (const row of expired.rows) {
+        if (!row.operationId) continue;
+        await this.privilegedOperations.completePrivilegedOperationWithinTransaction(tx, {
+          operationId: row.operationId,
+          phase: 'failed',
+          resultCode: 'TOTP_ENROLLMENT_EXPIRED',
+          observedAt: input.now
+        });
+      }
       await tx.query(
         `DELETE FROM ops_platform_totp_factors
           WHERE auth_uid = $1 AND state = 'pending' AND expires_at <= $2`,
@@ -42,11 +79,13 @@ export class PostgresPlatformTotpRepository implements PlatformTotpRepository {
           WHERE auth_uid = $1 AND state = 'active' ORDER BY generation DESC LIMIT 1 FOR UPDATE`,
         [input.authUid]
       );
-      if (input.mode === 'enroll' && active.rows.length) throw new Error('ENROLLMENT_ALREADY_ACTIVE');
+      if (input.mode === 'enroll' && active.rows.length)
+        throw new Error('ENROLLMENT_ALREADY_ACTIVE');
       if (input.mode === 'enroll') {
         const pending = await tx.query<{ factor_id: string }>(
           `SELECT factor_id FROM ops_platform_totp_factors
-            WHERE auth_uid = $1 AND state = 'pending' LIMIT 1`, [input.authUid]
+            WHERE auth_uid = $1 AND state = 'pending' LIMIT 1`,
+          [input.authUid]
         );
         if (pending.rows.length) throw new Error('ENROLLMENT_PENDING');
       } else if (input.mode === 'rotate') {
@@ -87,14 +126,26 @@ export class PostgresPlatformTotpRepository implements PlatformTotpRepository {
       }
       const generation = await tx.query<{ next_generation: number }>(
         `SELECT COALESCE(max(generation), 0) + 1 AS next_generation
-           FROM ops_platform_totp_factors WHERE auth_uid = $1`, [input.authUid]
+           FROM ops_platform_totp_factors WHERE auth_uid = $1`,
+        [input.authUid]
       );
       const factorGeneration = Number(generation.rows[0]?.next_generation ?? 1);
       await tx.query(
         `INSERT INTO ops_platform_totp_factors
           (factor_id, auth_uid, generation, state, encrypted_secret, created_at, expires_at)
          VALUES ($1, $2, $3, 'pending', $4, $5, $6)`,
-        [input.factorId, input.authUid, factorGeneration, input.encryptedSecret, input.now, input.expiresAt]
+        [
+          input.factorId,
+          input.authUid,
+          factorGeneration,
+          input.encryptedSecret,
+          input.now,
+          input.expiresAt
+        ]
+      );
+      await this.privilegedOperations.admitPrivilegedOperationWithinTransaction(
+        tx,
+        input.operation
       );
       return { factorGeneration };
     });
@@ -135,10 +186,14 @@ export class PostgresPlatformTotpRepository implements PlatformTotpRepository {
     now: Date;
   }): Promise<void> {
     await this.database.transaction(async (tx) => {
-      await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, $2))', [input.authUid, LOCK_NAMESPACE]);
+      await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, $2))', [
+        input.authUid,
+        LOCK_NAMESPACE
+      ]);
       const active = await tx.query<{ factor_id: string }>(
         `SELECT factor_id FROM ops_platform_totp_factors
-          WHERE auth_uid = $1 AND state = 'active' LIMIT 1`, [input.authUid]
+          WHERE auth_uid = $1 AND state = 'active' LIMIT 1`,
+        [input.authUid]
       );
       if (active.rows.length) throw new Error('ENROLLMENT_ALREADY_ACTIVE');
       const pending = await tx.query<{ factor_id: string }>(
@@ -163,6 +218,12 @@ export class PostgresPlatformTotpRepository implements PlatformTotpRepository {
         [input.pendingId, input.authUid, input.factorGeneration, input.now]
       );
       if (!activated.rows.length) throw new Error('ENROLLMENT_EXPIRED');
+      await this.privilegedOperations.completePrivilegedOperationWithinTransaction(tx, {
+        operationId: input.pendingId,
+        phase: 'succeeded',
+        resultCode: 'TOTP_ENROLLED',
+        observedAt: input.now
+      });
     });
   }
 }

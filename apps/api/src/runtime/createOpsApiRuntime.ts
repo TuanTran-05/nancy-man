@@ -27,6 +27,7 @@ import {
 import { createReleasePublisherService } from '../modules/releases/releasePublisher.js';
 import { registerRelease } from '../modules/releases/releaseService.js';
 import { PostgresOpsAuditLedger } from '../modules/audit/postgresAuditLedger.js';
+import { createPrivilegedOperationService } from '../modules/audit/privilegedOperationService.js';
 import { PostgresSqlExecutionStore } from '../modules/sql/postgresSqlExecutionStore.js';
 import { SqlReadPreviewService } from '../modules/sql/readPreviewService.js';
 import { SqlWorkerClient } from '../modules/sql/workerClient.js';
@@ -87,6 +88,7 @@ export function createOpsApiRuntime(input: {
   app: ReturnType<typeof createOpsApi>;
   ingestApp: ReturnType<typeof createIngestOnlyApi>;
   platformGrants: PlatformGrantService;
+  privilegedOperations: ReturnType<typeof createPrivilegedOperationService>;
 } {
   const ingestStore = new PostgresIngestStore(input.database);
   const sessionRepository = new OpsSessionRepository(input.database, input.authSessionPepper);
@@ -105,7 +107,9 @@ export function createOpsApiRuntime(input: {
           subject: {
             capability: requested.capability,
             targetKey: requested.targetKey,
-            subjectDigest: opsGrantDigest('ops-grant-subject-v1\nvariables_reveal\ninventory\npolicy=1')
+            subjectDigest: opsGrantDigest(
+              'ops-grant-subject-v1\nvariables_reveal\ninventory\npolicy=1'
+            )
           },
           targetLabel: 'Variables inventory'
         };
@@ -118,13 +122,20 @@ export function createOpsApiRuntime(input: {
           subject: {
             capability: requested.capability,
             targetKey: requested.targetKey,
-            subjectDigest: opsGrantDigest(`ops-grant-subject-v1\ndatabase_pii\n${requested.targetKey}\npolicy=1`)
+            subjectDigest: opsGrantDigest(
+              `ops-grant-subject-v1\ndatabase_pii\n${requested.targetKey}\npolicy=1`
+            )
           },
-          targetLabel: requested.targetKey === 'ops' ? 'Ops database PII' : 'Production database PII'
+          targetLabel:
+            requested.targetKey === 'ops' ? 'Ops database PII' : 'Production database PII'
         };
       }
       throw new Error('Platform grant subject is not available until its owner task is integrated');
     }
+  });
+  const privilegedOperations = createPrivilegedOperationService({
+    database: input.database,
+    platformGrants
   });
   const accountAuthorization = new Map<
     string,
@@ -435,6 +446,7 @@ export function createOpsApiRuntime(input: {
   const ingest = { browser, server, browserCorsOrigins: input.config.browserCorsOrigins };
   return {
     platformGrants,
+    privilegedOperations,
     // Dedicated ingest-only listener (3102): same services as the legacy app, no other route.
     ingestApp: createIngestOnlyApi({
       ingest,

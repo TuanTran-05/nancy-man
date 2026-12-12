@@ -1,16 +1,22 @@
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
-import { stdin, stdout } from 'node:process';
+import { getuid, stdin, stdout } from 'node:process';
 
 import { Pool } from 'pg';
 
 import { getOpsPool } from '../../../../packages/db/src/client.js';
 import { FileSecretResolver } from '../../../../packages/security/src/fileSecretResolver.js';
-import { createPlatformTotpService, type PlatformStaffDirectory, type PlatformTotpService } from '../modules/auth/platformTotpService.js';
+import {
+  createPlatformTotpService,
+  type PlatformStaffDirectory,
+  type PlatformTotpService
+} from '../modules/auth/platformTotpService.js';
 import { PostgresPlatformTotpRepository } from '../modules/auth/postgresPlatformTotpRepository.js';
 import { readOpsRuntimeConfig } from '../runtime/runtimeConfig.js';
 import { createPoolDatabase } from '../runtime/poolDatabase.js';
 import type { CliIo, OpsCommandHandler } from './ops.js';
+import type { OpsPrincipalRef } from '../../../../packages/contracts/src/opsPrincipal.js';
 
 export type TotpTerminalIo = {
   isTty: boolean;
@@ -42,8 +48,25 @@ export async function runPlatformTotpCli(input: PlatformTotpCliInput): Promise<n
       input.io.writeStatus('PLATFORM_ADMIN_REQUIRED');
       return 1;
     }
+    if (typeof getuid !== 'function') {
+      input.io.writeStatus('PLATFORM_OPERATOR_ID_UNAVAILABLE');
+      return 1;
+    }
     const now = new Date();
-    const pending = await input.service.beginEnrollment({ authUid: input.authUid, mode: input.mode, now });
+    const operatorUid = getuid();
+    const actor: OpsPrincipalRef = {
+      kind: 'ops_user',
+      userId: `host-uid-${operatorUid}`,
+      sessionId: randomUUID()
+    };
+    const pending = await input.service.beginEnrollment({
+      authUid: input.authUid,
+      mode: input.mode,
+      now,
+      actor,
+      actorDisplay: `Host UID ${operatorUid}`,
+      requestId: randomUUID()
+    });
     await input.io.showQr(pending.otpauthUri);
     const code = (await input.io.readCode()).trim();
     const result = await input.service.confirmEnrollment({
@@ -84,18 +107,19 @@ type QrRendererSpawn = (
 export function createTotpQrRenderer(
   spawnProcess: QrRendererSpawn = spawn as unknown as QrRendererSpawn
 ): (uri: string) => Promise<void> {
-  return (uri) => new Promise((resolve, reject) => {
-    // The URI is sent over stdin only. It never appears in process arguments or a file.
-    const renderer = spawnProcess('qrencode', ['-t', 'ANSIUTF8'], {
-      stdio: ['pipe', 'inherit', 'inherit']
+  return (uri) =>
+    new Promise((resolve, reject) => {
+      // The URI is sent over stdin only. It never appears in process arguments or a file.
+      const renderer = spawnProcess('qrencode', ['-t', 'ANSIUTF8'], {
+        stdio: ['pipe', 'inherit', 'inherit']
+      });
+      renderer.once('error', () => reject(new Error('QR_RENDERER_UNAVAILABLE')));
+      renderer.once('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error('QR_RENDERER_FAILED'));
+      });
+      renderer.stdin.end(`${uri}\n`);
     });
-    renderer.once('error', () => reject(new Error('QR_RENDERER_UNAVAILABLE')));
-    renderer.once('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error('QR_RENDERER_FAILED'));
-    });
-    renderer.stdin.end(`${uri}\n`);
-  });
 }
 
 const showQrInTerminal = createTotpQrRenderer();
@@ -113,7 +137,8 @@ async function buildDefaultPlatformTotpCliDependencies(): Promise<{
   const config = readOpsRuntimeConfig(process.env);
   const resolver = new FileSecretResolver(config.secretDirectory);
   const platformDatabaseUrlReference =
-    process.env.OPS_PLATFORM_TOTP_ENROLLER_DATABASE_URL_REFERENCE ?? PLATFORM_TOTP_DATABASE_URL_REFERENCE;
+    process.env.OPS_PLATFORM_TOTP_ENROLLER_DATABASE_URL_REFERENCE ??
+    PLATFORM_TOTP_DATABASE_URL_REFERENCE;
   const [opsDatabaseUrl, platformDatabaseUrl, encryptionKeyText] = await Promise.all([
     resolver.resolve(config.databaseUrlReference),
     resolver.resolve(platformDatabaseUrlReference),

@@ -192,6 +192,11 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     checksum: '69b8e5513de8669e01eaef934cc11ec8b7b45978ac5125b3377f04abb42c9cda'
   },
   {
+    id: '0036_ops_privileged_outbox',
+    fileName: '0036_ops_privileged_outbox.sql',
+    checksum: 'f7381706975b108a7e239ec7e9315225a51b000a72d5cb1e6e0d25735d276d0e'
+  },
+  {
     id: '0037_ops_platform_totp',
     fileName: '0037_ops_platform_totp.sql',
     checksum: '6c8822a64ed461399b7832768fa7b77eb5f66dc2344b59f4cc9075416b7940d7'

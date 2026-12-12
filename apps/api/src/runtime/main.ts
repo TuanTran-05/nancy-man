@@ -12,6 +12,7 @@ import { FileSecretResolver } from './fileSecretResolver.js';
 import { createBrokerRuntime } from '../broker/brokerRuntime.js';
 import { createPoolDatabase } from './poolDatabase.js';
 import { startOpsListeners } from './listeners.js';
+import { createPrivilegedOperationReconciliationRuntime } from './privilegedOperationReconciliation.js';
 import {
   createFreezeRuntime,
   createVerifierPool,
@@ -344,6 +345,7 @@ export async function startOpsApi(
   let broker: ReturnType<typeof createBrokerRuntime> | undefined;
   let freeze: FreezeRuntime | undefined;
   const reservationVerifierServers: ReservationVerifierServer[] = [];
+  let privilegedReconciliation: ReturnType<typeof createPrivilegedOperationReconciliationRuntime> | undefined;
   try {
     pool = getOpsPool(credentials.databaseUrl);
     const runtimePool = pool;
@@ -416,6 +418,15 @@ export async function startOpsApi(
       ...(logBatch ? { logBatch } : {}),
       resolveSecret: (ref) => resolver.resolve(ref)
     });
+    privilegedReconciliation = createPrivilegedOperationReconciliationRuntime({
+      database,
+      operations: runtime.privilegedOperations,
+      onError: (error) => captureOpsException(error, {
+        code: 'UNHANDLED_OPS_EXCEPTION',
+        source: 'job'
+      })
+    });
+    await privilegedReconciliation.start();
     broker = credentials.broker
       ? createBrokerRuntime({
           consoleSecret: credentials.broker.consoleSecret,
@@ -445,6 +456,7 @@ export async function startOpsApi(
         closing ??= closeOpsApiResources({
           closeServer: async () => {
             const results = await Promise.allSettled([
+              ...(privilegedReconciliation ? [privilegedReconciliation.stop()] : []),
               listeners.close(),
               ...(runningBroker ? [runningBroker.close()] : []),
               ...reservationVerifierServers.map((server) => server.close())
@@ -469,14 +481,16 @@ export async function startOpsApi(
     });
     const startupPool = pool;
     const startupBroker = broker;
+    const startupReconciliation = privilegedReconciliation;
     await closeOpsApiResources({
       hasPrimaryFailure: true,
       primaryFailure: error,
-      ...(startupBroker || reservationVerifierServers.length > 0
+      ...(startupBroker || startupReconciliation || reservationVerifierServers.length > 0
         ? {
             closeServer: async () => {
               const results = await Promise.allSettled([
                 ...(startupBroker ? [startupBroker.close()] : []),
+                ...(startupReconciliation ? [startupReconciliation.stop()] : []),
                 ...reservationVerifierServers.map((server) => server.close())
               ]);
               const failure = results.find((result) => result.status === 'rejected');
