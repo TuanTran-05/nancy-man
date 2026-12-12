@@ -112,6 +112,7 @@ function sourceRepository(): { directory: string; sha: string; tree: string } {
     'deploy/ops/systemd/edutrack-ops-retention.service',
     'deploy/ops/systemd/edutrack-ops-retention.timer',
     'deploy/ops/systemd/edutrack-ops-notifier.service',
+    'deploy/ops/systemd/optional/edutrack-ops-notifier.service.d/90-alert-sender.conf',
     'deploy/ops/systemd/edutrack-ops-alert-verifier.service',
     'deploy/ops/systemd/edutrack-ops-alert-verifier.socket',
     'deploy/ops/systemd/edutrack-ops-alert-verifier-directory.service',
@@ -279,6 +280,7 @@ describe('immutable Ops prepare and activate assets', () => {
       'deploy/ops/scripts/install-systemd-assets.sh',
       'deploy/ops/scripts/deploy-release.sh',
       'deploy/ops/systemd/ops-config-agent.service',
+      'deploy/ops/systemd/optional/edutrack-ops-notifier.service.d/90-alert-sender.conf',
       'deploy/ops/systemd/edutrack-ops-logagent-writer.service',
       'deploy/ops/systemd/edutrack-ops-logagent-reader.service',
       'deploy/ops/logagent/sources.json'

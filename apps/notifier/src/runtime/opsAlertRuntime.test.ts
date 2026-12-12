@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { createOpsAlertRuntime } from './opsAlertRuntime.js';
+import { createLazyOpsAlertRuntime, createOpsAlertRuntime } from './opsAlertRuntime.js';
 import type { OpsAlertRecipientVerifier } from '../outbox/opsAlertRecipientVerifier.js';
 import type { SafeAlert } from '../channels/safeAlert.js';
 
@@ -28,6 +28,21 @@ const readyVerifier: OpsAlertRecipientVerifier = {
   listCurrentAdminRecipients: async () => ({ status: 'available', recipients: [] }),
   authorizeForSend: async () => ({ status: 'revoked' })
 };
+
+describe('createLazyOpsAlertRuntime', () => {
+  it('does not create the sender runtime until its feature gate is enabled', async () => {
+    const runtime = { send: vi.fn() };
+    const create = vi.fn(async () => runtime);
+    const getRuntime = createLazyOpsAlertRuntime(create);
+
+    await expect(getRuntime(false)).resolves.toBeUndefined();
+    expect(create).not.toHaveBeenCalled();
+
+    await expect(getRuntime(true)).resolves.toBe(runtime);
+    await expect(getRuntime(true)).resolves.toBe(runtime);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('createOpsAlertRuntime', () => {
   it('fails before runtime starts when the verifier socket is not ready', async () => {

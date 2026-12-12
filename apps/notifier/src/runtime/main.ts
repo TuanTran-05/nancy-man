@@ -22,7 +22,7 @@ import { PostgresAlertScheduler } from '../outbox/postgresAlertScheduler.js';
 import { createPostgresAlertDeliveryStore, dispatchPending } from '../outbox/dispatchPending.js';
 import { PostgresMetricDedupPartitionScheduler } from '../outbox/postgresMetricDedupPartitionScheduler.js';
 import type { OpsAlertRecipientVerifier } from '../outbox/opsAlertRecipientVerifier.js';
-import { createOpsAlertRuntime } from './opsAlertRuntime.js';
+import { createLazyOpsAlertRuntime, createOpsAlertRuntime } from './opsAlertRuntime.js';
 import {
   captureOpsException,
   createNotifierRuntimeTelemetry,
@@ -50,10 +50,12 @@ export async function startOpsNotifier(
   const config = readOpsRuntimeConfig(environment);
   const pollIntervalMs = readNotifierPollInterval(environment);
   const resolver = new FileSecretResolver(config.secretDirectory);
-  const alertRuntime = await createOpsAlertRuntime(environment, {
-    resolveSecret: (reference) => resolver.resolve(reference),
-    ...(dispatchDependencies.verifier ? { verifier: dispatchDependencies.verifier } : {})
-  });
+  const getAlertRuntime = createLazyOpsAlertRuntime(() =>
+    createOpsAlertRuntime(environment, {
+      resolveSecret: (reference) => resolver.resolve(reference),
+      ...(dispatchDependencies.verifier ? { verifier: dispatchDependencies.verifier } : {})
+    })
+  );
   const telemetryHmacSecret = config.telemetry.enabled
     ? await resolver.resolve(config.telemetry.hmacSecretReference)
     : undefined;
@@ -119,16 +121,17 @@ export async function startOpsNotifier(
     });
     let stopping = false;
     const senderAbort = new AbortController();
-    const send = dispatchDependencies.send ?? alertRuntime.send;
     const finished = (async () => {
       while (!stopping) {
         const now = new Date();
-        const currentRecipients = await alertRuntime.verifier
-          .listCurrentAdminRecipients()
-          .catch(() => ({
-            status: 'unavailable' as const,
-            reasonCode: 'VERIFIER_UNAVAILABLE' as const
-          }));
+        const senderEnabled = (await featureFlags.read()).alert_sender_pg === true;
+        const alertRuntime = await getAlertRuntime(senderEnabled);
+        const currentRecipients = alertRuntime
+          ? await alertRuntime.verifier.listCurrentAdminRecipients().catch(() => ({
+              status: 'unavailable' as const,
+              reasonCode: 'VERIFIER_UNAVAILABLE' as const
+            }))
+          : undefined;
         await partitionScheduler.schedule(now);
         await withOpsAdmission({
           database,
@@ -140,7 +143,7 @@ export async function startOpsNotifier(
               transaction: (operation) => operation(transaction)
             });
             await new PostgresAlertScheduler({ database: transaction, outbox }).schedule(now);
-            if (currentRecipients.status === 'available') {
+            if (senderEnabled && currentRecipients?.status === 'available') {
               await outbox.enqueuePrivilegedEvents({
                 recipients: currentRecipients.recipients,
                 occurredAt: now
@@ -148,12 +151,11 @@ export async function startOpsNotifier(
             }
           }
         });
-        const senderEnabled = (await featureFlags.read()).alert_sender_pg === true;
-        if (senderEnabled && !senderAbort.signal.aborted) {
+        if (senderEnabled && alertRuntime && !senderAbort.signal.aborted) {
           await dispatchPending({
             store: deliveryStore,
             verifier: alertRuntime.verifier,
-            send,
+            send: dispatchDependencies.send ?? alertRuntime.send,
             now,
             signal: senderAbort.signal,
             owner: 'ops_notifier'

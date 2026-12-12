@@ -6,6 +6,17 @@ import {
 } from '../outbox/opsAlertRecipientVerifier.js';
 import { readOpsAlertRuntimeConfig, type OpsAlertRuntimeConfig } from './notifierConfig.js';
 
+export function createLazyOpsAlertRuntime<T>(
+  factory: () => Promise<T>
+): (enabled: boolean) => Promise<T | undefined> {
+  let runtime: Promise<T> | undefined;
+  return async (enabled) => {
+    if (!enabled) return undefined;
+    runtime ??= factory();
+    return runtime;
+  };
+}
+
 export function createOpsAlertRuntime(
   environment: Readonly<Record<string, string | undefined>>,
   dependencies: {

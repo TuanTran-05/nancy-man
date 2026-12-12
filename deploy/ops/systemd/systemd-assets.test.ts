@@ -569,8 +569,12 @@ describe('canonical Ops systemd assets', () => {
     );
   });
 
-  it('wires the dedicated alert verifier through a notifier-only socket and read-only link source', async () => {
+  it('keeps alert sender credentials and verifier dependency behind an opt-in notifier drop-in', async () => {
     const notifier = await unit('notifier');
+    const senderDropIn = await readFile(
+      new URL('optional/edutrack-ops-notifier.service.d/90-alert-sender.conf', systemdDirectory),
+      'utf8'
+    );
     const verifier = await readFile(
       new URL('edutrack-ops-alert-verifier.service', systemdDirectory),
       'utf8'
@@ -629,14 +633,20 @@ describe('canonical Ops systemd assets', () => {
     expect(setting(socket, 'SocketUser')).toEqual(['edutrack-ops-alert-verifier']);
     expect(setting(socket, 'SocketGroup')).toEqual(['edutrack-ops-notifier']);
     expect(setting(socket, 'SocketMode')).toEqual(['0660']);
-    expect(notifier).toContain('Requires=edutrack-ops-alert-verifier.socket');
-    expect(notifier).toContain('PartOf=edutrack-ops-alert-verifier.socket');
-    expect(notifier).toContain(
-      'EnvironmentFile=/etc/edutrack-ops/notifier-alert.env'
+    expect(notifier).not.toContain('edutrack-ops-alert-verifier.socket');
+    expect(notifier).not.toContain('/etc/edutrack-ops/notifier-alert.env');
+    expect(setting(notifier, 'LoadCredential')).not.toContain(
+      'zalo-access-token:/etc/edutrack-ops/credentials/zalo-access-token'
     );
-    expect(notifier).toContain(
-      'LoadCredential=zalo-access-token:/etc/edutrack-ops/credentials/zalo-access-token'
-    );
+    expect(senderDropIn).toContain('Requires=edutrack-ops-alert-verifier.socket');
+    expect(senderDropIn).toContain('After=edutrack-ops-alert-verifier.socket');
+    expect(senderDropIn).toContain('PartOf=edutrack-ops-alert-verifier.socket');
+    expect(setting(senderDropIn, 'EnvironmentFile')).toEqual([
+      '/etc/edutrack-ops/notifier-alert.env'
+    ]);
+    expect(setting(senderDropIn, 'LoadCredential')).toEqual([
+      'zalo-access-token:/etc/edutrack-ops/credentials/zalo-access-token'
+    ]);
     expect(notifierEnvironment).toContain('OPS_ALERT_CHANNEL=zalo');
     expect(notifierEnvironment).toContain(
       'OPS_ALERT_ZALO_ACCESS_TOKEN_REFERENCE=zalo-access-token'
@@ -649,8 +659,10 @@ describe('canonical Ops systemd assets', () => {
     expect(directoryUnit).toContain(
       'ExecStart=/usr/bin/systemd-tmpfiles --create /srv/edutrack-ops/current/deploy/ops/systemd/edutrack-ops-alert-verifier.tmpfiles.conf'
     );
+    // The verifier service is installed for socket activation, but activation does not start it.
     expect(topology.units).toEqual(
       expect.arrayContaining([
+        'edutrack-ops-notifier.service',
         'edutrack-ops-alert-verifier.service',
         'edutrack-ops-alert-verifier-directory.service'
       ])

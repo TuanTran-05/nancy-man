@@ -14,7 +14,7 @@ const valid = {
 };
 
 describe('Ops alert runtime configuration', () => {
-  it('requires Zalo and a bounded trusted endpoint even when the sender flag is disabled', () => {
+  it('requires Zalo and a bounded trusted endpoint when sender configuration is loaded', () => {
     expect(() => readOpsAlertRuntimeConfig({ ...valid, OPS_ALERT_CHANNEL: undefined })).toThrow(
       'OPS_ALERT_CHANNEL'
     );

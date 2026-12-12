@@ -144,6 +144,7 @@ readonly DEPLOY_ASSETS=(
   deploy/ops/systemd/edutrack-ops-retention.service
   deploy/ops/systemd/edutrack-ops-retention.timer
   deploy/ops/systemd/edutrack-ops-notifier.service
+  deploy/ops/systemd/optional/edutrack-ops-notifier.service.d/90-alert-sender.conf
   deploy/ops/systemd/edutrack-ops-alert-verifier.service
   deploy/ops/systemd/edutrack-ops-alert-verifier.socket
   deploy/ops/systemd/edutrack-ops-alert-verifier-directory.service
