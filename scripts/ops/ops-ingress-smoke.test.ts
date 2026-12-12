@@ -45,8 +45,10 @@ if (parsed.pathname === '/api/v1/health') status = 200;
 if (parsed.pathname === '/api/v2/realtime/config') status = 200;
 if (parsed.pathname === '/api/v1/zalo/webhook') status = 403;
 if (parsed.pathname.startsWith('/receipt/')) status = 404;
-if (requestTarget === '/api/v1/payments/payos?action=status') status = 401;
-if (requestTarget === '/api/v1/auth?action=session') status = 401;
+if (method === 'GET' && parsed.pathname === '/api/v1/payments/payos/status') status = 401;
+else if (parsed.pathname.startsWith('/api/v1/payments/payos')) status = 404;
+if (method === 'GET' && parsed.pathname === '/api/v1/auth/session') status = 401;
+else if (parsed.pathname === '/api/v1/auth') status = 404;
 if (parsed.pathname === '/api/v1/ingest/server') {
   status = process.env.OPS_SMOKE_PLATFORM_404 === '1' ? 404 : 401;
   body = process.env.OPS_SMOKE_PLATFORM_404 === '1' ? '<!doctype html>' : '{"accepted":false,"code":"INVALID_SIGNATURE"}';
@@ -107,8 +109,8 @@ describe('Ops VPS ingress smoke', () => {
       'GET /api/v2/realtime/config',
       'POST /api/v1/zalo/webhook',
       'GET /receipt/__smoke_nonexistent__',
-      'GET /api/v1/payments/payos?action=status',
-      'GET /api/v1/auth?action=session',
+      'GET /api/v1/payments/payos/status',
+      'GET /api/v1/auth/session',
       'POST /api/v1/ingest/server',
       'OPTIONS /api/v1/ingest/browser https://vps.thienuy.edu.vn',
       'OPTIONS /api/v1/ingest/browser https://esp.thienuy.edu.vn',
@@ -133,8 +135,8 @@ describe('Ops VPS ingress smoke', () => {
     const files = fixture();
     expect(run(files, ['--record-baseline']).status).toBe(0);
     expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/' }).status).not.toBe(0);
-    expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/payments/payos' }).status).not.toBe(0);
-    expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/auth' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/payments/payos/status' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/auth/session' }).status).not.toBe(0);
     expect(run(files, [], { OPS_SMOKE_PLATFORM_404: '1' }).status).not.toBe(0);
     expect(run(files, [], { OPS_SMOKE_BAD_SHAPE: '1' }).status).not.toBe(0);
     expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/ingest/browser' }).status).not.toBe(0);

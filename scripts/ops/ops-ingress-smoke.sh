@@ -83,8 +83,8 @@ probe_neighbor realtime_config GET /api/v2/realtime/config
 probe_neighbor zalo_zns_unsigned POST /api/v1/zalo/webhook \
   --header 'Content-Type: application/json' --data-binary '{}'
 probe_neighbor missing_receipt GET /receipt/__smoke_nonexistent__
-probe_neighbor payos_status GET '/api/v1/payments/payos?action=status'
-probe_neighbor staff_session GET '/api/v1/auth?action=session'
+probe_neighbor payos_status GET /api/v1/payments/payos/status
+probe_neighbor staff_session GET /api/v1/auth/session
 
 status_is_2xx "${NEIGHBOR_STATUS[get_root]}" || fail 'GET / is not 2xx'
 status_is_2xx "${NEIGHBOR_STATUS[get_health]}" || fail 'GET /api/v1/health is not 2xx'
