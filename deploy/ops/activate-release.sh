@@ -73,14 +73,16 @@ if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then
   readonly HOST_PREFIX="$RELEASE_ROOT/installed"
   readonly FENCE_DIRECTORY="$HOST_PREFIX/nginx-freeze.d"
   readonly LOCK_DIRECTORY="$HOST_PREFIX/run"
-  if [[ -n "${EDUTRACK_OPS_TEST_RUNUSER:-}" ]]; then
-    RUNUSER="$(test_command "$EDUTRACK_OPS_TEST_RUNUSER")" || fail RELEASE_TEST_RUNUSER_INVALID
-  else
-    RUNUSER=''
+  SYSTEMD_RUN=''
+  if [[ -n "${EDUTRACK_OPS_TEST_SYSTEMD_RUN:-}" ]]; then
+    SYSTEMD_RUN="$(test_command "$EDUTRACK_OPS_TEST_SYSTEMD_RUN")" || fail RELEASE_TEST_SYSTEMD_RUN_INVALID
   fi
-  readonly RUNUSER
+  readonly SYSTEMD_RUN
+  readonly API_ENV_FILE="$RELEASE_ROOT/installed/etc/edutrack-ops/api.env"
+  readonly API_CREDENTIAL_DIRECTORY="$RELEASE_ROOT/installed/etc/edutrack-ops/credentials"
+  readonly API_WORKING_DIRECTORY="$RELEASE_ROOT/current"
 else
-  [[ -z "${EDUTRACK_OPS_RELEASE_TEST_ROOT:-}${EDUTRACK_OPS_TEST_SYSTEMCTL:-}${EDUTRACK_OPS_TEST_NGINX:-}" ]] || fail RELEASE_TEST_OVERRIDE_FORBIDDEN
+  [[ -z "${EDUTRACK_OPS_RELEASE_TEST_ROOT:-}${EDUTRACK_OPS_TEST_SYSTEMCTL:-}${EDUTRACK_OPS_TEST_NGINX:-}${EDUTRACK_OPS_TEST_SYSTEMD_RUN:-}${EDUTRACK_OPS_TEST_RUNUSER:-}" ]] || fail RELEASE_TEST_OVERRIDE_FORBIDDEN
   readonly RELEASE_ROOT=/srv/edutrack-ops
   readonly UNIT_DIRECTORY=/etc/systemd/system
   readonly NGINX_DIRECTORY=/etc/nginx/conf.d
@@ -88,13 +90,17 @@ else
   [[ -x /usr/bin/systemctl && -f /usr/bin/systemctl ]] || fail RELEASE_SYSTEMCTL_ABSENT
   [[ -x /usr/sbin/nginx && -f /usr/sbin/nginx ]] || fail RELEASE_NGINX_ABSENT
   [[ -x /usr/bin/systemd-analyze && -f /usr/bin/systemd-analyze ]] || fail RELEASE_SYSTEMD_ANALYZE_ABSENT
+  [[ -x /usr/bin/systemd-run && -f /usr/bin/systemd-run ]] || fail RELEASE_SYSTEMD_RUN_ABSENT
   readonly SYSTEMCTL=/usr/bin/systemctl
   readonly NGINX=/usr/sbin/nginx
   readonly SYSTEMD_ANALYZE=/usr/bin/systemd-analyze
   readonly HOST_PREFIX=''
   readonly FENCE_DIRECTORY=/etc/nginx/edutrack-freeze.d
   readonly LOCK_DIRECTORY=/run/edutrack-ops
-  readonly RUNUSER=/usr/sbin/runuser
+  readonly SYSTEMD_RUN=/usr/bin/systemd-run
+  readonly API_ENV_FILE=/etc/edutrack-ops/api.env
+  readonly API_CREDENTIAL_DIRECTORY=/etc/edutrack-ops/credentials
+  readonly API_WORKING_DIRECTORY=/srv/edutrack-ops/current
 fi
 readonly FREEZE_INCLUDE='include /etc/nginx/edutrack-freeze.d/*.conf;'
 readonly CLI_RELATIVE=apps/api/dist/bin/edutrack-ops
@@ -292,13 +298,56 @@ trap - EXIT
 
 # ---- Freeze fence (only once a release declares freezeFloor) --------------------------------
 # The DB freeze flag is read LIVE through the edutrack-ops CLI (never from /run/.../freeze-state),
-# as the service user. The CLI reads its own credential; nothing secret is on argv, env or logs.
+# inside a transient service with the API identity, EnvironmentFile and loaded credentials.
+# Credential values stay in systemd's credential directory, never in argv, env or logs.
 freeze_live() {
-  local cli="$FREEZE_CLI_RELEASE/$CLI_RELATIVE" out
-  local -a clean_env=(PATH=/usr/bin:/bin)
-  [[ -n "${EDUTRACK_OPS_RELEASE_TEST_ROOT:-}" ]] && clean_env+=("EDUTRACK_OPS_RELEASE_TEST_ROOT=$EDUTRACK_OPS_RELEASE_TEST_ROOT")
-  [[ -f "$cli" && -x "$cli" && ! -L "$cli" && -n "$RUNUSER" && -x "$RUNUSER" ]] || return 1
-  out="$(env -i "${clean_env[@]}" "$RUNUSER" -u edutrack-ops-api -- "$cli" freeze status --live 2>/dev/null)" || return 1
+  local cli="$FREEZE_CLI_RELEASE/$CLI_RELATIVE" out credential
+  local -a systemd_args=(
+    --quiet
+    --wait
+    --pipe
+    --collect
+    --service-type=oneshot
+    --unit=edutrack-ops-freeze-probe
+    --uid=edutrack-ops-api
+    --gid=edutrack-ops-api
+    --working-directory="$API_WORKING_DIRECTORY"
+    --property="EnvironmentFile=$API_ENV_FILE"
+    --property=Environment=OPS_SECRET_DIRECTORY=%d
+    --property="SupplementaryGroups=edutrack-config-api edutrack-ops-sql"
+    --property=TimeoutStartSec=15s
+    --property=TimeoutStopSec=5s
+    --property=NoNewPrivileges=yes
+    --property=PrivateTmp=yes
+    --property=ProtectHome=yes
+    --property=ProtectSystem=strict
+    --property="RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"
+  )
+  # Keep these references aligned with edutrack-ops-api.service.
+  local -a credentials=(
+    ops-database-url
+    ops-session-pepper
+    ops-rate-limit-pepper
+    ops-auth-session-pepper
+    ops-mfa-encryption-key
+    ops-password-fingerprint-pepper
+    ops-legacy-monitoring-hmac
+    browser-context-edutrack-v1
+    config-agent-protocol-hmac
+    ops-telemetry-hmac
+  )
+  [[ -f "$cli" && -x "$cli" && ! -L "$cli" && -n "$SYSTEMD_RUN" && -x "$SYSTEMD_RUN" ]] || return 1
+  if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then
+    test_directory_path "$API_CREDENTIAL_DIRECTORY"
+  fi
+  [[ -f "$API_ENV_FILE" && ! -L "$API_ENV_FILE" && -d "$API_CREDENTIAL_DIRECTORY" && ! -L "$API_CREDENTIAL_DIRECTORY" ]] || return 1
+  for credential in "${credentials[@]}"; do
+    systemd_args+=(--property="LoadCredential=$credential:$API_CREDENTIAL_DIRECTORY/$credential")
+  done
+  if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then
+    systemd_args+=(--property="Environment=EDUTRACK_OPS_RELEASE_TEST_ROOT=$RELEASE_ROOT")
+  fi
+  out="$(env -i PATH=/usr/bin:/bin "$SYSTEMD_RUN" "${systemd_args[@]}" "$cli" freeze status --live 2>/dev/null)" || return 1
   [[ "$out" == on || "$out" == off ]] || return 1
   printf '%s\n' "$out"
 }

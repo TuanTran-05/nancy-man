@@ -29,6 +29,18 @@ const CORE_UNITS = [
   'edutrack-ops-sql-worker.service',
   'edutrack-ops-migrate.service'
 ];
+const API_CREDENTIALS = [
+  'ops-database-url',
+  'ops-session-pepper',
+  'ops-rate-limit-pepper',
+  'ops-auth-session-pepper',
+  'ops-mfa-encryption-key',
+  'ops-password-fingerprint-pepper',
+  'ops-legacy-monitoring-hmac',
+  'browser-context-edutrack-v1',
+  'config-agent-protocol-hmac',
+  'ops-telemetry-hmac'
+] as const;
 const INGEST_UNIT = 'edutrack-ops-ingest.service';
 const MAN_VHOST = 'man.thienuy.edu.vn-api.conf';
 const RETIRED_FLAG = '/etc/edutrack-ops/man-retired';
@@ -98,7 +110,9 @@ printf '%s\\n' "$*" >> "$ROOT/cli-argv.log"
 env >> "$ROOT/cli-env.log"
 LOCK="$ROOT/installed/run/activate.lock"
 if flock -n "$LOCK" true 2>/dev/null; then echo free >> "$ROOT/cli-lock.log"; else echo held >> "$ROOT/cli-lock.log"; fi
-[ -f "$ROOT/credential" ] || exit 1
+: "\${OPS_SECRET_DIRECTORY:?OPS_SECRET_DIRECTORY is required}"
+: "\${OPS_DATABASE_URL_REFERENCE:?OPS_DATABASE_URL_REFERENCE is required}"
+[ -f "$OPS_SECRET_DIRECTORY/$OPS_DATABASE_URL_REFERENCE" ] || exit 1
 [ ! -f "$ROOT/freeze-exit" ] || exit "$(cat "$ROOT/freeze-exit")"
 n=$(( $(cat "$ROOT/freeze-count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$ROOT/freeze-count"
@@ -204,6 +218,14 @@ function setup(options: {
   mkdirSync(join(root, 'installed/systemd'), { recursive: true });
   mkdirSync(join(root, 'installed/nginx'), { recursive: true });
   mkdirSync(join(root, 'installed/run'), { recursive: true });
+  const apiConfig = join(root, 'installed/etc/edutrack-ops');
+  mkdirSync(join(apiConfig, 'credentials'), { recursive: true });
+  writeFileSync(join(apiConfig, 'api.env'), 'OPS_DATABASE_URL_REFERENCE=ops-database-url\n');
+  for (const credential of API_CREDENTIALS) {
+    if (credential !== 'ops-database-url' || options.credential !== false) {
+      writeFileSync(join(apiConfig, 'credentials', credential), 'test credential ' + SECRET + '\n');
+    }
+  }
   if (options.target.freezeFloor) {
     for (const vhost of previousTopo?.nginx.vhosts ?? []) {
       writeFileSync(
@@ -216,7 +238,6 @@ function setup(options: {
     mkdirSync(join(root, 'installed/nginx-freeze.d'), { recursive: true });
     if (options.fence) writeFileSync(join(root, 'installed/nginx-freeze.d/00-freeze.conf'), 'return 503;\n');
   }
-  if (options.credential !== false) writeFileSync(join(root, 'credential'), `postgresql://u:${SECRET}@db/x\n`);
   writeFileSync(join(root, 'freeze-sequence'), `${(options.freeze ?? ['off']).join('\n')}\n`);
   writeFileSync(join(root, 'active.txt'), `${(options.active ?? []).join('\n')}\n`);
   writeFileSync(join(root, 'nginx-T.txt'), options.nginxT ?? GOOD_NGINX);
@@ -246,11 +267,40 @@ esac
 exit 0`
   );
   executable(
-    join(root, 'stubs/runuser'),
-    `printf '%s\\n' "$*" >> "$EDUTRACK_OPS_RELEASE_TEST_ROOT/runuser.log"
-[ "$1" = -u ] && shift 2
-[ "$1" = -- ] && shift
-exec "$@"`
+    join(root, 'stubs/systemd-run'),
+    `args="$*"
+test_root=''
+environment_file=''
+declare -a credentials=()
+while (($#)); do
+  case "$1" in
+    --property=Environment=EDUTRACK_OPS_RELEASE_TEST_ROOT=*) test_root="\${1#*=Environment=EDUTRACK_OPS_RELEASE_TEST_ROOT=}" ;;
+    --property=EnvironmentFile=*) environment_file="\${1#*=EnvironmentFile=}" ;;
+    --property=LoadCredential=*) credentials+=("\${1#*=LoadCredential=}") ;;
+    --*) ;;
+    *) command="$1"; shift; break ;;
+  esac
+  shift
+done
+[ -n "$test_root" ] || exit 90
+printf '%s\\n' "$args" >> "$test_root/systemd-run.log"
+env >> "$test_root/systemd-run-env.log"
+[ "$environment_file" = "$test_root/installed/etc/edutrack-ops/api.env" ] || exit 91
+[ ! -f "$test_root/probe-timeout" ] || exit 124
+set -a
+. "$environment_file"
+set +a
+mkdir -p "$test_root/credential-directory"
+for credential in "\${credentials[@]}"; do
+  name="\${credential%%:*}"
+  source="\${credential#*:}"
+  [ "$source" = "$test_root/installed/etc/edutrack-ops/credentials/$name" ] || exit 92
+  [ -f "$source" ] || exit 93
+  cp -- "$source" "$test_root/credential-directory/$name" || exit 94
+done
+export OPS_SECRET_DIRECTORY="$test_root/credential-directory"
+export EDUTRACK_OPS_RELEASE_TEST_ROOT="$test_root"
+exec "$command" "$@"`
   );
   return { root, prev, next };
 }
@@ -268,7 +318,7 @@ function runActivate(
       EDUTRACK_OPS_RELEASE_TEST_ROOT: s.root,
       EDUTRACK_OPS_TEST_SYSTEMCTL: join(s.root, 'stubs/systemctl'),
       EDUTRACK_OPS_TEST_NGINX: join(s.root, 'stubs/nginx'),
-      EDUTRACK_OPS_TEST_RUNUSER: join(s.root, 'stubs/runuser')
+      EDUTRACK_OPS_TEST_SYSTEMD_RUN: join(s.root, 'stubs/systemd-run')
     },
     encoding: 'utf8'
   });
@@ -401,8 +451,8 @@ describe('topology-driven activate-release', () => {
     const result = runActivate(s);
     expect(result.status).toBe(5);
     expect(result.stderr).toContain('FREEZE_STATE_UNKNOWN');
-    expect(read(join(s.root, 'runuser.log'))).toContain(
-      `${join(s.prev, 'apps/api/dist/bin/edutrack-ops')} freeze status --live`
+    expect(read(join(s.root, 'systemd-run.log'))).toContain(
+      join(s.prev, 'apps/api/dist/bin/edutrack-ops') + ' freeze status --live'
     );
     expect(reloads(result.calls)).toBe(0);
     const assume = runActivate(s, ['--assume-no-freeze']);
@@ -435,11 +485,45 @@ describe('topology-driven activate-release', () => {
     });
     const result = runActivate(s);
     expect(result.status).toBe(0);
-    const log = read(join(s.root, 'runuser.log'));
+    const log = read(join(s.root, 'systemd-run.log'));
     const targetCli = join(s.next, 'apps/api/dist/bin/edutrack-ops');
-    expect(log.split('\n').filter((line) => line.includes(`${targetCli} freeze status --live`))).toHaveLength(2);
-    expect(log).toContain('-u edutrack-ops-api');
-    for (const text of [log, read(join(s.root, 'cli-argv.log')), read(join(s.root, 'cli-env.log')), result.stdout, result.stderr, result.calls]) {
+    expect(log.split('\n').filter((line) => line.includes(targetCli + ' freeze status --live'))).toHaveLength(2);
+    expect(log).toContain('--uid=edutrack-ops-api');
+    expect(log).toContain('--gid=edutrack-ops-api');
+    expect(log).toContain('--property=SupplementaryGroups=edutrack-config-api edutrack-ops-sql');
+    expect(log).toContain('--working-directory=' + join(s.root, 'current'));
+    expect(log).toContain(
+      '--property=EnvironmentFile=' + join(s.root, 'installed/etc/edutrack-ops/api.env')
+    );
+    expect(log).toContain('--property=Environment=OPS_SECRET_DIRECTORY=%d');
+    const systemdRunEnvironment = read(join(s.root, 'systemd-run-env.log'));
+    expect(systemdRunEnvironment).toContain('PATH=/usr/bin:/bin');
+    expect(
+      systemdRunEnvironment
+        .trim()
+        .split('\n')
+        .every((entry) => /^(?:PWD|SHLVL|PATH|_)=/u.test(entry))
+    ).toBe(true);
+    const cliEnvironment = read(join(s.root, 'cli-env.log'));
+    expect(cliEnvironment).toContain('OPS_DATABASE_URL_REFERENCE=ops-database-url');
+    expect(cliEnvironment).toContain('OPS_SECRET_DIRECTORY=' + join(s.root, 'credential-directory'));
+    for (const credential of API_CREDENTIALS) {
+      expect(log).toContain(
+        'LoadCredential=' +
+          credential +
+          ':' +
+          join(s.root, 'installed/etc/edutrack-ops/credentials', credential)
+      );
+    }
+    for (const text of [
+      log,
+      systemdRunEnvironment,
+      read(join(s.root, 'cli-argv.log')),
+      cliEnvironment,
+      result.stdout,
+      result.stderr,
+      result.calls
+    ]) {
       expect(text).not.toContain(SECRET);
     }
 
@@ -453,6 +537,23 @@ describe('topology-driven activate-release', () => {
     const missing = runActivate(noCredential);
     expect(missing.status).toBe(5);
     expect(missing.stderr).toContain('FREEZE_STATE_UNKNOWN');
+  });
+
+  it('fails closed when the bounded systemd freeze probe times out', () => {
+    const s = setup({
+      previous: topology({ freezeFloor: true }),
+      previousCli: true,
+      target: topology({ freezeFloor: true }),
+      targetCli: true
+    });
+    writeFileSync(join(s.root, 'probe-timeout'), '');
+
+    const result = runActivate(s);
+
+    expect(result.status).toBe(5);
+    expect(result.stderr).toContain('FREEZE_STATE_UNKNOWN');
+    expect(read(join(s.root, 'systemd-run.log'))).toContain('--property=TimeoutStartSec=15s');
+    expect(reloads(result.calls)).toBe(0);
   });
 
   it('holds the activate lock for every freeze read between preflight and reload', () => {
@@ -621,6 +722,7 @@ describe('topology-driven activate-release', () => {
     expect(result.status).toBe(0);
     expect(read(join(s.root, 'cli-env.log'))).not.toContain(SECRET);
     expect(read(join(s.root, 'cli-env.log'))).not.toContain('OPS_PLATFORM_VERIFIER');
+    expect(read(join(s.root, 'systemd-run-env.log'))).not.toContain('OPS_PLATFORM_VERIFIER');
   });
 
   it('after man is retired only the vps block is required', () => {
