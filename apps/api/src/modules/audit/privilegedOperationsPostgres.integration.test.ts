@@ -843,6 +843,148 @@ describePostgres.sequential('OM-37 privileged operations on isolated PostgreSQL'
     }
   }, 30_000);
 
+  it('recovers a signed checkpoint after PostgreSQL rolls back the anchor update', async () => {
+    const retentionDatabaseName = `orch_om37r_recovery_${process.pid}_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+    await admin!.query(`DROP DATABASE IF EXISTS ${retentionDatabaseName}`);
+    await admin!.query(`CREATE DATABASE ${retentionDatabaseName}`);
+    const retentionUrl = new URL(adminUrl!);
+    retentionUrl.pathname = `/${retentionDatabaseName}`;
+    const retentionPool = new Pool({ connectionString: retentionUrl.toString(), max: 4 });
+    try {
+      for (const id of migrationIds) {
+        const migration = opsMigrationManifest.find((entry) => entry.id === id)!;
+        await retentionPool.query(migration.sql);
+      }
+      let clock = new Date('2026-01-01T00:00:00.000Z');
+      const retentionDatabase = createPoolDatabase(retentionPool);
+      const operations = createPrivilegedOperationService({
+        database: retentionDatabase,
+        now: () => clock
+      });
+      const appendCompleted = async (safeTarget: string, subjectDigest: string) => {
+        const operationId = randomUUID();
+        await operations.admitPrivilegedOperation({
+          operationId,
+          actor: principal,
+          action: 'totp_reset',
+          safeTarget,
+          subjectDigest,
+          requestId: `REQ_${randomUUID()}`
+        });
+        await operations.completePrivilegedOperation({
+          operationId,
+          phase: 'succeeded',
+          resultCode: 'TOTP_ENROLLED',
+          observedAt: new Date(clock.getTime() + 1_000)
+        });
+        return operationId;
+      };
+
+      await appendCompleted('admin:first-expired', '1'.repeat(64));
+      clock = new Date('2026-12-12T00:00:00.000Z');
+      await operations.admitPrivilegedOperation({
+        operationId: randomUUID(),
+        actor: principal,
+        action: 'totp_reset',
+        safeTarget: 'admin:first-current',
+        subjectDigest: '2'.repeat(64),
+        requestId: `REQ_${randomUUID()}`
+      });
+
+      let externalCheckpoint: {
+        checkpoint: PrivilegedAuditBoundaryCheckpoint;
+        keyId: string;
+        signature: string;
+      } | null = null;
+      const sign = vi.fn(async (canonicalPayload: string) => ({
+        keyId: 'test-key-v1',
+        signature: `fixture-signature-${createHash('sha256').update(canonicalPayload).digest('hex')}`
+      }));
+      const writeOutsideDatabase = vi.fn(async (value: {
+        checkpoint: PrivilegedAuditBoundaryCheckpoint;
+        keyId: string;
+        signature: string;
+      }) => {
+        externalCheckpoint = value;
+      });
+      const ports = {
+        sign,
+        readLatestCheckpoint: async () => externalCheckpoint,
+        verify: async (input: { canonicalPayload: string; keyId: string; signature: string }) =>
+          input.keyId === 'test-key-v1' &&
+          input.signature ===
+            `fixture-signature-${createHash('sha256').update(input.canonicalPayload).digest('hex')}`,
+        writeOutsideDatabase
+      };
+
+      const initial = await prunePrivilegedAudit({ database: retentionDatabase, now: clock, ports });
+      expect(initial.prunedEntries).toBe(2);
+      const firstAnchor = await retentionPool.query<{ audit_sequence: string }>(
+        'SELECT audit_sequence::text FROM ops_privileged_audit_anchor WHERE singleton = true'
+      );
+      expect(firstAnchor.rows[0]?.audit_sequence).toBe(externalCheckpoint?.checkpoint.auditSequence);
+
+      clock = new Date('2026-12-20T00:00:00.000Z');
+      await appendCompleted('admin:second-expired', '3'.repeat(64));
+      clock = new Date('2027-08-12T00:00:00.000Z');
+      await operations.admitPrivilegedOperation({
+        operationId: randomUUID(),
+        actor: principal,
+        action: 'totp_reset',
+        safeTarget: 'admin:second-current',
+        subjectDigest: '4'.repeat(64),
+        requestId: `REQ_${randomUUID()}`
+      });
+      await retentionPool.query(`
+        CREATE FUNCTION fail_om37r_anchor_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'OM37R_TEST_ANCHOR_WRITE_FAILURE'; END
+        $$
+      `);
+      await retentionPool.query(`
+        CREATE TRIGGER fail_om37r_anchor_write
+        BEFORE INSERT OR UPDATE ON ops_privileged_audit_anchor
+        FOR EACH ROW EXECUTE FUNCTION fail_om37r_anchor_write()
+      `);
+
+      await expect(
+        prunePrivilegedAudit({ database: retentionDatabase, now: clock, ports })
+      ).rejects.toThrow('OM37R_TEST_ANCHOR_WRITE_FAILURE');
+      const pendingCheckpoint = externalCheckpoint;
+      expect(pendingCheckpoint?.checkpoint.auditSequence).not.toBe(firstAnchor.rows[0]?.audit_sequence);
+      expect(writeOutsideDatabase).toHaveBeenCalledTimes(2);
+      expect(
+        (await retentionPool.query('SELECT count(*)::int AS count FROM ops_privileged_audit_entries'))
+          .rows[0]?.count
+      ).toBe(4);
+      expect(
+        (await retentionPool.query(
+          'SELECT audit_sequence::text FROM ops_privileged_audit_anchor WHERE singleton = true'
+        )).rows[0]?.audit_sequence
+      ).toBe(firstAnchor.rows[0]?.audit_sequence);
+
+      await retentionPool.query('DROP TRIGGER fail_om37r_anchor_write ON ops_privileged_audit_anchor');
+      await retentionPool.query('DROP FUNCTION fail_om37r_anchor_write()');
+      const recovered = await prunePrivilegedAudit({ database: retentionDatabase, now: clock, ports });
+      expect(recovered.prunedEntries).toBe(3);
+      expect(recovered.checkpointId).toBe(pendingCheckpoint?.checkpoint.checkpointId);
+      expect(externalCheckpoint).toEqual(pendingCheckpoint);
+      expect(sign).toHaveBeenCalledTimes(2);
+      expect(writeOutsideDatabase).toHaveBeenCalledTimes(2);
+      expect(
+        (await retentionPool.query(
+          'SELECT audit_sequence::text FROM ops_privileged_audit_anchor WHERE singleton = true'
+        )).rows[0]?.audit_sequence
+      ).toBe(pendingCheckpoint?.checkpoint.auditSequence);
+      expect(
+        (await retentionPool.query('SELECT count(*)::int AS count FROM ops_privileged_audit_entries'))
+          .rows[0]?.count
+      ).toBe(1);
+    } finally {
+      await retentionPool.end();
+      await admin!.query(`DROP DATABASE IF EXISTS ${retentionDatabaseName}`);
+    }
+  }, 30_000);
+
   it('writes a signed six-month boundary before purging and preserves the next chain link', async () => {
     const retentionDatabaseName = `orch_om37_retention_${process.pid}_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
     await admin!.query(`DROP DATABASE IF EXISTS ${retentionDatabaseName}`);
