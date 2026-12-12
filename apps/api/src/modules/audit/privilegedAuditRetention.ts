@@ -250,8 +250,7 @@ export async function prunePrivilegedAudit(input: {
       `SELECT audit_sequence AS "auditSequence", id AS "eventId", occurred_at AS "occurredAt",
               entry_hash AS "entryHash"
        FROM ops_privileged_audit_entries
-       WHERE audit_sequence = $1 AND id = $2 AND entry_hash = $3
-       FOR UPDATE`,
+       WHERE audit_sequence = $1 AND id = $2 AND entry_hash = $3`,
       [boundary.auditSequence, boundary.eventId, boundary.entryHash]
     );
     if (!current.rows[0]) {

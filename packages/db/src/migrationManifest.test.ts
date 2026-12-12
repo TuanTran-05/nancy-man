@@ -202,6 +202,11 @@ const expectedTrustRoot = [
     '0038_ops_platform_grants',
     '0038_ops_platform_grants.sql',
     '2bd7617d8ed11f23455327f92ecde4c50de87b8777ff2057e319376084504530'
+  ],
+  [
+    '0041_ops_privileged_audit_retention',
+    '0041_ops_privileged_audit_retention.sql',
+    'ec95e13fbd9c20e4f67886c4890a613506fe06697187bb07681a8d8f0f27293f'
   ]
 ] as const;
 
@@ -256,7 +261,7 @@ describe('Ops migration manifest', () => {
   });
 
   it('registers the OM-21, OM-25B, OM-27, OM-28 and OM-37 migrations after 0029', () => {
-    expect(opsMigrationTrustRoot.slice(-9).map(({ id }) => id)).toEqual([
+    expect(opsMigrationTrustRoot.slice(-10).map(({ id }) => id)).toEqual([
       '0030_ops_log_store',
       '0031_ops_log_quota',
       '0032_ops_schema_admission',
@@ -265,7 +270,8 @@ describe('Ops migration manifest', () => {
       '0035_ops_alert_sender',
       '0036_ops_privileged_outbox',
       '0037_ops_platform_totp',
-      '0038_ops_platform_grants'
+      '0038_ops_platform_grants',
+      '0041_ops_privileged_audit_retention'
     ]);
     const sqlOf = (id: string) =>
       opsMigrationManifest.find((migration) => migration.id === id)!.sql;

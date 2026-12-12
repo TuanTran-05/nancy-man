@@ -205,6 +205,11 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     id: '0038_ops_platform_grants',
     fileName: '0038_ops_platform_grants.sql',
     checksum: '2bd7617d8ed11f23455327f92ecde4c50de87b8777ff2057e319376084504530'
+  },
+  {
+    id: '0041_ops_privileged_audit_retention',
+    fileName: '0041_ops_privileged_audit_retention.sql',
+    checksum: 'ec95e13fbd9c20e4f67886c4890a613506fe06697187bb07681a8d8f0f27293f'
   }
 ];
 

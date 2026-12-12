@@ -86,6 +86,7 @@ for required in \
   apps/notifier/dist/apps/notifier/src/runtime/main.js \
   apps/notifier/dist/apps/notifier/src/runtime/opsAlertVerifierMain.js \
   apps/processor/dist/apps/processor/src/runtime/main.js \
+  apps/processor/dist/apps/processor/src/jobs/privilegedAuditRetention.js \
   apps/sql-worker/dist/apps/sql-worker/src/index.js \
   apps/web/dist/server/web-entry.js \
   apps/web/dist/server/collector-entry.js \
@@ -143,6 +144,8 @@ readonly DEPLOY_ASSETS=(
   deploy/ops/systemd/edutrack-ops-processor.service
   deploy/ops/systemd/edutrack-ops-retention.service
   deploy/ops/systemd/edutrack-ops-retention.timer
+  deploy/ops/systemd/edutrack-ops-u6-retention.service
+  deploy/ops/systemd/edutrack-ops-u6-retention.timer
   deploy/ops/systemd/edutrack-ops-notifier.service
   deploy/ops/systemd/edutrack-ops-alert-verifier.service
   deploy/ops/systemd/edutrack-ops-alert-verifier.socket

@@ -83,6 +83,35 @@ function canConnectUnixSocket(input: {
 }
 
 describe('canonical Ops systemd assets', () => {
+  it('ships U6 retention behind a disabled timer and a dark retention_purge flag', async () => {
+    const service = await readFile(new URL('edutrack-ops-u6-retention.service', systemdDirectory), 'utf8');
+    const timer = await readFile(new URL('edutrack-ops-u6-retention.timer', systemdDirectory), 'utf8');
+    const topology = JSON.parse(
+      await readFile(new URL('../release-topology.json', import.meta.url), 'utf8')
+    ) as { units: string[]; sockets: string[] };
+
+    expect(setting(service, 'User')).toEqual(['edutrack-ops-retention']);
+    expect(setting(service, 'Group')).toEqual(['edutrack-ops-retention']);
+    expect(setting(service, 'ExecStart')).toEqual([
+      '/usr/bin/node /srv/edutrack-ops/current/apps/processor/dist/apps/processor/src/jobs/privilegedAuditRetention.js --apply'
+    ]);
+    expect(setting(service, 'LoadCredential')).toEqual([
+      'ops-retention-database-url:/etc/edutrack-ops/credentials/ops-retention-database-url',
+      'ops-u6-checkpoint-signing-key:/etc/edutrack-ops/credentials/ops-u6-checkpoint-signing-key'
+    ]);
+    expect(setting(service, 'ReadWritePaths')).toEqual([
+      '/var/lib/edutrack-ops-u6-retention'
+    ]);
+    expect(setting(service, 'StateDirectory')).toEqual(['edutrack-ops-u6-retention']);
+    expect(setting(service, 'StateDirectoryMode')).toEqual(['0700']);
+    expect(service).not.toMatch(/postgres(?:ql)?:\/\//iu);
+    expect(timer).toContain('OnCalendar=*-*-* 05:00:00');
+    expect(timer).toContain('Unit=edutrack-ops-u6-retention.service');
+    expect(timer).not.toContain('[Install]');
+    expect(topology.units).not.toContain('edutrack-ops-u6-retention.service');
+    expect(topology.units).not.toContain('edutrack-ops-u6-retention.timer');
+  });
+
   it('runs config-agent smoke commands in isolated credentialed transient units', async () => {
     const deploy = await readFile(new URL('../scripts/deploy-release.sh', import.meta.url), 'utf8');
 
