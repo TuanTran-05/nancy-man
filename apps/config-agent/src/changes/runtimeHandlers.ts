@@ -873,6 +873,33 @@ export function createRuntimeMutationHandlers(
     }
   };
 
+  const checkRollbackHealth = async (input: {
+    runId: string;
+    checkIds: readonly string[];
+  }): Promise<{ passed: boolean; reasonCode?: string }> => {
+    const previous = previousBuildReleases.get(input.runId);
+    const expected = previous?.releaseId
+      ? /^(?<sourceSha>[0-9a-f]{40})-cfg-(?<configDigest>[0-9a-f]{64})$/u.exec(previous.releaseId)
+      : undefined;
+    const results = await health.run({
+      runId: input.runId,
+      checkIds: expected
+        ? input.checkIds
+        : input.checkIds.filter((checkId) => checkId !== 'release.identity'),
+      ...(expected?.groups?.configDigest && previous?.releaseId
+        ? {
+            expectedReleaseId: previous.releaseId,
+            expectedConfigDigest: expected.groups.configDigest
+          }
+        : {})
+    });
+    const failed = results.find((result) => result.outcome === 'failed');
+    return {
+      passed: !failed,
+      ...(failed ? { reasonCode: failed.reasonCode } : {})
+    };
+  };
+
   const coordinator = createApplyCoordinator({
     ...(options.verifyReservation ? { verifyReservation: options.verifyReservation } : {}),
     findExistingRun: async (runId) => {
@@ -968,29 +995,7 @@ export function createRuntimeMutationHandlers(
         ...(failed ? { reasonCode: failed.reasonCode } : {})
       };
     },
-    rollbackHealth: async ({ runId, checkIds }) => {
-      const previous = previousBuildReleases.get(runId);
-      const expected = previous?.releaseId
-        ? /^(?<sourceSha>[0-9a-f]{40})-cfg-(?<configDigest>[0-9a-f]{64})$/u.exec(previous.releaseId)
-        : undefined;
-      const results = await health.run({
-        runId,
-        checkIds: expected
-          ? checkIds
-          : checkIds.filter((checkId) => checkId !== 'release.identity'),
-        ...(expected?.groups?.configDigest && previous?.releaseId
-          ? {
-              expectedReleaseId: previous.releaseId,
-              expectedConfigDigest: expected.groups.configDigest
-            }
-          : {})
-      });
-      const failed = results.find((result) => result.outcome === 'failed');
-      return {
-        passed: !failed,
-        ...(failed ? { reasonCode: failed.reasonCode } : {})
-      };
-    },
+    rollbackHealth: checkRollbackHealth,
     restoreSnapshot: async ({ snapshot }) => {
       for (const source of snapshot.sources) await writer.restore(source);
     },
@@ -1008,7 +1013,8 @@ export function createRuntimeMutationHandlers(
     readJournal: async () => journalRecords(),
     coordinator: {
       resume: async (record) => {
-        if (!record.hasWrites) {
+        // Writes can finish after SNAPSHOTTED is durable and before WRITTEN reaches the journal.
+        if (!record.hasWrites && record.state !== 'SNAPSHOTTED') {
           const result = await coordinator.resume({
             changeId: record.changeId,
             runId: record.runId,
@@ -1063,6 +1069,13 @@ export function createRuntimeMutationHandlers(
               });
             }
           }
+          const rollbackHealth = await checkRollbackHealth({
+            runId: record.runId,
+            checkIds: change.checkIds
+          });
+          if (!rollbackHealth.passed) {
+            throw new Error(rollbackHealth.reasonCode ?? 'ROLLBACK_HEALTH_FAILED');
+          }
           await persistEvent({
             changeId: record.changeId,
             runId: record.runId,
@@ -1076,6 +1089,14 @@ export function createRuntimeMutationHandlers(
             code: 'UNHANDLED_OPS_EXCEPTION',
             source: 'job',
             status: 500
+          });
+          await snapshotStore.markRollbackFailed(`SNAP_${record.runId}`).catch((error) => {
+            captureOpsException(error, {
+              code: 'UNHANDLED_PROMISE_REJECTION',
+              source: 'job',
+              status: 500
+            });
+            return undefined;
           });
           await persistEvent({
             changeId: record.changeId,
