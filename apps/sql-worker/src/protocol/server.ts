@@ -6,7 +6,7 @@ import type {
   WorkerCommand,
   WorkerResponse
 } from '../../../../packages/contracts/src/workerProtocol.js';
-import { authenticateWorkerCommand } from './authenticateCommand.js';
+import { authenticateWorkerCommand, parseWorkerCommand } from './authenticateCommand.js';
 import { encodeFrame, FrameDecoder } from './framing.js';
 
 const SQL_WORKER_COMMAND_TIMEOUT_MS = 25_000;
@@ -29,7 +29,7 @@ async function removeStaleSocket(path: string): Promise<void> {
   }
 }
 
-function commandFailure(commandId: string, error: unknown): WorkerResponse {
+function commandFailure(commandId: string, version: 1 | 2, error: unknown): WorkerResponse {
   const code =
     typeof error === 'object' &&
     error !== null &&
@@ -39,11 +39,15 @@ function commandFailure(commandId: string, error: unknown): WorkerResponse {
       ? error.code
       : 'WORKER_COMMAND_FAILED';
   return {
-    protocolVersion: 1,
+    protocolVersion: version,
     commandId,
     ok: false,
     error: { code, safeMessage: 'Command could not be processed' }
   };
+}
+
+function protocolVersion(command: WorkerCommand): 1 | 2 {
+  return command.protocolVersion;
 }
 
 export async function startWorkerProtocolServer(input: {
@@ -59,16 +63,16 @@ export async function startWorkerProtocolServer(input: {
     socket.on('data', async (chunk: Buffer) => {
       try {
         for (const value of decoder.push(chunk)) {
-          const command = value as WorkerCommand;
-          const valid = await authenticateWorkerCommand({
+          const command = parseWorkerCommand(value);
+          const valid = command ? await authenticateWorkerCommand({
             command,
             secret: input.secret,
             consumeNonce: (nonce) => input.consumeNonce(`sql-worker:${nonce}`)
-          });
+          }) : false;
           let response: WorkerResponse;
-          if (!valid) {
+          if (!command || !valid) {
             response = {
-              protocolVersion: 1,
+              protocolVersion: command ? protocolVersion(command) : 1,
               commandId: command?.commandId ?? 'unknown',
               ok: false,
               error: { code: 'WORKER_COMMAND_DENIED', safeMessage: 'Command denied' }
@@ -76,7 +80,7 @@ export async function startWorkerProtocolServer(input: {
           } else {
             try {
               response = {
-                protocolVersion: 1,
+                protocolVersion: protocolVersion(command),
                 commandId: command.commandId,
                 ok: true,
                 result: await input.handle(command)
@@ -85,9 +89,10 @@ export async function startWorkerProtocolServer(input: {
               captureOpsException(error, {
                 code: 'UNHANDLED_OPS_EXCEPTION',
                 source: 'job',
-                status: 500
+                status: 500,
+                errorMode: 'code-only'
               });
-              response = commandFailure(command.commandId, error);
+              response = commandFailure(command.commandId, protocolVersion(command), error);
             }
           }
           socket.write(encodeFrame(response));

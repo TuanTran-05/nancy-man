@@ -99,6 +99,64 @@
   },
   {
     "method": "GET",
+    "pattern": "^database/targets$",
+    "suffix": "database/targets",
+    "mutation": false,
+    "maxBodyBytes": 65536,
+    "stream": false
+  },
+  {
+    "method": "GET",
+    "pattern": "^database/(edutrack_production|ops)/schema$",
+    "suffix": "database/:targetId/schema",
+    "mutation": false,
+    "maxBodyBytes": 65536,
+    "stream": false
+  },
+  {
+    "method": "POST",
+    "pattern": "^database/(edutrack_production|ops)/rows/query$",
+    "suffix": "database/:targetId/rows/query",
+    "mutation": false,
+    "maxBodyBytes": 65536,
+    "stream": false
+  },
+  {
+    "method": "POST",
+    "pattern": "^database/(edutrack_production|ops)/relations/query$",
+    "suffix": "database/:targetId/relations/query",
+    "mutation": false,
+    "maxBodyBytes": 65536,
+    "stream": false
+  },
+  {
+    "method": "POST",
+    "pattern": "^database/pii-reveal$",
+    "suffix": "database/pii-reveal",
+    "mutation": true,
+    "maxBodyBytes": 65536,
+    "stream": false,
+    "grantHeader": true
+  },
+  {
+    "method": "DELETE",
+    "pattern": "^database/pii-reveal$",
+    "suffix": "database/pii-reveal",
+    "mutation": true,
+    "maxBodyBytes": 65536,
+    "stream": false
+  },
+  {
+    "method": "POST",
+    "pattern": "^sql/read-preview$",
+    "suffix": "sql/read-preview",
+    "mutation": true,
+    "maxBodyBytes": 65536,
+    "stream": false,
+    "grantHeader": true
+  },
+  {
+    "method": "GET",
     "pattern": "^zalo/link$",
     "suffix": "zalo/link",
     "mutation": false

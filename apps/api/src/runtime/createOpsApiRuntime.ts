@@ -47,6 +47,7 @@ import {
   configFingerprint
 } from '../modules/variables/postgresConfigChangeRepository.js';
 import { DatabaseExplorerService } from '../modules/database/databaseExplorerService.js';
+import type { PlatformDatabaseRouteDependencies } from '../modules/database/platformDatabaseRoutes.js';
 import {
   createPlatformGrantService,
   opsGrantDigest,
@@ -89,6 +90,7 @@ export function createOpsApiRuntime(input: {
   ingestApp: ReturnType<typeof createIngestOnlyApi>;
   platformGrants: PlatformGrantService;
   privilegedOperations: ReturnType<typeof createPrivilegedOperationService>;
+  platformDatabase?: Omit<PlatformDatabaseRouteDependencies, 'flags' | 'admission' | 'identities'>;
 } {
   const ingestStore = new PostgresIngestStore(input.database);
   const sessionRepository = new OpsSessionRepository(input.database, input.authSessionPepper);
@@ -128,6 +130,16 @@ export function createOpsApiRuntime(input: {
           },
           targetLabel:
             requested.targetKey === 'ops' ? 'Ops database PII' : 'Production database PII'
+        };
+      }
+      if (
+        requested.capability === 'sql_read_preview' &&
+        (requested.targetKey === 'edutrack_production' || requested.targetKey === 'ops') &&
+        /^[a-f0-9]{64}$/u.test(requested.subjectDigest)
+      ) {
+        return {
+          subject: requested,
+          targetLabel: `${requested.targetKey === 'ops' ? 'Ops' : 'Production'} SQL read preview`
         };
       }
       throw new Error('Platform grant subject is not available until its owner task is integrated');
@@ -447,6 +459,7 @@ export function createOpsApiRuntime(input: {
   return {
     platformGrants,
     privilegedOperations,
+    ...(sqlWorker ? { platformDatabase: { worker: sqlWorker, operations: privilegedOperations } } : {}),
     // Dedicated ingest-only listener (3102): same services as the legacy app, no other route.
     ingestApp: createIngestOnlyApi({
       ingest,

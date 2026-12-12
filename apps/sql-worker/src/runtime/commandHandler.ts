@@ -1,6 +1,7 @@
 import type { DatabaseTargetId } from '../../../../packages/contracts/src/databaseExplorer.js';
 import { isDatabaseTargetId } from '../../../../packages/contracts/src/databaseExplorer.js';
 import type {
+  PlatformSqlWorkerActor,
   SqlWorkerActor,
   WorkerCommand
 } from '../../../../packages/contracts/src/workerProtocol.js';
@@ -14,7 +15,8 @@ import {
   databaseRelatedRowsPayloadSchema,
   databaseRowsPayloadSchema,
   databaseSchemaPayloadSchema,
-  databaseTargetsPayloadSchema
+  databaseTargetsPayloadSchema,
+  platformSqlReadPayloadSchema
 } from '../../../../packages/contracts/src/databaseExplorerSchemas.js';
 import type { ZodType } from 'zod';
 
@@ -50,8 +52,9 @@ type ExplorerWorker =
       enabled: true;
       targets?: () => Promise<unknown>;
       schema: (targetId: DatabaseTargetId) => Promise<unknown>;
-      rows: (payload: DatabaseRowsRequest, actor: SqlWorkerActor) => Promise<unknown>;
-      relatedRows: (payload: DatabaseRelatedRowsRequest, actor: SqlWorkerActor) => Promise<unknown>;
+      rows: (payload: DatabaseRowsRequest, actor: SqlWorkerActor | PlatformSqlWorkerActor) => Promise<unknown>;
+      relatedRows: (payload: DatabaseRelatedRowsRequest, actor: SqlWorkerActor | PlatformSqlWorkerActor) => Promise<unknown>;
+      previewRead?: (payload: { targetId: DatabaseTargetId; sql: string }) => Promise<unknown>;
     };
 
 export class SqlWorkerCommandError extends Error {
@@ -170,6 +173,71 @@ export function createSqlWorkerCommandHandler(input: {
   handle: (command: WorkerCommand) => Promise<unknown>;
 }['handle'] {
   return async (command) => {
+    if (command.protocolVersion === 2) {
+      const actor = command.actor;
+      if (actor.kind !== 'platform_staff') {
+        throw new SqlWorkerCommandError('WORKER_COMMAND_DENIED');
+      }
+      if (command.kind === 'database.targets') {
+        if (actor.capability !== 'database_read' || actor.targetId !== undefined || !input.explorer?.targets) {
+          throw new SqlWorkerCommandError('WORKER_COMMAND_DENIED');
+        }
+        parseExplorerPayload(databaseTargetsPayloadSchema, command.payload);
+        return validateExplorerResult(
+          databaseExplorerCommandSchemas['database.targets'].result,
+          await input.explorer.targets()
+        );
+      }
+      if (command.kind === 'sql.previewRead') {
+        if (
+          actor.capability !== 'sql_read_preview' ||
+          !input.explorer?.enabled ||
+          !input.explorer.previewRead
+        ) throw new SqlWorkerCommandError('WORKER_COMMAND_DENIED');
+        const parsed = platformSqlReadPayloadSchema.safeParse(command.payload);
+        if (!parsed.success || parsed.data.targetId !== actor.targetId) {
+          throw new SqlWorkerCommandError('WORKER_COMMAND_INVALID');
+        }
+        return input.explorer.previewRead(parsed.data);
+      }
+      if (!input.explorer?.enabled) throw new SqlWorkerCommandError('DATABASE_EXPLORER_DISABLED');
+      if (command.kind === 'database.schema') {
+        if (actor.capability === 'sql_read_preview') throw new SqlWorkerCommandError('WORKER_COMMAND_DENIED');
+        const payload = parseExplorerPayload(databaseSchemaPayloadSchema, command.payload, true);
+        if (payload.targetId !== actor.targetId) throw new SqlWorkerCommandError('WORKER_COMMAND_DENIED');
+        return validateExplorerResult(
+          databaseExplorerCommandSchemas['database.schema'].result,
+          await input.explorer.schema(payload.targetId)
+        );
+      }
+      if (command.kind === 'database.rows') {
+        const payload = parseExplorerPayload(databaseRowsPayloadSchema, command.payload, true) as unknown as DatabaseRowsRequest;
+        if (payload.targetId !== actor.targetId || actor.capability === 'sql_read_preview') {
+          throw new SqlWorkerCommandError('WORKER_COMMAND_DENIED');
+        }
+        if (payload.piiMode === 'revealed' && actor.capability !== 'database_pii') {
+          throw new SqlWorkerCommandError('DATABASE_PII_REVEAL_REQUIRED');
+        }
+        return validateExplorerResult(
+          databaseExplorerCommandSchemas['database.rows'].result,
+          await input.explorer.rows(payload, actor)
+        );
+      }
+      if (command.kind === 'database.relatedRows') {
+        const payload = parseExplorerPayload(databaseRelatedRowsPayloadSchema, command.payload, true) as unknown as DatabaseRelatedRowsRequest;
+        if (payload.targetId !== actor.targetId || actor.capability === 'sql_read_preview') {
+          throw new SqlWorkerCommandError('WORKER_COMMAND_DENIED');
+        }
+        if (payload.piiMode === 'revealed' && actor.capability !== 'database_pii') {
+          throw new SqlWorkerCommandError('DATABASE_PII_REVEAL_REQUIRED');
+        }
+        return validateExplorerResult(
+          databaseExplorerCommandSchemas['database.relatedRows'].result,
+          await input.explorer.relatedRows(payload, actor)
+        );
+      }
+      throw new SqlWorkerCommandError('WORKER_COMMAND_UNSUPPORTED');
+    }
     if (command.kind === 'schema.read') {
       if (!input.read.enabled) throw new SqlWorkerCommandError('SQL_READ_DISABLED');
       return input.read.schema();

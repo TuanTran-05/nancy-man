@@ -408,6 +408,7 @@ export async function startOpsApi(
             ...(overrides.legacyMonitoringBaseUrl ? { baseUrl: overrides.legacyMonitoringBaseUrl } : {})
           },
           platformGrants: runtime.platformGrants,
+          ...(runtime.platformDatabase ? { platformDatabase: runtime.platformDatabase } : {}),
           ...(freeze ? { admission: freeze.admission } : {})
         })
       : undefined;

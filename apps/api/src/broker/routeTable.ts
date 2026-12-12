@@ -10,6 +10,8 @@ export type BrokerRouteEntry = {
   mutation: boolean;
   maxBodyBytes: number;
   stream?: boolean;
+  fresh?: boolean;
+  grantHeader?: boolean;
 };
 
 const ID = '([A-Za-z0-9_-]{1,128})';
@@ -44,6 +46,13 @@ export const BROKER_ROUTES: ReadonlyArray<BrokerRouteEntry> = Object.freeze([
   entry('GET', '^logs/coverage$', 'logs/coverage'),
   { ...entry('GET', '^logs/tail$', 'logs/tail'), mutation: false, stream: true },
   { ...entry('POST', '^logs/export$', 'logs/export'), mutation: false, stream: true },
+  { ...entry('GET', '^database/targets$', 'database/targets'), mutation: false, stream: false },
+  { ...entry('GET', '^database/(edutrack_production|ops)/schema$', 'database/:targetId/schema'), mutation: false, stream: false },
+  { ...entry('POST', '^database/(edutrack_production|ops)/rows/query$', 'database/:targetId/rows/query'), mutation: false, stream: false, fresh: true },
+  { ...entry('POST', '^database/(edutrack_production|ops)/relations/query$', 'database/:targetId/relations/query'), mutation: false, stream: false, fresh: true },
+  { ...entry('POST', '^database/pii-reveal$', 'database/pii-reveal'), mutation: true, stream: false, fresh: true, grantHeader: true },
+  { ...entry('DELETE', '^database/pii-reveal$', 'database/pii-reveal'), mutation: true, stream: false, fresh: true },
+  { ...entry('POST', '^sql/read-preview$', 'sql/read-preview'), mutation: true, stream: false, fresh: true, grantHeader: true },
   entry('GET', '^zalo/link$', 'zalo/link'),
   entry('POST', '^zalo/link-code$', 'zalo/link-code'),
   entry('DELETE', '^zalo/link$', 'zalo/link')

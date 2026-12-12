@@ -14,6 +14,7 @@ type FixtureEntry = {
   mutation: boolean;
   stream?: boolean;
   maxBodyBytes?: number;
+  grantHeader?: boolean;
 };
 const fixture = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8')) as FixtureEntry[];
 
@@ -26,6 +27,7 @@ describe('BROKER_ROUTES', () => {
         suffix: entry.suffix,
         mutation: entry.mutation,
         maxBodyBytes: entry.maxBodyBytes,
+        ...(entry.grantHeader === undefined ? {} : { grantHeader: entry.grantHeader }),
         ...(entry.stream === undefined ? {} : { stream: entry.stream })
       }))
     ).toEqual(
@@ -35,6 +37,7 @@ describe('BROKER_ROUTES', () => {
         suffix: entry.suffix,
         mutation: entry.mutation,
         maxBodyBytes: entry.maxBodyBytes ?? BROKER_DEFAULT_MAX_BODY_BYTES,
+        ...(entry.grantHeader === undefined ? {} : { grantHeader: entry.grantHeader }),
         ...(entry.stream === undefined ? {} : { stream: entry.stream })
       }))
     );
@@ -42,7 +45,7 @@ describe('BROKER_ROUTES', () => {
 
   it('the fixture is the byte-identical copy Platform pins (sha256)', () => {
     expect(createHash('sha256').update(readFileSync(FIXTURE_PATH)).digest('hex')).toBe(
-      '8e096524680a8e4c3cbfe387c7e0b35f8d8d97fdce3292dd23dd0af748d67d3e'
+      '2a4c76d8dfdea19010f3667053183e06d09090201c1d86a82223f1f4a11f8ced'
     );
   });
 
@@ -52,6 +55,10 @@ describe('BROKER_ROUTES', () => {
       if (entry.mutation) expect(entry.method, entry.suffix).not.toBe('GET');
     }
     expect(BROKER_ROUTES.find((entry) => entry.suffix === 'logs/query')?.mutation).toBe(false);
+    expect(BROKER_ROUTES.filter((entry) => entry.grantHeader).map((entry) => entry.suffix)).toEqual([
+      'database/pii-reveal',
+      'sql/read-preview'
+    ]);
   });
 
   it('matches by method and path, reports a method mismatch, refuses the rest', () => {

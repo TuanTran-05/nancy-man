@@ -20,6 +20,7 @@ import { createZaloRoutes } from './routes/zaloRoutes.js';
 import { createOpsLogQueryRouter } from '../modules/logs/logQueryRoutes.js';
 import { createExportOpsCsv, createOpsCsvExportRouter } from '../modules/logs/logExportRoutes.js';
 import { createPlatformTotpRouter } from '../modules/auth/platformTotpRoutes.js';
+import { createPlatformDatabaseRoutes } from '../modules/database/platformDatabaseRoutes.js';
 import { sendError, type BrokerHandlerMap } from './routes/context.js';
 import {
   BROKER_DEFAULT_MAX_BODY_BYTES,
@@ -47,6 +48,14 @@ export function createBrokerApi(input: BrokerDependencies): express.Express {
     ...createIssuesRoutes(input),
     ...createZaloRoutes(input)
   };
+  if (input.platformDatabase) {
+    Object.assign(handlers, createPlatformDatabaseRoutes({
+      ...input.platformDatabase,
+      flags: input.flags,
+      identities: input.identities,
+      ...(input.admission ? { admission: input.admission } : {})
+    }));
+  }
   if (input.platformTotp) {
     app.use('/ops-auth/v1', createPlatformTotpRouter(input.platformTotp));
   }
@@ -110,6 +119,7 @@ export function createBrokerApi(input: BrokerDependencies): express.Express {
       result = await input.authorize(request, {
         mutation:
           match.kind === 'match' ? match.entry.mutation : method !== 'GET' && method !== 'HEAD',
+        fresh: match.kind === 'match' && match.entry.fresh === true,
         maxBodyBytes:
           match.kind === 'match' ? match.entry.maxBodyBytes : BROKER_DEFAULT_MAX_BODY_BYTES
       });

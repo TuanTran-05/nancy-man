@@ -3,6 +3,10 @@ import { captureOpsException } from '../../telemetry/runtimeTelemetry.js';
 import { createHmac, randomUUID } from 'node:crypto';
 import { createConnection } from 'node:net';
 import type {
+  PlatformWorkerCommand,
+  WorkerCommandV1,
+  WorkerResponseV1,
+  WorkerResponseV2,
   WorkerCommand,
   WorkerResponse
 } from '../../../../../packages/contracts/src/workerProtocol.js';
@@ -15,14 +19,16 @@ function frame(value: unknown): Buffer {
   header.writeUInt32BE(body.length);
   return Buffer.concat([header, body]);
 }
-function sign(command: Omit<WorkerCommand, 'signature'>, secret: string): string {
+type UnsignedCommand = Omit<WorkerCommandV1, 'signature'> | Omit<PlatformWorkerCommand, 'signature'>;
+
+function sign(command: UnsignedCommand, secret: string): string {
   return createHmac('sha256', secret).update(JSON.stringify(command), 'utf8').digest('hex');
 }
 export class SqlWorkerClient {
   constructor(private readonly input: { socketPath: string; secret: string }) {}
   async command(
-    input: Omit<WorkerCommand, 'protocolVersion' | 'commandId' | 'issuedAt' | 'nonce' | 'signature'>
-  ): Promise<WorkerResponse> {
+    input: Omit<WorkerCommandV1, 'protocolVersion' | 'commandId' | 'issuedAt' | 'nonce' | 'signature'>
+  ): Promise<WorkerResponseV1> {
     const unsigned = {
       ...input,
       protocolVersion: 1 as const,
@@ -30,7 +36,30 @@ export class SqlWorkerClient {
       issuedAt: new Date().toISOString(),
       nonce: randomUUID()
     };
-    const command: WorkerCommand = { ...unsigned, signature: sign(unsigned, this.input.secret) };
+    const command: WorkerCommandV1 = { ...unsigned, signature: sign(unsigned, this.input.secret) };
+    return this.send(command, 1);
+  }
+
+  async platformCommand(
+    input: Omit<PlatformWorkerCommand, 'protocolVersion' | 'commandId' | 'issuedAt' | 'nonce' | 'signature'>
+  ): Promise<WorkerResponseV2> {
+    const unsigned = {
+      ...input,
+      protocolVersion: 2 as const,
+      commandId: randomUUID(),
+      issuedAt: new Date().toISOString(),
+      nonce: randomUUID()
+    };
+    const command: PlatformWorkerCommand = {
+      ...unsigned,
+      signature: sign(unsigned, this.input.secret)
+    };
+    return this.send(command, 2);
+  }
+
+  private send(command: WorkerCommandV1, expectedVersion: 1): Promise<WorkerResponseV1>;
+  private send(command: PlatformWorkerCommand, expectedVersion: 2): Promise<WorkerResponseV2>;
+  private send(command: WorkerCommand, expectedVersion: 1 | 2): Promise<WorkerResponse> {
     return new Promise((resolve, reject) => {
       const socket = createConnection(this.input.socketPath);
       let buffer = Buffer.alloc(0);
@@ -50,7 +79,7 @@ export class SqlWorkerClient {
           const response = JSON.parse(
             buffer.subarray(4, length + 4).toString('utf8')
           ) as WorkerResponse;
-          if (response.commandId !== command.commandId)
+          if (response.commandId !== command.commandId || response.protocolVersion !== expectedVersion)
             throw new Error('SQL_WORKER_RESPONSE_MISMATCH');
           resolve(response);
         } catch (error) {

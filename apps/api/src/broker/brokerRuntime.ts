@@ -11,6 +11,7 @@ import { MonitoringClientV2 } from '../modules/monitoring/legacyMonitoringClient
 import { PostgresRealtimeBrowserMetricsRepository } from '../modules/monitoring/postgresRealtimeBrowserMetricsRepository.js';
 import { createRealtimeBrowserMetricsService } from '../modules/monitoring/realtimeBrowserMetrics.js';
 import type { PlatformGrantService } from '../modules/auth/platformGrantService.js';
+import type { PlatformDatabaseRouteDependencies } from '../modules/database/platformDatabaseRoutes.js';
 import type { WriteAdmission } from '../runtime/freezeGate.js';
 import type { TransactionalQueryDatabase } from '../runtime/poolDatabase.js';
 import { createBrokerApi } from './brokerApp.js';
@@ -46,6 +47,7 @@ export function createBrokerRuntime(input: {
   admission?: WriteAdmission;
   /** Server-side factor/grant service shared by direct TOTP and later broker operations. */
   platformGrants?: PlatformGrantService;
+  platformDatabase?: Omit<PlatformDatabaseRouteDependencies, 'flags' | 'admission' | 'identities'>;
   /** Platform database DSN for role ops_broker_verifier; omitted only by tests that inject a pool. */
   verifierDatabaseUrl?: string;
   createVerifierPool?: (connectionString: string) => VerifierPool;
@@ -94,6 +96,7 @@ export function createBrokerRuntime(input: {
         upsertPlatformStaffIdentity(input.database, authUid, displayName)
     },
     ...(input.admission ? { admission: input.admission } : {}),
+    ...(input.platformDatabase ? { platformDatabase: input.platformDatabase } : {}),
     ...(input.platformGrants
       ? {
           platformTotp: {

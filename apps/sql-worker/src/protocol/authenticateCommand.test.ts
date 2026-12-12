@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { authenticateWorkerCommand, signWorkerCommand } from './authenticateCommand.js';
+import { authenticateWorkerCommand, parseWorkerCommand, signWorkerCommand } from './authenticateCommand.js';
 describe('authenticateWorkerCommand', () => {
   it('rejects tamper, expiry and nonce replay', async () => {
     const base = {
@@ -83,5 +83,35 @@ describe('authenticateWorkerCommand', () => {
         consumeNonce: async () => true
       })
     ).toBe(true);
+  });
+
+  it('validates and authenticates a complete Platform v2 actor, target, capability and payload', async () => {
+    const base = {
+      protocolVersion: 2 as const,
+      commandId: '00000000-0000-4000-8000-000000000001',
+      issuedAt: '2026-08-22T03:14:00.000Z',
+      nonce: '00000000-0000-4000-8000-000000000002',
+      actor: {
+        kind: 'platform_staff' as const,
+        authUid: 'staff-1',
+        sessionRef: 'a'.repeat(64),
+        capability: 'database_pii' as const,
+        targetId: 'edutrack_production' as const
+      },
+      kind: 'database.rows' as const,
+      payload: {
+        targetId: 'edutrack_production', schema: 'public', relation: 'explorer_rows',
+        pageSize: 25 as const, filters: [], piiMode: 'revealed' as const
+      }
+    };
+    const command = { ...base, signature: signWorkerCommand(base, 'secret') };
+    const parsed = parseWorkerCommand(command);
+    expect(parsed?.protocolVersion).toBe(2);
+    expect(await authenticateWorkerCommand({
+      command: parsed!, secret: 'secret', now: new Date(base.issuedAt), consumeNonce: async () => true
+    })).toBe(true);
+    expect(parseWorkerCommand({ ...command, actor: { ...command.actor, targetId: 'ops' } })).toBeNull();
+    expect(parseWorkerCommand({ ...command, payload: { ...command.payload, extra: true } })).toBeNull();
+    expect(parseWorkerCommand({ ...command, actor: { ...command.actor, capability: 'database_read' } })).toBeNull();
   });
 });

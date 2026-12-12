@@ -112,6 +112,44 @@ describe('Database Explorer against isolated PostgreSQL 16', () => {
     expect(JSON.stringify(response)).not.toContain('BLOCKED-SECRET-');
   });
 
+  it('applies Platform v2 column policy and the target read role to SQL preview', async () => {
+    const actor = {
+      kind: 'platform_staff' as const,
+      authUid: 'fixture-platform-admin',
+      sessionRef: 'a'.repeat(64),
+      capability: 'sql_read_preview' as const,
+      targetId: 'edutrack_production' as const
+    };
+    const preview = (sql: string) => fixture.client.platformCommand({
+      actor,
+      kind: 'sql.previewRead',
+      payload: { targetId: actor.targetId, sql }
+    });
+
+    const safe = await preview('SELECT safe_value FROM public.explorer_rows WHERE id <= 2 ORDER BY id');
+    expect(safe.ok).toBe(true);
+    if (!safe.ok) return;
+    expect(safe.result).toMatchObject({ rows: [
+      { safe_value: 'safe-edutrack_production-1' },
+      { safe_value: 'safe-edutrack_production-2' }
+    ], truncated: false });
+    expect(JSON.stringify(safe)).not.toContain('user1@example.invalid');
+    expect(JSON.stringify(safe)).not.toContain('BLOCKED-SECRET-');
+
+    for (const sql of [
+      'SELECT pii_email FROM public.explorer_rows',
+      'SELECT blocked_token FROM public.explorer_rows',
+      'SELECT * FROM public.explorer_rows'
+    ]) {
+      const denied = await preview(sql);
+      expect(denied).toMatchObject({ ok: false, error: { code: 'COLUMN_ACCESS_DENIED' } });
+      expect(JSON.stringify(denied)).not.toContain('user1@example.invalid');
+    }
+
+    const view = await preview('SELECT safe_value FROM public.timeout_probe');
+    expect(view).toMatchObject({ ok: false, error: { code: 'SQL_READ_ONLY_REQUIRED' } });
+  });
+
   it('leaves exactly the expected capability membership and removes stale admin CASCADE paths', async () => {
     for (const targetId of ['edutrack_production', 'ops'] as const) {
       const target = fixture.config.targets[targetId];

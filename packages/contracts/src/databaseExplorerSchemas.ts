@@ -132,6 +132,13 @@ export const databaseRelatedRowsPayloadSchema = z
   })
   .strict();
 
+export const platformSqlReadPayloadSchema = z
+  .object({
+    targetId: targetIdSchema,
+    sql: z.string().trim().min(1).max(65_536)
+  })
+  .strict();
+
 const targetSummarySchema = z
   .object({
     id: targetIdSchema,
