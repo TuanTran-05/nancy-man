@@ -4,6 +4,7 @@ import { getOpsPool } from '../../../../packages/db/src/client.js';
 import { createPrivilegedAuditCheckpointSigner } from '../../../api/src/modules/audit/privilegedAuditCheckpointSigner.js';
 import {
   createLocalPrivilegedAuditCheckpointStorage,
+  createRclonePrivilegedAuditCheckpointStorage,
   FilePrivilegedAuditCheckpointAdapter
 } from '../../../api/src/modules/audit/privilegedAuditCheckpointStore.js';
 import { runPrivilegedAuditRetentionJob } from '../../../api/src/modules/audit/privilegedAuditRetentionJob.js';
@@ -33,14 +34,20 @@ async function resolvePorts(environment: Environment) {
   const keyReference = requiredReference(environment, 'OPS_U6_CHECKPOINT_KEY_REFERENCE');
   const keyId = requiredReference(environment, 'OPS_U6_CHECKPOINT_KEY_ID');
   const checkpointDirectory = environment.OPS_U6_CHECKPOINT_DIRECTORY?.trim();
-  if (!checkpointDirectory) throw new Error('OPS_U6_RETENTION_CONFIG_INVALID');
+  const offsiteRemoteRoot = environment.POSTGRES_BACKUP_RCLONE_REMOTE?.trim();
+  if (!checkpointDirectory || !offsiteRemoteRoot) {
+    throw new Error('OPS_U6_RETENTION_CONFIG_INVALID');
+  }
+  const localStorage = createLocalPrivilegedAuditCheckpointStorage(checkpointDirectory);
+  const checkpointStorage = createRclonePrivilegedAuditCheckpointStorage({
+    localStorage,
+    remoteRoot: offsiteRemoteRoot
+  });
   const resolver = new FileSecretResolver(secretDirectory);
   const privateKeyPem = await resolver.resolve(keyReference);
   if (!privateKeyPem) throw new Error('OPS_U6_RETENTION_SIGNER_UNAVAILABLE');
   const signer = createPrivilegedAuditCheckpointSigner({ keyId, privateKeyPem });
-  const store = new FilePrivilegedAuditCheckpointAdapter(
-    createLocalPrivilegedAuditCheckpointStorage(checkpointDirectory)
-  );
+  const store = new FilePrivilegedAuditCheckpointAdapter(checkpointStorage);
   return store.ports(signer);
 }
 

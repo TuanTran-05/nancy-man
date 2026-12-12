@@ -1,4 +1,5 @@
 import { constants } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, parse, resolve, sep } from 'node:path';
@@ -18,6 +19,9 @@ export type PrivilegedAuditCheckpointFileStorage = Readonly<{
   readLatest: () => Promise<string | null>;
   writeLatestAtomically: (contents: string) => Promise<void>;
 }>;
+
+export type LocalPrivilegedAuditCheckpointFileStorage = PrivilegedAuditCheckpointFileStorage &
+  Readonly<{ filePath: string }>;
 
 export type PrivilegedAuditCheckpointSigner = Pick<
   PrivilegedAuditRetentionPorts,
@@ -117,6 +121,179 @@ export class FilePrivilegedAuditCheckpointAdapter {
   }
 }
 
+const RCLONE_OUTPUT_MAX_BYTES = 16_384;
+const RCLONE_DEFAULT_TIMEOUT_MS = 30_000;
+const CHECKPOINT_REMOTE_PREFIX = 'privileged-audit-checkpoints';
+
+function hasControlCharacters(value: string): boolean {
+  return Array.from(value).some((character) => {
+    const codePoint = character.codePointAt(0)!;
+    return codePoint < 0x20 || codePoint === 0x7f;
+  });
+}
+
+function safeRemoteRoot(value: string): string {
+  const match = /^([A-Za-z0-9][A-Za-z0-9._-]{0,127}):(.+)$/u.exec(value.trim());
+  const remotePath = match?.[2]?.replace(/\/+$/u, '');
+  if (
+    !match ||
+    !remotePath ||
+    remotePath.startsWith('/') ||
+    remotePath.includes('\\') ||
+    hasControlCharacters(remotePath) ||
+    ['*', '?', '[', ']'].some((character) => remotePath.includes(character)) ||
+    remotePath.split('/').some((part) => part === '' || part === '.' || part === '..')
+  ) {
+    throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_INVALID');
+  }
+  return `${match[1]}:${remotePath}`;
+}
+
+function runRclone(
+  executable: string,
+  args: readonly string[],
+  timeoutMs: number,
+  maxOutputBytes = RCLONE_OUTPUT_MAX_BYTES
+): Promise<Buffer> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(executable, [...args], {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore']
+      });
+    } catch {
+      rejectPromise(new Error('PRIVILEGED_AUDIT_RCLONE_FAILED'));
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let outputBytes = 0;
+    let outputTooLarge = false;
+    let timedOut = false;
+    let settled = false;
+    const finishError = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectPromise(error);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+    child.stdout?.on('data', (chunk: Buffer) => {
+      outputBytes += chunk.byteLength;
+      if (outputBytes > maxOutputBytes) {
+        outputTooLarge = true;
+        child.kill('SIGKILL');
+        return;
+      }
+      chunks.push(Buffer.from(chunk));
+    });
+    child.once('error', () => finishError(new Error('PRIVILEGED_AUDIT_RCLONE_FAILED')));
+    child.once('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (timedOut) {
+        rejectPromise(new Error('PRIVILEGED_AUDIT_RCLONE_TIMEOUT'));
+      } else if (outputTooLarge) {
+        rejectPromise(new Error('PRIVILEGED_AUDIT_RCLONE_OUTPUT_OVERSIZE'));
+      } else if (code !== 0) {
+        rejectPromise(new Error('PRIVILEGED_AUDIT_RCLONE_FAILED'));
+      } else {
+        resolvePromise(Buffer.concat(chunks, outputBytes));
+      }
+    });
+  });
+}
+
+export function createRclonePrivilegedAuditCheckpointStorage(input: {
+  localStorage: LocalPrivilegedAuditCheckpointFileStorage;
+  remoteRoot: string;
+  rclonePath?: string;
+  timeoutMs?: number;
+}): PrivilegedAuditCheckpointFileStorage {
+  if (!isAbsolute(input.localStorage.filePath) || normalize(input.localStorage.filePath) !== input.localStorage.filePath) {
+    throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_FILE_PATH_INVALID');
+  }
+  const remoteRoot = safeRemoteRoot(input.remoteRoot);
+  const rclonePath = input.rclonePath?.trim() || 'rclone';
+  const timeoutMs = input.timeoutMs ?? RCLONE_DEFAULT_TIMEOUT_MS;
+  if (
+    !rclonePath ||
+    hasControlCharacters(rclonePath) ||
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 1 ||
+    timeoutMs > 10 * 60_000
+  ) {
+    throw new Error('PRIVILEGED_AUDIT_RCLONE_CONFIG_INVALID');
+  }
+  const remotePath = `${remoteRoot}/${CHECKPOINT_REMOTE_PREFIX}/latest.json`;
+
+  const readRemoteLatest = async (): Promise<string | null> => {
+    const statContents = await runRclone(
+      rclonePath,
+      ['lsjson', '--stat', remotePath],
+      timeoutMs
+    );
+    let stat: unknown;
+    try {
+      stat = JSON.parse(statContents.toString('utf8')) as unknown;
+    } catch {
+      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_INVALID');
+    }
+    if (Array.isArray(stat) && stat.length === 0) return null;
+    if (!stat || typeof stat !== 'object' || Array.isArray(stat)) {
+      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_INVALID');
+    }
+    const record = stat as Record<string, unknown>;
+    if (record.IsDir === true && !record.ID) return null;
+    if (
+      record.IsDir !== false ||
+      !Number.isSafeInteger(record.Size) ||
+      (record.Size as number) < 0
+    ) {
+      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_INVALID');
+    }
+    if ((record.Size as number) > RCLONE_OUTPUT_MAX_BYTES) {
+      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_OVERSIZE');
+    }
+    const contents = await runRclone(rclonePath, ['cat', remotePath], timeoutMs);
+    if (contents.byteLength !== record.Size) {
+      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_MISMATCH');
+    }
+    const decoded = contents.toString('utf8');
+    if (!Buffer.from(decoded, 'utf8').equals(contents)) {
+      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_MISMATCH');
+    }
+    return decoded;
+  };
+
+  return {
+    readLatest: async () => {
+      const remoteContents = await readRemoteLatest();
+      const localContents = await input.localStorage.readLatest();
+      if (remoteContents === null && localContents === null) return null;
+      if (remoteContents === null || localContents === null || remoteContents !== localContents) {
+        throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REPLICA_MISMATCH');
+      }
+      return remoteContents;
+    },
+    writeLatestAtomically: async (contents) => {
+      await input.localStorage.writeLatestAtomically(contents);
+      await runRclone(rclonePath, ['copyto', input.localStorage.filePath, remotePath], timeoutMs, 0);
+      const remoteContents = await readRemoteLatest();
+      const localContents = await input.localStorage.readLatest();
+      if (remoteContents !== contents || localContents !== contents) {
+        throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REPLICA_MISMATCH');
+      }
+    }
+  };
+}
+
 function errorCode(error: unknown): string | undefined {
   return (error as { code?: string } | null)?.code;
 }
@@ -206,13 +383,14 @@ async function writeLocalCheckpoint(path: string, directory: string, contents: s
 /** A local file adapter; production may replace this backend with offsite object storage. */
 export function createLocalPrivilegedAuditCheckpointStorage(
   directory: string
-): PrivilegedAuditCheckpointFileStorage {
+): LocalPrivilegedAuditCheckpointFileStorage {
   if (!isAbsolute(directory) || normalize(directory) !== directory || directory === '/') {
     throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_DIRECTORY_INVALID');
   }
   const root = resolve(directory);
   const path = join(root, 'latest.json');
   return {
+    filePath: path,
     readLatest: () => readLocalCheckpoint(path),
     writeLatestAtomically: (contents) => writeLocalCheckpoint(path, dirname(path), contents)
   };

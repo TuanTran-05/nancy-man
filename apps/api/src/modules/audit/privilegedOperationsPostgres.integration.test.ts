@@ -1088,6 +1088,33 @@ describePostgres.sequential('OM-37 privileged operations on isolated PostgreSQL'
          WHERE operation_id = $1 AND phase = 'admitted'`,
         [oldOperationId, JSON.stringify(originalPayload)]
       );
+      const uploadFailure = new Error('PRIVILEGED_AUDIT_RCLONE_FAILED');
+      const failCheckpointUpload = vi.fn(async () => {
+        throw uploadFailure;
+      });
+      await expect(prunePrivilegedAudit({
+        database: retentionDatabase,
+        now: clock,
+        ports: {
+          sign: async (payload: string) => ({
+            keyId: 'test-key-v1',
+            signature: `fixture-signature-${createHash('sha256').update(payload).digest('hex')}`
+          }),
+          readLatestCheckpoint,
+          verify,
+          writeOutsideDatabase: failCheckpointUpload
+        }
+      })).rejects.toBe(uploadFailure);
+      expect(failCheckpointUpload).toHaveBeenCalledOnce();
+      expect(
+        (await retentionPool.query('SELECT count(*)::int AS count FROM ops_privileged_audit_entries'))
+          .rows[0]?.count
+      ).toBe(3);
+      expect(
+        (await retentionPool.query('SELECT count(*)::int AS count FROM ops_privileged_audit_anchor'))
+          .rows[0]?.count
+      ).toBe(0);
+
       const written: string[] = [];
       const countsWhenCheckpointWasWritten: number[] = [];
       const retentionPorts = {
