@@ -39,7 +39,8 @@ const API_CREDENTIALS = [
   'ops-legacy-monitoring-hmac',
   'browser-context-edutrack-v1',
   'config-agent-protocol-hmac',
-  'ops-telemetry-hmac'
+  'ops-telemetry-hmac',
+  'platform-verifier-database-url'
 ] as const;
 const INGEST_UNIT = 'edutrack-ops-ingest.service';
 const MAN_VHOST = 'man.thienuy.edu.vn-api.conf';
@@ -113,6 +114,8 @@ if flock -n "$LOCK" true 2>/dev/null; then echo free >> "$ROOT/cli-lock.log"; el
 : "\${OPS_SECRET_DIRECTORY:?OPS_SECRET_DIRECTORY is required}"
 : "\${OPS_DATABASE_URL_REFERENCE:?OPS_DATABASE_URL_REFERENCE is required}"
 [ -f "$OPS_SECRET_DIRECTORY/$OPS_DATABASE_URL_REFERENCE" ] || exit 1
+: "\${OPS_FREEZE_VERIFIER_URL_REFERENCE:?OPS_FREEZE_VERIFIER_URL_REFERENCE is required}"
+[ -f "$OPS_SECRET_DIRECTORY/$OPS_FREEZE_VERIFIER_URL_REFERENCE" ] || exit 1
 [ ! -f "$ROOT/freeze-exit" ] || exit "$(cat "$ROOT/freeze-exit")"
 n=$(( $(cat "$ROOT/freeze-count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$ROOT/freeze-count"
@@ -220,7 +223,10 @@ function setup(options: {
   mkdirSync(join(root, 'installed/run'), { recursive: true });
   const apiConfig = join(root, 'installed/etc/edutrack-ops');
   mkdirSync(join(apiConfig, 'credentials'), { recursive: true });
-  writeFileSync(join(apiConfig, 'api.env'), 'OPS_DATABASE_URL_REFERENCE=ops-database-url\n');
+  writeFileSync(
+    join(apiConfig, 'api.env'),
+    'OPS_DATABASE_URL_REFERENCE=ops-database-url\nOPS_FREEZE_VERIFIER_URL_REFERENCE=platform-verifier-database-url\n'
+  );
   for (const credential of API_CREDENTIALS) {
     if (credential !== 'ops-database-url' || options.credential !== false) {
       writeFileSync(join(apiConfig, 'credentials', credential), 'test credential ' + SECRET + '\n');
@@ -506,6 +512,9 @@ describe('topology-driven activate-release', () => {
     ).toBe(true);
     const cliEnvironment = read(join(s.root, 'cli-env.log'));
     expect(cliEnvironment).toContain('OPS_DATABASE_URL_REFERENCE=ops-database-url');
+    expect(cliEnvironment).toContain(
+      'OPS_FREEZE_VERIFIER_URL_REFERENCE=platform-verifier-database-url'
+    );
     expect(cliEnvironment).toContain('OPS_SECRET_DIRECTORY=' + join(s.root, 'credential-directory'));
     for (const credential of API_CREDENTIALS) {
       expect(log).toContain(

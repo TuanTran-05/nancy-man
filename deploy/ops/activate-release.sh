@@ -335,6 +335,7 @@ freeze_live() {
     browser-context-edutrack-v1
     config-agent-protocol-hmac
     ops-telemetry-hmac
+    platform-verifier-database-url
   )
   [[ -f "$cli" && -x "$cli" && ! -L "$cli" && -n "$SYSTEMD_RUN" && -x "$SYSTEMD_RUN" ]] || return 1
   if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then
