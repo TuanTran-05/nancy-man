@@ -1,4 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { Client, Pool } from 'pg';
 import { Secret, TOTP } from 'otpauth';
@@ -17,6 +20,7 @@ import {
   prunePrivilegedAudit,
   type PrivilegedAuditBoundaryCheckpoint
 } from './privilegedAuditRetention.js';
+import { FilePrivilegedAuditCheckpointAdapter, createLocalPrivilegedAuditCheckpointStorage } from './privilegedAuditCheckpointStore.js';
 import { runPrivilegedAuditRetentionJob } from './privilegedAuditRetentionJob.js';
 import { PostgresAlertOutbox } from '../../../../notifier/src/outbox/postgresAlertOutbox.js';
 import {
@@ -1114,6 +1118,79 @@ describePostgres.sequential('OM-37 privileged operations on isolated PostgreSQL'
         (await retentionPool.query('SELECT count(*)::int AS count FROM ops_privileged_audit_anchor'))
           .rows[0]?.count
       ).toBe(0);
+
+      const checkpointDirectory = await mkdtemp(join(tmpdir(), 'om37r-b2-pg-receipt-'));
+      const spoolDirectory = join(checkpointDirectory, 'spool');
+      const receiptDirectory = join(checkpointDirectory, 'receipt');
+      await Promise.all([
+        mkdir(spoolDirectory, { mode: 0o2750 }),
+        mkdir(receiptDirectory, { mode: 0o2750 })
+      ]);
+      await Promise.all([chmod(spoolDirectory, 0o2750), chmod(receiptDirectory, 0o2750)]);
+      try {
+        const checkpointStorage = createLocalPrivilegedAuditCheckpointStorage({
+          spoolDirectory,
+          receiptDirectory,
+          remoteRoot: 'offsite:edutrack/backups',
+          receiptWaitTimeoutMs: 20,
+          receiptPollIntervalMs: 2
+        });
+        const checkpointAdapter = new FilePrivilegedAuditCheckpointAdapter(checkpointStorage);
+        const checkpointSign = async (payload: string) => ({
+          keyId: 'test-key-v1',
+          signature: `fixture-signature-${createHash('sha256').update(payload).digest('hex')}`
+        });
+        const checkpointVerify = async (input: {
+          canonicalPayload: string;
+          keyId: string;
+          signature: string;
+        }) =>
+          input.keyId === 'test-key-v1' &&
+          input.signature === `fixture-signature-${createHash('sha256').update(input.canonicalPayload).digest('hex')}`;
+        const checkpointPorts = checkpointAdapter.ports({
+          sign: checkpointSign,
+          verify: checkpointVerify
+        });
+
+        await expect(
+          prunePrivilegedAudit({ database: retentionDatabase, now: clock, ports: checkpointPorts })
+        ).rejects.toThrow('PRIVILEGED_AUDIT_CHECKPOINT_RECEIPT_MISSING');
+        expect(
+          (await retentionPool.query('SELECT count(*)::int AS count FROM ops_privileged_audit_entries'))
+            .rows[0]?.count
+        ).toBe(3);
+        expect(
+          (await retentionPool.query('SELECT count(*)::int AS count FROM ops_privileged_audit_anchor'))
+            .rows[0]?.count
+        ).toBe(0);
+
+        const spoolContents = await readFile(checkpointStorage.filePath, 'utf8');
+        const checkpointId = JSON.parse(spoolContents).checkpoint.checkpointId as string;
+        await writeFile(
+          checkpointStorage.receiptFilePath,
+          `${JSON.stringify({
+            checkpointId,
+            sha256: '0'.repeat(64),
+            objectKey: 'offsite:edutrack/backups/privileged-audit-checkpoints/latest.json',
+            uploadedAt: '2026-12-12T00:00:00.000Z'
+          })}\n`,
+          { mode: 0o640 }
+        );
+        await chmod(checkpointStorage.receiptFilePath, 0o640);
+        await expect(
+          prunePrivilegedAudit({ database: retentionDatabase, now: clock, ports: checkpointPorts })
+        ).rejects.toThrow('PRIVILEGED_AUDIT_CHECKPOINT_RECEIPT_MISMATCH');
+        expect(
+          (await retentionPool.query('SELECT count(*)::int AS count FROM ops_privileged_audit_entries'))
+            .rows[0]?.count
+        ).toBe(3);
+        expect(
+          (await retentionPool.query('SELECT count(*)::int AS count FROM ops_privileged_audit_anchor'))
+            .rows[0]?.count
+        ).toBe(0);
+      } finally {
+        await rm(checkpointDirectory, { recursive: true, force: true });
+      }
 
       const written: string[] = [];
       const countsWhenCheckpointWasWritten: number[] = [];

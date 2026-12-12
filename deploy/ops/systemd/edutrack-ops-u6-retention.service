@@ -16,15 +16,16 @@ LoadCredential=ops-retention-database-url:/etc/edutrack-ops/credentials/ops-rete
 Environment=OPS_U6_CHECKPOINT_KEY_REFERENCE=ops-u6-checkpoint-signing-key
 Environment=OPS_U6_CHECKPOINT_KEY_ID=ops-u6-ed25519-v1
 LoadCredential=ops-u6-checkpoint-signing-key:/etc/edutrack-ops/credentials/ops-u6-checkpoint-signing-key
-Environment=OPS_U6_CHECKPOINT_DIRECTORY=/var/lib/edutrack-ops-u6-retention
+Environment=OPS_U6_CHECKPOINT_SPOOL_DIRECTORY=/var/lib/edutrack-ops/audit-checkpoint/spool
+Environment=OPS_U6_CHECKPOINT_RECEIPT_DIRECTORY=/var/lib/edutrack-ops/audit-checkpoint/receipt
 ExecStart=/usr/bin/node /srv/edutrack-ops/current/apps/processor/dist/apps/processor/src/jobs/privilegedAuditRetention.js --apply
 TimeoutStartSec=10min
-UMask=0077
-StateDirectory=edutrack-ops-u6-retention
-StateDirectoryMode=0700
+UMask=0027
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/edutrack-ops-u6-retention
+SupplementaryGroups=edutrack-ops-audit-checkpoint
+ReadWritePaths=/var/lib/edutrack-ops/audit-checkpoint/spool
+ReadOnlyPaths=/var/lib/edutrack-ops/audit-checkpoint/receipt
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

@@ -1,8 +1,7 @@
 import { constants } from 'node:fs';
-import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
-import { dirname, isAbsolute, join, normalize, parse, resolve, sep } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, open, readFile, rename, unlink } from 'node:fs/promises';
+import { dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 
 import type {
   PrivilegedAuditBoundaryCheckpoint,
@@ -15,13 +14,20 @@ export type SignedPrivilegedAuditCheckpoint = Readonly<{
   signature: string;
 }>;
 
+export type PrivilegedAuditCheckpointUploadReceipt = Readonly<{
+  checkpointId: string;
+  sha256: string;
+  objectKey: string;
+  uploadedAt: string;
+}>;
+
 export type PrivilegedAuditCheckpointFileStorage = Readonly<{
   readLatest: () => Promise<string | null>;
   writeLatestAtomically: (contents: string) => Promise<void>;
 }>;
 
 export type LocalPrivilegedAuditCheckpointFileStorage = PrivilegedAuditCheckpointFileStorage &
-  Readonly<{ filePath: string }>;
+  Readonly<{ filePath: string; receiptFilePath: string }>;
 
 export type PrivilegedAuditCheckpointSigner = Pick<
   PrivilegedAuditRetentionPorts,
@@ -32,12 +38,21 @@ const KEY_ID = /^[A-Za-z0-9._:-]{1,128}$/u;
 const SIGNATURE = /^[A-Za-z0-9_+/=-]{16,2048}$/u;
 const DIGEST = /^[a-f0-9]{64}$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const RECEIPT_KEYS = 'checkpointId,objectKey,sha256,uploadedAt';
+const SHARED_DIRECTORY_MODE = 0o2750;
+const SHARED_FILE_MODE = 0o640;
+const MAX_CHECKPOINT_BYTES = 16_384;
+const MAX_RECEIPT_BYTES = 4_096;
+const RECEIPT_WAIT_TIMEOUT_MS = 2 * 60_000;
+const RECEIPT_POLL_INTERVAL_MS = 100;
 
-function fail(): never {
-  throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_FILE_INVALID');
+function fail(code = 'PRIVILEGED_AUDIT_CHECKPOINT_FILE_INVALID'): never {
+  throw new Error(code);
 }
 
-function parseSignedCheckpoint(contents: string): SignedPrivilegedAuditCheckpoint {
+export function parseSignedPrivilegedAuditCheckpoint(
+  contents: string
+): SignedPrivilegedAuditCheckpoint {
   try {
     const value: unknown = JSON.parse(contents);
     if (!value || typeof value !== 'object' || Array.isArray(value)) return fail();
@@ -80,7 +95,7 @@ function parseSignedCheckpoint(contents: string): SignedPrivilegedAuditCheckpoin
 
 function validateCheckpointWrite(value: SignedPrivilegedAuditCheckpoint): void {
   if (!value || typeof value !== 'object') fail();
-  const parsed = parseSignedCheckpoint(JSON.stringify(value));
+  const parsed = parseSignedPrivilegedAuditCheckpoint(JSON.stringify(value));
   if (parsed.checkpoint.auditSequence !== value.checkpoint.auditSequence) fail();
 }
 
@@ -89,7 +104,7 @@ export class FilePrivilegedAuditCheckpointAdapter {
 
   async readLatestCheckpoint(): Promise<SignedPrivilegedAuditCheckpoint | null> {
     const contents = await this.storage.readLatest();
-    return contents === null ? null : parseSignedCheckpoint(contents);
+    return contents === null ? null : parseSignedPrivilegedAuditCheckpoint(contents);
   }
 
   async writeOutsideDatabase(value: SignedPrivilegedAuditCheckpoint): Promise<void> {
@@ -121,17 +136,6 @@ export class FilePrivilegedAuditCheckpointAdapter {
   }
 }
 
-const RCLONE_OUTPUT_MAX_BYTES = 16_384;
-const RCLONE_DEFAULT_TIMEOUT_MS = 30_000;
-const CHECKPOINT_REMOTE_PREFIX = 'privileged-audit-checkpoints';
-
-function hasControlCharacters(value: string): boolean {
-  return Array.from(value).some((character) => {
-    const codePoint = character.codePointAt(0)!;
-    return codePoint < 0x20 || codePoint === 0x7f;
-  });
-}
-
 function safeRemoteRoot(value: string): string {
   const match = /^([A-Za-z0-9][A-Za-z0-9._-]{0,127}):(.+)$/u.exec(value.trim());
   const remotePath = match?.[2]?.replace(/\/+$/u, '');
@@ -140,7 +144,10 @@ function safeRemoteRoot(value: string): string {
     !remotePath ||
     remotePath.startsWith('/') ||
     remotePath.includes('\\') ||
-    hasControlCharacters(remotePath) ||
+    Array.from(remotePath).some((character) => {
+      const codePoint = character.codePointAt(0)!;
+      return codePoint < 0x20 || codePoint === 0x7f;
+    }) ||
     ['*', '?', '[', ']'].some((character) => remotePath.includes(character)) ||
     remotePath.split('/').some((part) => part === '' || part === '.' || part === '..')
   ) {
@@ -149,149 +156,8 @@ function safeRemoteRoot(value: string): string {
   return `${match[1]}:${remotePath}`;
 }
 
-function runRclone(
-  executable: string,
-  args: readonly string[],
-  timeoutMs: number,
-  maxOutputBytes = RCLONE_OUTPUT_MAX_BYTES
-): Promise<Buffer> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(executable, [...args], {
-        shell: false,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'ignore']
-      });
-    } catch {
-      rejectPromise(new Error('PRIVILEGED_AUDIT_RCLONE_FAILED'));
-      return;
-    }
-
-    const chunks: Buffer[] = [];
-    let outputBytes = 0;
-    let outputTooLarge = false;
-    let timedOut = false;
-    let settled = false;
-    const finishError = (error: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      rejectPromise(error);
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGKILL');
-    }, timeoutMs);
-    child.stdout?.on('data', (chunk: Buffer) => {
-      outputBytes += chunk.byteLength;
-      if (outputBytes > maxOutputBytes) {
-        outputTooLarge = true;
-        child.kill('SIGKILL');
-        return;
-      }
-      chunks.push(Buffer.from(chunk));
-    });
-    child.once('error', () => finishError(new Error('PRIVILEGED_AUDIT_RCLONE_FAILED')));
-    child.once('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (timedOut) {
-        rejectPromise(new Error('PRIVILEGED_AUDIT_RCLONE_TIMEOUT'));
-      } else if (outputTooLarge) {
-        rejectPromise(new Error('PRIVILEGED_AUDIT_RCLONE_OUTPUT_OVERSIZE'));
-      } else if (code !== 0) {
-        rejectPromise(new Error('PRIVILEGED_AUDIT_RCLONE_FAILED'));
-      } else {
-        resolvePromise(Buffer.concat(chunks, outputBytes));
-      }
-    });
-  });
-}
-
-export function createRclonePrivilegedAuditCheckpointStorage(input: {
-  localStorage: LocalPrivilegedAuditCheckpointFileStorage;
-  remoteRoot: string;
-  rclonePath?: string;
-  timeoutMs?: number;
-}): PrivilegedAuditCheckpointFileStorage {
-  if (!isAbsolute(input.localStorage.filePath) || normalize(input.localStorage.filePath) !== input.localStorage.filePath) {
-    throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_FILE_PATH_INVALID');
-  }
-  const remoteRoot = safeRemoteRoot(input.remoteRoot);
-  const rclonePath = input.rclonePath?.trim() || 'rclone';
-  const timeoutMs = input.timeoutMs ?? RCLONE_DEFAULT_TIMEOUT_MS;
-  if (
-    !rclonePath ||
-    hasControlCharacters(rclonePath) ||
-    !Number.isSafeInteger(timeoutMs) ||
-    timeoutMs < 1 ||
-    timeoutMs > 10 * 60_000
-  ) {
-    throw new Error('PRIVILEGED_AUDIT_RCLONE_CONFIG_INVALID');
-  }
-  const remotePath = `${remoteRoot}/${CHECKPOINT_REMOTE_PREFIX}/latest.json`;
-
-  const readRemoteLatest = async (): Promise<string | null> => {
-    const statContents = await runRclone(
-      rclonePath,
-      ['lsjson', '--stat', remotePath],
-      timeoutMs
-    );
-    let stat: unknown;
-    try {
-      stat = JSON.parse(statContents.toString('utf8')) as unknown;
-    } catch {
-      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_INVALID');
-    }
-    if (Array.isArray(stat) && stat.length === 0) return null;
-    if (!stat || typeof stat !== 'object' || Array.isArray(stat)) {
-      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_INVALID');
-    }
-    const record = stat as Record<string, unknown>;
-    if (record.IsDir === true && !record.ID) return null;
-    if (
-      record.IsDir !== false ||
-      !Number.isSafeInteger(record.Size) ||
-      (record.Size as number) < 0
-    ) {
-      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_INVALID');
-    }
-    if ((record.Size as number) > RCLONE_OUTPUT_MAX_BYTES) {
-      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_OVERSIZE');
-    }
-    const contents = await runRclone(rclonePath, ['cat', remotePath], timeoutMs);
-    if (contents.byteLength !== record.Size) {
-      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_MISMATCH');
-    }
-    const decoded = contents.toString('utf8');
-    if (!Buffer.from(decoded, 'utf8').equals(contents)) {
-      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_MISMATCH');
-    }
-    return decoded;
-  };
-
-  return {
-    readLatest: async () => {
-      const remoteContents = await readRemoteLatest();
-      const localContents = await input.localStorage.readLatest();
-      if (remoteContents === null && localContents === null) return null;
-      if (remoteContents === null || localContents === null || remoteContents !== localContents) {
-        throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REPLICA_MISMATCH');
-      }
-      return remoteContents;
-    },
-    writeLatestAtomically: async (contents) => {
-      await input.localStorage.writeLatestAtomically(contents);
-      await runRclone(rclonePath, ['copyto', input.localStorage.filePath, remotePath], timeoutMs, 0);
-      const remoteContents = await readRemoteLatest();
-      const localContents = await input.localStorage.readLatest();
-      if (remoteContents !== contents || localContents !== contents) {
-        throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_REPLICA_MISMATCH');
-      }
-    }
-  };
+export function privilegedAuditCheckpointObjectKey(remoteRoot: string): string {
+  return `${safeRemoteRoot(remoteRoot)}/privileged-audit-checkpoints/latest.json`;
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -304,68 +170,112 @@ function effectiveUid(): number {
   return uid;
 }
 
-async function ensureSafeDirectory(directory: string): Promise<void> {
-  if (!isAbsolute(directory) || normalize(directory) !== directory || directory === '/') {
-    throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_DIRECTORY_INVALID');
+function effectiveGroups(): Set<number> {
+  const groups = new Set(process.getgroups?.() ?? []);
+  const primary = process.getgid?.();
+  if (primary !== undefined) groups.add(primary);
+  return groups;
+}
+
+function assertAbsolutePath(value: string, code: string): string {
+  if (!isAbsolute(value) || normalize(value) !== value || value === '/') {
+    throw new Error(code);
   }
-  const absolute = resolve(directory);
-  const uid = effectiveUid();
-  const root = parse(absolute).root;
-  let current = root;
-  for (const part of absolute.slice(root.length).split(sep).filter(Boolean)) {
-    current = join(current, part);
-    try {
-      await mkdir(current, { mode: 0o700 });
-    } catch (error) {
-      if (errorCode(error) !== 'EEXIST') throw error;
-    }
-    const details = await lstat(current);
-    if (!details.isDirectory() || details.isSymbolicLink()) {
-      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_DIRECTORY_UNSAFE');
-    }
-  }
+  return resolve(value);
+}
+
+async function assertSharedDirectory(
+  directory: string,
+  ownerUid?: number
+): Promise<Awaited<ReturnType<typeof lstat>>> {
+  const absolute = assertAbsolutePath(directory, 'PRIVILEGED_AUDIT_CHECKPOINT_DIRECTORY_INVALID');
   const details = await lstat(absolute);
   if (
-    details.uid !== uid ||
-    (details.mode & 0o7777) !== 0o700
+    !details.isDirectory() ||
+    details.isSymbolicLink() ||
+    (ownerUid !== undefined && details.uid !== ownerUid) ||
+    (details.mode & 0o7777) !== SHARED_DIRECTORY_MODE ||
+    !effectiveGroups().has(details.gid)
   ) {
     throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_DIRECTORY_UNSAFE');
   }
+  return details;
 }
 
-async function readLocalCheckpoint(path: string): Promise<string | null> {
+async function readCheckpointFile(
+  path: string,
+  directory: string,
+  maximumBytes: number,
+  expectedOwnerUid?: number
+): Promise<{ contents: string; ownerUid: number; groupGid: number } | null> {
+  const directoryDetails = await assertSharedDirectory(directory, expectedOwnerUid);
   try {
-    const uid = effectiveUid();
     const details = await lstat(path);
     if (
       !details.isFile() ||
       details.isSymbolicLink() ||
       details.nlink !== 1 ||
-      details.uid !== uid ||
-      (details.mode & 0o7777) !== 0o600
+      details.gid !== directoryDetails.gid ||
+      (expectedOwnerUid !== undefined && details.uid !== expectedOwnerUid) ||
+      (details.mode & 0o7777) !== SHARED_FILE_MODE
     ) {
       throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_FILE_UNSAFE');
     }
-    if (details.size > 16_384) throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_FILE_OVERSIZE');
-    return await readFile(path, 'utf8');
+    if (details.size > maximumBytes) throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_FILE_OVERSIZE');
+    const bytes = await readFile(path);
+    const contents = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return { contents, ownerUid: details.uid, groupGid: details.gid };
   } catch (error) {
     if (errorCode(error) === 'ENOENT') return null;
+    if (error instanceof TypeError) {
+      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_FILE_INVALID', { cause: error });
+    }
     throw error;
   }
 }
 
-async function writeLocalCheckpoint(path: string, directory: string, contents: string): Promise<void> {
-  await ensureSafeDirectory(directory);
-  const temporary = join(directory, `.latest-${process.pid}-${randomUUID()}.tmp`);
+async function writeSharedFileAtomically(
+  path: string,
+  directory: string,
+  contents: string,
+  maximumBytes: number
+): Promise<void> {
+  const uid = effectiveUid();
+  const absoluteDirectory = assertAbsolutePath(
+    directory,
+    'PRIVILEGED_AUDIT_CHECKPOINT_DIRECTORY_INVALID'
+  );
+  if (dirname(path) !== absoluteDirectory) {
+    throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_FILE_PATH_INVALID');
+  }
+  const directoryDetails = await assertSharedDirectory(absoluteDirectory, uid);
+  const bytes = Buffer.from(contents, 'utf8');
+  if (bytes.byteLength > maximumBytes) throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_FILE_OVERSIZE');
+  const temporary = join(absoluteDirectory, `.checkpoint-${process.pid}-${randomUUID()}.tmp`);
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    handle = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
-    await handle.writeFile(contents, 'utf8');
+    handle = await open(
+      temporary,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600
+    );
+    await handle.writeFile(bytes);
     await handle.sync();
+    await handle.chmod(SHARED_FILE_MODE);
+    await handle.sync();
+    const details = await handle.stat();
+    if (
+      details.uid !== uid ||
+      details.gid !== directoryDetails.gid ||
+      (details.mode & 0o7777) !== SHARED_FILE_MODE ||
+      details.nlink !== 1
+    ) {
+      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_FILE_UNSAFE');
+    }
     await handle.close();
     handle = undefined;
     await rename(temporary, path);
-    const directoryHandle = await open(directory, constants.O_RDONLY);
+    const directoryHandle = await open(absoluteDirectory, constants.O_RDONLY);
     try {
       await directoryHandle.sync();
     } finally {
@@ -380,18 +290,166 @@ async function writeLocalCheckpoint(path: string, directory: string, contents: s
   }
 }
 
-/** A local file adapter; production may replace this backend with offsite object storage. */
-export function createLocalPrivilegedAuditCheckpointStorage(
-  directory: string
-): LocalPrivilegedAuditCheckpointFileStorage {
-  if (!isAbsolute(directory) || normalize(directory) !== directory || directory === '/') {
+function parseReceipt(contents: string): PrivilegedAuditCheckpointUploadReceipt {
+  try {
+    const value: unknown = JSON.parse(contents);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return fail();
+    const record = value as Record<string, unknown>;
+    if (
+      Object.keys(record).sort().join(',') !== RECEIPT_KEYS ||
+      typeof record.checkpointId !== 'string' ||
+      !UUID.test(record.checkpointId) ||
+      typeof record.sha256 !== 'string' ||
+      !DIGEST.test(record.sha256) ||
+      typeof record.objectKey !== 'string' ||
+      record.objectKey.length > 512 ||
+      Array.from(record.objectKey).some((character) => {
+        const codePoint = character.codePointAt(0)!;
+        return codePoint < 0x20 || codePoint === 0x7f;
+      }) ||
+      typeof record.uploadedAt !== 'string' ||
+      !Number.isFinite(Date.parse(record.uploadedAt)) ||
+      new Date(record.uploadedAt).toISOString() !== record.uploadedAt
+    ) {
+      return fail('PRIVILEGED_AUDIT_CHECKPOINT_RECEIPT_INVALID');
+    }
+    return record as unknown as PrivilegedAuditCheckpointUploadReceipt;
+  } catch {
+    return fail('PRIVILEGED_AUDIT_CHECKPOINT_RECEIPT_INVALID');
+  }
+}
+
+function sha256(contents: string): string {
+  return createHash('sha256').update(Buffer.from(contents, 'utf8')).digest('hex');
+}
+
+export function createLocalPrivilegedAuditCheckpointStorage(input: {
+  spoolDirectory: string;
+  receiptDirectory: string;
+  remoteRoot: string;
+  receiptWaitTimeoutMs?: number;
+  receiptPollIntervalMs?: number;
+}): LocalPrivilegedAuditCheckpointFileStorage {
+  const spoolDirectory = assertAbsolutePath(
+    input.spoolDirectory,
+    'PRIVILEGED_AUDIT_CHECKPOINT_DIRECTORY_INVALID'
+  );
+  const receiptDirectory = assertAbsolutePath(
+    input.receiptDirectory,
+    'PRIVILEGED_AUDIT_CHECKPOINT_DIRECTORY_INVALID'
+  );
+  if (spoolDirectory === receiptDirectory) {
     throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_DIRECTORY_INVALID');
   }
-  const root = resolve(directory);
-  const path = join(root, 'latest.json');
-  return {
-    filePath: path,
-    readLatest: () => readLocalCheckpoint(path),
-    writeLatestAtomically: (contents) => writeLocalCheckpoint(path, dirname(path), contents)
+  const expectedObjectKey = privilegedAuditCheckpointObjectKey(input.remoteRoot);
+  const waitTimeoutMs = input.receiptWaitTimeoutMs ?? RECEIPT_WAIT_TIMEOUT_MS;
+  const pollIntervalMs = input.receiptPollIntervalMs ?? RECEIPT_POLL_INTERVAL_MS;
+  if (
+    !Number.isSafeInteger(waitTimeoutMs) ||
+    waitTimeoutMs < 1 ||
+    waitTimeoutMs > 8 * 60_000 ||
+    !Number.isSafeInteger(pollIntervalMs) ||
+    pollIntervalMs < 1 ||
+    pollIntervalMs > 10_000
+  ) {
+    throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_CONFIG_INVALID');
+  }
+  const filePath = join(spoolDirectory, 'latest.json');
+  const receiptFilePath = join(receiptDirectory, 'latest.json');
+
+  const readLatest = async (): Promise<string | null> => {
+    const local = await readCheckpointFile(
+      filePath,
+      spoolDirectory,
+      MAX_CHECKPOINT_BYTES,
+      effectiveUid()
+    );
+    const receiptFile = await readCheckpointFile(
+      receiptFilePath,
+      receiptDirectory,
+      MAX_RECEIPT_BYTES
+    );
+    if (!local && !receiptFile) return null;
+    if (!local || !receiptFile) {
+      if (!local) throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_RECEIPT_MISMATCH');
+      return null;
+    }
+    const signed = parseSignedPrivilegedAuditCheckpoint(local.contents);
+    const receipt = parseReceipt(receiptFile.contents);
+    if (receipt.checkpointId !== signed.checkpoint.checkpointId) return null;
+    if (
+      receipt.sha256 !== sha256(local.contents) ||
+      receipt.objectKey !== expectedObjectKey
+    ) {
+      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_RECEIPT_MISMATCH');
+    }
+    return local.contents;
   };
+
+  return {
+    filePath,
+    receiptFilePath,
+    readLatest,
+    writeLatestAtomically: async (contents) => {
+      parseSignedPrivilegedAuditCheckpoint(contents);
+      await writeSharedFileAtomically(filePath, spoolDirectory, contents, MAX_CHECKPOINT_BYTES);
+      const startedAt = Date.now();
+      while (Date.now() - startedAt < waitTimeoutMs) {
+        if ((await readLatest()) === contents) return;
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, pollIntervalMs));
+      }
+      throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_RECEIPT_MISSING');
+    }
+  };
+}
+
+/** Provision the spool and receipt directories with tmpfiles before starting retention. */
+export const PRIVILEGED_AUDIT_CHECKPOINT_SHARED_DIRECTORY_MODE = SHARED_DIRECTORY_MODE;
+export const PRIVILEGED_AUDIT_CHECKPOINT_SHARED_FILE_MODE = SHARED_FILE_MODE;
+
+/** Read and validate the signed spool file from the separate uploader identity. */
+export async function readPrivilegedAuditCheckpointSpool(
+  filePath: string
+): Promise<string | null> {
+  const absolutePath = assertAbsolutePath(filePath, 'PRIVILEGED_AUDIT_CHECKPOINT_FILE_PATH_INVALID');
+  const directory = dirname(absolutePath);
+  const contents = await readCheckpointFile(absolutePath, directory, MAX_CHECKPOINT_BYTES);
+  if (!contents) return null;
+  const text = contents.contents;
+  if (!Buffer.from(text, 'utf8').equals(await readFile(absolutePath))) {
+    throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_FILE_INVALID');
+  }
+  parseSignedPrivilegedAuditCheckpoint(text);
+  return text;
+}
+
+/** Read the last receipt so the isolated uploader can verify the object it is replacing. */
+export async function readPrivilegedAuditCheckpointReceipt(
+  receiptDirectory: string
+): Promise<PrivilegedAuditCheckpointUploadReceipt | null> {
+  const directory = assertAbsolutePath(
+    receiptDirectory,
+    'PRIVILEGED_AUDIT_CHECKPOINT_DIRECTORY_INVALID'
+  );
+  const contents = await readCheckpointFile(
+    join(directory, 'latest.json'),
+    directory,
+    MAX_RECEIPT_BYTES
+  );
+  return contents ? parseReceipt(contents.contents) : null;
+}
+
+/** Atomically create the receipt as the uploader identity in the receipt-only writable directory. */
+export async function writePrivilegedAuditCheckpointReceipt(
+  receiptDirectory: string,
+  receipt: PrivilegedAuditCheckpointUploadReceipt
+): Promise<void> {
+  const directory = assertAbsolutePath(
+    receiptDirectory,
+    'PRIVILEGED_AUDIT_CHECKPOINT_DIRECTORY_INVALID'
+  );
+  const path = join(directory, 'latest.json');
+  const contents = `${JSON.stringify(receipt)}\n`;
+  parseReceipt(contents);
+  await writeSharedFileAtomically(path, directory, contents, MAX_RECEIPT_BYTES);
 }

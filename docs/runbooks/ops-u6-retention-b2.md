@@ -1,62 +1,45 @@
 # Kích hoạt checkpoint B2 cho U6 retention
 
-Runbook này dành cho TL khi phát hành OM-37R-B2. Không chạy các bước host trong phiên code/review. Timer và feature flag `retention_purge` giữ OFF cho tới khi cửa sổ kích hoạt được duyệt.
+Runbook này dành cho cửa sổ vận hành được duyệt. Trong phiên code/review không cài unit, bật timer, thay đổi feature flag hoặc gọi B2 thật. `edutrack-ops-u6-retention.timer` và `retention_purge` phải giữ OFF cho tới khi TL duyệt thời điểm kích hoạt.
 
-## Thiết kế lưu trữ
+## Ranh giới tiến trình
 
-- Adapter ghi checkpoint đã ký vào file local `latest.json` bằng atomic write hiện có, sau đó gọi `rclone copyto` qua argv tới `<POSTGRES_BACKUP_RCLONE_REMOTE>/privileged-audit-checkpoints/latest.json`.
-- `POSTGRES_BACKUP_RCLONE_REMOTE` dùng cùng tên cấu hình và cú pháp `remote:path` như backup offsite (`deploy/vps/backup-postgres.sh`); giá trị ví dụ trong cấu hình mẫu là `offsite:edutrack`. TL lấy root đang dùng từ quy trình backup hiện hành, không tạo B2 key mới.
-- Khi đọc, adapter lấy object từ remote B2 rồi so sánh byte-for-byte với file local. Thiếu một phía, lệch nội dung, lỗi `rclone`, hoặc lỗi upload đều fail-closed. Lỗi upload làm transaction PostgreSQL rollback trước anchor/purge. File local có thể giữ checkpoint pending; nếu hai bản lệch thì giữ timer/flag OFF và chuyển TL xử lý reconcile theo audit chain, không tự ghi đè object.
-- Chỉ có object `latest.json` dưới prefix riêng `privileged-audit-checkpoints/`; lệnh adapter không xóa hoặc đồng bộ object khác.
+- `edutrack-ops-u6-retention.service` chạy dưới `edutrack-ops-retention`. Unit này chỉ nạp credential DB và khóa Ed25519. Nó ghi checkpoint đã ký atomically vào `/var/lib/edutrack-ops/audit-checkpoint/spool/latest.json`; nó không nạp rclone config và không chạy `rclone`.
+- `edutrack-ops-audit-checkpoint-upload.service` chạy dưới `deploy`, cùng identity offsite backup hiện có. Unit chỉ nạp rclone config hiện có bằng `LoadCredential`; không có credential DB hoặc khóa ký. Bản sao credential trong `%d/rclone.conf` chỉ được truyền cho subprocess rclone. Unit bị chặn khỏi `/run/credentials/edutrack-ops-u6-retention.service`.
+- Group riêng `edutrack-ops-audit-checkpoint` cho uploader quyền đọc spool nhưng không ghi; retention được ghi spool và chỉ đọc receipt. Spool và receipt dùng mode `2750`, file dùng `0640`. Uploader chỉ được ghi `/var/lib/edutrack-ops/audit-checkpoint/receipt`.
+- Path unit gọi uploader khi `latest.json` đổi. Uploader gửi object `privileged-audit-checkpoints/latest.json`, đọc lại object từ B2, so byte và SHA-256, rồi atomically ghi receipt `{checkpointId, sha256, objectKey, uploadedAt}`.
 
-## Cài credential và cấu hình remote
+## Hai pha và fail-closed
 
-1. Cài release Ops có OM-37R-B2 và unit `edutrack-ops-u6-retention.service`. Xác nhận timer vẫn disabled và `retention_purge` vẫn OFF.
-2. Trên host, TL tạo khóa Ed25519 riêng cho U6. Unit đã dùng credential reference `ops-u6-checkpoint-signing-key` và key ID `ops-u6-ed25519-v1`:
+Retention xác minh chuỗi audit rồi ký checkpoint, ghi spool, và chờ receipt khớp checkpoint ID, SHA-256 cùng object key. Chỉ sau khi receipt hợp lệ job mới ghi anchor và purge. Thiếu receipt, receipt sai, upload/readback lỗi hoặc timeout đều làm transaction rollback trước purge. Lượt chạy sau có thể thử lại cùng checkpoint; uploader có thể ghi lại cùng object và receipt một cách idempotent.
+
+## Chuẩn bị trong cửa sổ được duyệt
+
+1. Phát hành phiên bản đã review. Giữ timer và `retention_purge` OFF. Tạo group và hai thư mục theo assets `edutrack-ops-audit-checkpoint.sysusers.conf` và `edutrack-ops-audit-checkpoint.tmpfiles.conf`; xác nhận chủ sở hữu, group và mode khớp file cấu hình.
+2. Cài các unit uploader và path cùng environment example `audit-checkpoint-upload.env.example`. Trong `/etc/edutrack-ops/audit-checkpoint-upload.env`, đặt `POSTGRES_BACKUP_RCLONE_REMOTE` bằng remote root offsite đang dùng. Không thêm B2 key vào environment hoặc repo.
+3. Dùng cùng rclone config của offsite backup cho identity `deploy` (`/home/deploy/.config/rclone/rclone.conf`); giữ quyền đọc giới hạn cho identity backup hiện có. systemd nạp file thành credential riêng của uploader. Không sao chép credential sang signer/retention.
+4. Tạo khóa Ed25519 U6 theo quy trình credential hiện hành; giữ private key root-only và nạp qua `LoadCredential` của retention. Không đưa khóa vào environment, argv, journal, repo hoặc status.
+5. Reload systemd và xác nhận nội dung hai service: retention có đúng DB/key credentials và quyền ghi spool/đọc receipt; uploader có đúng rclone credential và quyền đọc spool/ghi receipt. Xác nhận timer retention vẫn disabled và `retention_purge` vẫn OFF. Sau đó bật `edutrack-ops-audit-checkpoint-upload.path` để uploader chờ spool mới:
 
    ```sh
-   sudo install -d -o root -g root -m 0700 /etc/edutrack-ops/credentials
-   sudo sh -c 'umask 077; openssl genpkey -algorithm ED25519 -out /etc/edutrack-ops/credentials/ops-u6-checkpoint-signing-key'
-   sudo chown root:root /etc/edutrack-ops/credentials/ops-u6-checkpoint-signing-key
-   sudo chmod 0600 /etc/edutrack-ops/credentials/ops-u6-checkpoint-signing-key
+   sudo systemctl enable --now edutrack-ops-audit-checkpoint-upload.path
+   sudo systemctl is-enabled edutrack-ops-audit-checkpoint-upload.path
    ```
 
-   Không đưa private key vào environment, argv, journal, repo hoặc status file. systemd `LoadCredential` đọc file root-only lúc chạy job.
-3. Trong `/etc/edutrack-ops/api.env`, cấu hình `POSTGRES_BACKUP_RCLONE_REMOTE` bằng đúng `remote:path` root mà backup offsite đang dùng. Cấp cho retention service quyền đọc cùng rclone config hiện có bằng cơ chế credential/config của host; nếu dùng `RCLONE_CONFIG`, trỏ tới file config đã được bảo vệ và khả dụng cho service `edutrack-ops-retention`. Không chép B2 key vào biến environment và không tạo remote/key thay thế.
-4. Đảm bảo binary `rclone` có trong `PATH` của unit. Kiểm tra unit nhận được các biến cấu hình và `LoadCredential` mà không in giá trị credential ra terminal/log. Adapter tự thêm `privileged-audit-checkpoints/latest.json` vào remote root.
+## Kiểm tra và bật retention
 
-## Dry-run và bật timer
-
-1. Giữ `retention_purge` OFF trong khi kiểm tra. Để chạy CLI qua credential context của unit ở chế độ dry-run, tạo runtime drop-in tạm:
+1. Khi flag OFF, chạy retention dry-run theo quy trình hiện hành để xác nhận trạng thái `disabled`; dry-run không kiểm chứng B2.
+2. Trong cửa sổ đã duyệt, xác nhận remote root và credential bằng lệnh rclone chỉ đọc dưới identity `deploy`, ví dụ `rclone lsjson --stat "$REMOTE_ROOT/privileged-audit-checkpoints/latest.json"`. Nếu object chưa có, chấp nhận phản hồi empty-directory của backend; lỗi auth hoặc remote thì dừng. Không dùng `sync`, `delete` hoặc `purge`.
+3. Chỉ sau khi preflight và flag được duyệt, bật lịch:
 
    ```sh
-   sudo install -d -o root -g root -m 0755 /run/systemd/system/edutrack-ops-u6-retention.service.d
-   sudo tee /run/systemd/system/edutrack-ops-u6-retention.service.d/90-u6-dry-run.conf >/dev/null <<'EOF'
-   [Service]
-   ExecStart=
-   ExecStart=/usr/bin/node /srv/edutrack-ops/current/apps/processor/dist/apps/processor/src/jobs/privilegedAuditRetention.js --dry-run
-   EOF
-   sudo systemctl daemon-reload
-   sudo systemctl start edutrack-ops-u6-retention.service
-   sudo journalctl -u edutrack-ops-u6-retention.service -n 20 --no-pager
-   sudo rm /run/systemd/system/edutrack-ops-u6-retention.service.d/90-u6-dry-run.conf
-   sudo systemctl daemon-reload
-   ```
-
-   Với flag OFF, kết quả mong đợi là `status: disabled`; nếu TL đã bật flag trong cửa sổ được duyệt thì dry-run trả `status: dry-run`, `prunedEntries: 0`. Dry-run chỉ xác nhận DB/flag path; nó không nạp signing key và không đọc/ghi B2.
-2. Trước khi bật flag, dùng cùng rclone config và service identity để chạy lệnh chỉ đọc `rclone lsjson --stat "$REMOTE_ROOT/privileged-audit-checkpoints/latest.json"`, trong đó `REMOTE_ROOT` là giá trị `remote:path` đã cấu hình ở `POSTGRES_BACKUP_RCLONE_REMOTE`. Nếu object chưa được tạo, B2 có thể trả empty-directory result; remote/auth/parse error thì dừng. Xem [rclone lsjson](https://rclone.org/commands/rclone_lsjson/) để biết output `--stat` trên bucket backend. Không dùng `sync`, `delete` hoặc `purge`.
-3. Trước khi thử dry-run với flag đang ON, cài lại runtime drop-in ở bước 1 và xác nhận `systemctl cat` cho thấy `ExecStart` kết thúc bằng `--dry-run`. Chạy service, kiểm tra `status: dry-run`, `prunedEntries: 0` và cutoff; sau đó xóa drop-in, daemon-reload, rồi xác nhận `ExecStart` gốc vẫn là `--apply`. Không start service trong lúc `ExecStart` gốc đang là `--apply` để kiểm tra dry-run.
-4. Bật lịch sau cùng:
-
-   ```sh
-   sudo systemctl daemon-reload
    sudo systemctl enable --now edutrack-ops-u6-retention.timer
    sudo systemctl is-enabled edutrack-ops-u6-retention.timer
    sudo systemctl list-timers edutrack-ops-u6-retention.timer
    ```
 
-   Theo dõi lượt `--apply` đầu tiên qua status/journal Ops. Nếu có `PRIVILEGED_AUDIT_RCLONE_FAILED`, `PRIVILEGED_AUDIT_RCLONE_TIMEOUT`, `PRIVILEGED_AUDIT_CHECKPOINT_REMOTE_MISMATCH` hoặc `PRIVILEGED_AUDIT_CHECKPOINT_REPLICA_MISMATCH`, job phải dừng trước purge; disable timer và flag tới khi TL xác minh/reconcile.
+4. Theo dõi journal/status của cả retention và uploader. Xác nhận receipt có checkpoint ID và SHA-256 đúng với spool, sau đó xác nhận kết quả retention. Khi thấy `PRIVILEGED_AUDIT_CHECKPOINT_RECEIPT_MISSING`, `PRIVILEGED_AUDIT_CHECKPOINT_RECEIPT_MISMATCH`, lỗi rclone, timeout hoặc replica mismatch, tắt timer và trả `retention_purge` về OFF; không xóa spool, receipt hoặc object B2.
 
 ## Rollback vận hành
 
-Nếu chưa có checkpoint được purge, tắt timer và đặt `retention_purge` OFF. Không xóa file local hoặc object B2 trong rollback. Giữ cả hai bản để TL kiểm tra signature, anchor và chain; sửa tiến qua adapter có kiểm chứng rồi mới bật lại.
+Đặt `retention_purge` OFF và tắt timer. Giữ nguyên spool, receipt và object B2 để đối chiếu signature, anchor và chain. Chỉ tiếp tục sau khi xác định được nguyên nhân và có checkpoint khớp; không tự xóa hoặc ghi đè bản lệch.

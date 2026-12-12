@@ -100,16 +100,110 @@ describe('canonical Ops systemd assets', () => {
       'ops-u6-checkpoint-signing-key:/etc/edutrack-ops/credentials/ops-u6-checkpoint-signing-key'
     ]);
     expect(setting(service, 'ReadWritePaths')).toEqual([
-      '/var/lib/edutrack-ops-u6-retention'
+      '/var/lib/edutrack-ops/audit-checkpoint/spool'
     ]);
-    expect(setting(service, 'StateDirectory')).toEqual(['edutrack-ops-u6-retention']);
-    expect(setting(service, 'StateDirectoryMode')).toEqual(['0700']);
+    expect(setting(service, 'ReadOnlyPaths')).toEqual([
+      '/var/lib/edutrack-ops/audit-checkpoint/receipt'
+    ]);
+    expect(setting(service, 'SupplementaryGroups')).toEqual([
+      'edutrack-ops-audit-checkpoint'
+    ]);
     expect(service).not.toMatch(/postgres(?:ql)?:\/\//iu);
     expect(timer).toContain('OnCalendar=*-*-* 05:00:00');
     expect(timer).toContain('Unit=edutrack-ops-u6-retention.service');
     expect(timer).not.toContain('[Install]');
     expect(topology.units).not.toContain('edutrack-ops-u6-retention.service');
     expect(topology.units).not.toContain('edutrack-ops-u6-retention.timer');
+    expect(topology.units).not.toContain('edutrack-ops-audit-checkpoint-upload.service');
+    expect(topology.units).not.toContain('edutrack-ops-audit-checkpoint-upload.path');
+  });
+
+  it('isolates the B2 uploader UID and credentials from the U6 signer', async () => {
+    const signer = await readFile(
+      new URL('edutrack-ops-u6-retention.service', systemdDirectory),
+      'utf8'
+    );
+    const uploader = await readFile(
+      new URL('edutrack-ops-audit-checkpoint-upload.service', systemdDirectory),
+      'utf8'
+    );
+    const path = await readFile(
+      new URL('edutrack-ops-audit-checkpoint-upload.path', systemdDirectory),
+      'utf8'
+    );
+    const sharedFiles = await readFile(
+      new URL('edutrack-ops-audit-checkpoint.sysusers.conf', systemdDirectory),
+      'utf8'
+    );
+    const sharedDirectories = await readFile(
+      new URL('edutrack-ops-audit-checkpoint.tmpfiles.conf', systemdDirectory),
+      'utf8'
+    );
+
+    expect(setting(signer, 'User')).toEqual(['edutrack-ops-retention']);
+    expect(setting(signer, 'LoadCredential')).toEqual([
+      'ops-retention-database-url:/etc/edutrack-ops/credentials/ops-retention-database-url',
+      'ops-u6-checkpoint-signing-key:/etc/edutrack-ops/credentials/ops-u6-checkpoint-signing-key'
+    ]);
+    expect(setting(signer, 'ReadWritePaths')).toEqual([
+      '/var/lib/edutrack-ops/audit-checkpoint/spool'
+    ]);
+    expect(setting(signer, 'ReadOnlyPaths')).toEqual([
+      '/var/lib/edutrack-ops/audit-checkpoint/receipt'
+    ]);
+    expect(signer).not.toContain('rclone');
+    expect(signer).not.toContain('RCLONE_CONFIG');
+
+    expect(setting(uploader, 'User')).toEqual(['deploy']);
+    expect(setting(uploader, 'Group')).toEqual(['deploy']);
+    expect(setting(uploader, 'EnvironmentFile')).toEqual([
+      '/etc/edutrack-ops/audit-checkpoint-upload.env'
+    ]);
+    expect(setting(uploader, 'LoadCredential')).toEqual([
+      'rclone.conf:/home/deploy/.config/rclone/rclone.conf'
+    ]);
+    expect(setting(uploader, 'LoadCredential').join('\n')).not.toMatch(
+      /signing-key|database-url/iu
+    );
+    expect(setting(uploader, 'SupplementaryGroups')).toEqual([
+      'edutrack-ops-audit-checkpoint'
+    ]);
+    expect(setting(uploader, 'ReadOnlyPaths')).toEqual([
+      '/var/lib/edutrack-ops/audit-checkpoint/spool'
+    ]);
+    expect(setting(uploader, 'ReadWritePaths')).toEqual([
+      '/var/lib/edutrack-ops/audit-checkpoint/receipt'
+    ]);
+    expect(setting(uploader, 'InaccessiblePaths')).toContain(
+      '/run/credentials/edutrack-ops-u6-retention.service'
+    );
+    expect(setting(uploader, 'CapabilityBoundingSet')).toEqual(['']);
+    expect(uploader).toContain('NoNewPrivileges=true');
+    expect(uploader).toContain('PrivateTmp=true');
+    expect(uploader).toContain('ProtectSystem=strict');
+    expect(uploader).not.toContain('OPS_SECRET_DIRECTORY');
+    expect(uploader).not.toContain('ops-u6-checkpoint-signing-key');
+    expect(uploader).not.toContain('ops-retention-database-url');
+    expect(signer).not.toContain('RCLONE_CONFIG');
+
+    expect(path).toContain(
+      'PathChanged=/var/lib/edutrack-ops/audit-checkpoint/spool/latest.json'
+    );
+    expect(path).toContain('Unit=edutrack-ops-audit-checkpoint-upload.service');
+    expect(path).toContain('WantedBy=multi-user.target');
+    expect(sharedFiles).toContain('g edutrack-ops-audit-checkpoint -');
+    expect(sharedDirectories).toContain(
+      'd /var/lib/edutrack-ops/audit-checkpoint/spool 2750 edutrack-ops-retention edutrack-ops-audit-checkpoint -'
+    );
+    expect(sharedDirectories).toContain(
+      'd /var/lib/edutrack-ops/audit-checkpoint/receipt 2750 deploy edutrack-ops-audit-checkpoint -'
+    );
+    const environmentExample = await readFile(
+      new URL('../env/audit-checkpoint-upload.env.example', systemdDirectory),
+      'utf8'
+    );
+    expect(environmentExample).toContain('POSTGRES_BACKUP_RCLONE_REMOTE=');
+    expect(environmentExample).not.toMatch(/(?:secret|key|token|password)\s*=/iu);
   });
 
   it('runs config-agent smoke commands in isolated credentialed transient units', async () => {
