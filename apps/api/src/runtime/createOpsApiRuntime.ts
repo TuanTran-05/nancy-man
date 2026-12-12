@@ -19,6 +19,7 @@ import { PostgresBrowserRateLimiter } from '../modules/ingest/postgresBrowserRat
 import { PostgresIngestStore } from '../modules/ingest/postgresIngestStore.js';
 import { PostgresNonceStore } from '../modules/ingest/postgresNonceStore.js';
 import { createServerIngestService } from '../modules/ingest/serverIngest.js';
+import { resolveIngestIngress } from '../modules/ingest/ingestProvenance.js';
 import { FileObjectStore } from '../modules/releases/fileObjectStore.js';
 import {
   PostgresReleasePublisherStore,
@@ -816,6 +817,8 @@ export function createOpsApiRuntime(input: {
     ingestApp: createIngestOnlyApi({
       ingest,
       releases,
+      ingress: resolveIngestIngress,
+      ingestProvenance: { database: input.database },
       ...(input.telemetry ? { telemetry: input.telemetry } : {}),
       ...(input.logBatch
         ? {
@@ -835,6 +838,8 @@ export function createOpsApiRuntime(input: {
     }),
     app: createOpsApi({
       ingest,
+      ingress: resolveIngestIngress,
+      ingestProvenance: { database: input.database },
       ...(input.telemetry ? { telemetry: input.telemetry } : {}),
       releases,
       auth: {

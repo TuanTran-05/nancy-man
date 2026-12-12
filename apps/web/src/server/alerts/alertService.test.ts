@@ -251,9 +251,10 @@ describe('alert outbox', () => {
         await service.deliverDueAlerts(new Date('2026-08-23T00:00:01Z'));
         expect(texts).toHaveLength(2);
         for (const text of texts) {
-          expect(text).toContain('https://man.thienuy.edu.vn');
+          expect(text).toContain('https://vps.thienuy.edu.vn');
           expect(text).toContain(SSH);
           expect(text).toContain('https://vps.thienuy.edu.vn/admin/system');
+          expect(text).not.toContain('man.thienuy.edu.vn');
         }
         expect(texts.some((text) => text.startsWith('CRITICAL: ops-collector stopped'))).toBe(true);
       } finally {
@@ -273,7 +274,7 @@ describe('alert outbox', () => {
       });
       expect(text).toContain(SSH);
       expect(text).toContain('https://vps.thienuy.edu.vn/admin/system');
-      expect(text.trimEnd().split('\n').at(-1)).not.toBe('https://man.thienuy.edu.vn');
+      expect(text.endsWith(opsAccessGuidance('https://vps.thienuy.edu.vn/admin/system'))).toBe(true);
     });
   });
 
@@ -297,7 +298,7 @@ describe('alert outbox', () => {
       expect(text).toContain('Mã lỗi: 503 internal_error');
       expect(text).toContain('Route: POST /api/audit/esp-identity-health');
       expect(text).toContain('Số lần: 1');
-      expect(text).toContain('https://man.thienuy.edu.vn');
+      expect(text).toContain('https://vps.thienuy.edu.vn');
     });
 
     it('formats a detailed recovered message with start, end times and duration', () => {
@@ -321,7 +322,7 @@ describe('alert outbox', () => {
       expect(text).toContain('Thời gian bắt đầu:');
       expect(text).toContain('Thời điểm phục hồi:');
       expect(text).toContain('Thời gian gián đoạn: 30s');
-      expect(text).toContain('https://man.thienuy.edu.vn');
+      expect(text).toContain('https://vps.thienuy.edu.vn');
     });
 
     it('formats postgres and infrastructure monitor alerts with dedicated targets', () => {

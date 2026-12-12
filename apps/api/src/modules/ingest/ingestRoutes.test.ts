@@ -1,5 +1,5 @@
 import express from 'express';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { createIngestRouter } from './ingestRoutes.js';
 
@@ -135,6 +135,162 @@ describe('ingest routes', () => {
           ingestBatch: async () => ({ status: 401, accepted: false, code: 'UNUSED' })
         },
         browserCorsOrigins: ['https://thienuy.edu.vn']
+      }
+    );
+  });
+
+  it('counts mixed batch rejections by item and records the HTTP request once', async () => {
+    const calls: Array<{ sql: string; parameters: readonly unknown[] }> = [];
+    const database = {
+      query: async (sql: string, parameters: readonly unknown[] = []) => {
+        calls.push({ sql, parameters });
+        return { rows: [] };
+      }
+    };
+    const seen: unknown[] = [];
+    await withServer(
+      async (baseUrl) => {
+        const response = await fetch(`${baseUrl}/api/v1/ingest/server/batch`, {
+          method: 'POST',
+          headers: { 'X-Ops-Ingress': 'vps', 'Content-Type': 'application/json' },
+          body: '[]'
+        });
+        expect(response.status).toBe(207);
+        await expect(response.json()).resolves.toEqual({
+          accepted: 1,
+          rejected: 2,
+          results: [
+            { accepted: true, eventId: 'EVT_1', duplicate: false },
+            { accepted: false, code: 'INVALID_ENVELOPE' },
+            { accepted: false, code: 'INVALID_SOURCE' }
+          ]
+        });
+        await vi.waitFor(() => expect(calls).toHaveLength(2));
+      },
+      {
+        browser: { ingest: async () => ({ status: 401, accepted: false, code: 'UNUSED' }) },
+        server: {
+          ingest: async () => ({ status: 401, accepted: false, code: 'UNUSED' }),
+          ingestBatch: async (request) => {
+            seen.push(request);
+            return {
+              status: 207,
+              accepted: 1,
+              rejected: 2,
+              results: [
+                { accepted: true, eventId: 'EVT_1', duplicate: false },
+                {
+                  accepted: false,
+                  code: 'INVALID_ENVELOPE',
+                  provenance: { producer: 'client:ingest-client/edutrack-api', outcome: 'rejected_4xx' }
+                },
+                {
+                  accepted: false,
+                  code: 'INVALID_SOURCE',
+                  provenance: { producer: 'client:ingest-client/edutrack-api', outcome: 'rejected_4xx' }
+                }
+              ]
+            };
+          }
+        },
+        browserCorsOrigins: [],
+        provenance: { database: database as never, now: () => new Date('2026-12-12T03:04:59Z') }
+      }
+    );
+
+    expect(seen).toMatchObject([{ ingress: 'vps' }]);
+    expect(calls[0]?.sql).toContain('INSERT INTO ingest_provenance_minute');
+    expect(calls[0]?.parameters).toEqual([
+      new Date('2026-12-12T03:04:00Z'),
+      'ingest_server_batch',
+      'vps',
+      'client:ingest-client/edutrack-api',
+      'rejected_4xx',
+      2
+    ]);
+    expect(calls[1]?.sql).toContain('INSERT INTO ingest_request_minute');
+    expect(calls[1]?.parameters).toEqual([
+      new Date('2026-12-12T03:04:00Z'),
+      'ingest_server_batch',
+      'vps',
+        '2xx'
+    ]);
+  });
+
+  it('preserves an unauthenticated response when item and request provenance writes fail', async () => {
+    const failures: Array<{ error: unknown; code: string }> = [];
+    const database = {
+      query: async () => {
+        throw new Error('provenance unavailable');
+      }
+    };
+    await withServer(
+      async (baseUrl) => {
+        const response = await fetch(`${baseUrl}/api/v1/ingest/server`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        expect(response.status).toBe(401);
+        await expect(response.json()).resolves.toEqual({
+          accepted: false,
+          code: 'MISSING_AUTHENTICATION'
+        });
+        await vi.waitFor(() => expect(failures).toHaveLength(2));
+      },
+      {
+        browser: { ingest: async () => ({ status: 401, accepted: false, code: 'UNUSED' }) },
+        server: {
+          ingest: async () => ({ status: 401, accepted: false, code: 'MISSING_AUTHENTICATION' }),
+          ingestBatch: async () => ({ status: 401, accepted: false, code: 'UNUSED' })
+        },
+        browserCorsOrigins: [],
+        provenance: {
+          database: database as never,
+          onWriteFailure: (error, code) => failures.push({ error, code })
+        }
+      }
+    );
+    expect(failures.map(({ code }) => code)).toEqual([
+      'INGEST_PROVENANCE_WRITE_FAILED',
+      'INGEST_PROVENANCE_WRITE_FAILED'
+    ]);
+  });
+
+  it('sets Retry-After on an accepted provenance failure without exposing internal metadata', async () => {
+    const database = {
+      query: async () => ({ rows: [] })
+    };
+    await withServer(
+      async (baseUrl) => {
+        const response = await fetch(`${baseUrl}/api/v1/ingest/server`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        expect(response.status).toBe(503);
+        expect(response.headers.get('retry-after')).toBe('1');
+        await expect(response.json()).resolves.toEqual({
+          accepted: false,
+          code: 'INGEST_PROVENANCE_WRITE_FAILED'
+        });
+      },
+      {
+        browser: { ingest: async () => ({ status: 401, accepted: false, code: 'UNUSED' }) },
+        server: {
+          ingest: async () => ({
+            status: 503,
+            accepted: false,
+            code: 'INGEST_PROVENANCE_WRITE_FAILED',
+            provenance: {
+              producer: 'client:ingest-client/edutrack-api',
+              outcome: 'failed_5xx'
+            }
+          }),
+          ingestBatch: async () => ({ status: 401, accepted: false, code: 'UNUSED' })
+        },
+        browserCorsOrigins: [],
+        provenance: { database: database as never }
       }
     );
   });

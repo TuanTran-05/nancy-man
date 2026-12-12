@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { InMemoryNonceStore, signServerIngestRequest } from './hmac.js';
+import { IngestProvenanceWriteError } from './ingestProvenance.js';
 import { createServerIngestService, type ServerIngestStore } from './serverIngest.js';
 
 const serverEnvelope = {
@@ -124,5 +125,49 @@ describe('server ingestion service', () => {
       ]
     });
     expect(store.inserted).toHaveLength(1);
+  });
+
+  it('returns a retryable 503 when accepted provenance fails inside the ingest transaction', async () => {
+    const store = createStore();
+    store.insertRaw = async () => {
+      throw new IngestProvenanceWriteError(new Error('provenance write failed'));
+    };
+    const rawBody = JSON.stringify(serverEnvelope);
+    const timestamp = '2026-08-22T08:00:00.000Z';
+    const nonce = 'nonce-provenance-0001';
+    const service = createServerIngestService({
+      store,
+      nonceStore: new InMemoryNonceStore(),
+      resolveSecret: async () => 'server-secret',
+      sessionPepper: 'telemetry-pepper',
+      now: () => new Date('2026-08-22T08:00:30.000Z')
+    });
+
+    await expect(
+      service.ingest({
+        keyId: 'api-1',
+        signature: signServerIngestRequest({
+          secret: 'server-secret',
+          method: 'POST',
+          path: '/api/v1/ingest/server',
+          timestamp,
+          nonce,
+          rawBody
+        }),
+        timestamp,
+        nonce,
+        clientIp: '10.0.0.10',
+        rawBody,
+        ingress: 'vps'
+      })
+    ).resolves.toMatchObject({
+      status: 503,
+      accepted: false,
+      code: 'INGEST_PROVENANCE_WRITE_FAILED',
+      provenance: {
+        producer: 'client:8d771951-51be-451a-9c34-c77e32a7303d/edutrack-api',
+        outcome: 'failed_5xx'
+      }
+    });
   });
 });

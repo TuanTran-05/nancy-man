@@ -1,6 +1,14 @@
 import { captureOpsException } from '../../telemetry/runtimeTelemetry.js';
 
 import express, { type NextFunction, type Request, type Response, type Router } from 'express';
+import {
+  recordIngestProvenanceBestEffort,
+  recordIngestRequestBestEffort,
+  releaseIngestProducer,
+  resolveIngestIngress,
+  type IngestIngressResolver,
+  type IngestProvenanceDependencies
+} from '../ingest/ingestProvenance.js';
 
 type ReleaseResult =
   | { status: 201; accepted: true; releaseId: string }
@@ -23,9 +31,34 @@ export function createReleaseRouter(input: {
     nonce?: string;
     rawBody: string;
   }) => Promise<ReleaseResult>;
+  ingress?: IngestIngressResolver;
+  provenance?: IngestProvenanceDependencies;
 }): Router {
   const router = express.Router();
   const body = express.raw({ type: 'application/json', limit: '25mb' });
+  const now = input.provenance?.now ?? (() => new Date());
+  const resolveIngress = input.ingress ?? resolveIngestIngress;
+  const ingressFor = (request: Request) =>
+    resolveIngress({
+      peerAddress: request.socket.remoteAddress,
+      forwardedIngress: request.get('X-Ops-Ingress')
+    });
+
+  router.use((request, response, next) => {
+    if (request.method === 'POST' && request.path === '/') {
+      const ingress = ingressFor(request);
+      response.once('finish', () => {
+        if (!input.provenance) return;
+        void recordIngestRequestBestEffort(input.provenance.database, {
+          route: 'releases',
+          ingress,
+          httpStatus: response.statusCode,
+          at: now()
+        }, input.provenance.onWriteFailure);
+      });
+    }
+    next();
+  });
 
   router.post('/', body, async (request, response, next) => {
     try {
@@ -33,16 +66,46 @@ export function createReleaseRouter(input: {
       const signature = request.get('X-Ops-Signature');
       const timestamp = request.get('X-Ops-Timestamp');
       const nonce = request.get('X-Ops-Nonce');
-      send(
-        response,
-        await input.register({
+      const requestBody = rawBody(request);
+      const result = await input.register({
           ...(keyId ? { keyId } : {}),
           ...(signature ? { signature } : {}),
           ...(timestamp ? { timestamp } : {}),
           ...(nonce ? { nonce } : {}),
-          rawBody: rawBody(request)
-        })
-      );
+          rawBody: requestBody
+        });
+      if (input.provenance) {
+        let serviceName: string | undefined;
+        try {
+          const parsed: unknown = JSON.parse(requestBody);
+          if (
+            typeof parsed === 'object' &&
+            parsed !== null &&
+            !Array.isArray(parsed) &&
+            typeof (parsed as Record<string, unknown>).serviceName === 'string'
+          ) {
+            serviceName = (parsed as Record<string, string>).serviceName;
+          }
+        } catch {
+          // An unparseable body has no authenticated producer label.
+        }
+        const producer = result.status === 401 || !serviceName
+          ? 'unauthenticated'
+          : releaseIngestProducer(serviceName);
+        const outcome = result.accepted
+          ? 'accepted'
+          : result.status >= 500
+            ? 'failed_5xx'
+            : 'rejected_4xx';
+        await recordIngestProvenanceBestEffort(input.provenance.database, {
+          route: 'releases',
+          ingress: ingressFor(request),
+          producer,
+          outcome,
+          at: now()
+        }, input.provenance.onWriteFailure);
+      }
+      send(response, result);
     } catch (error) {
       captureOpsException(error, {
         code: 'UNHANDLED_OPS_EXCEPTION',
@@ -59,8 +122,17 @@ export function createReleaseRouter(input: {
   });
 
   router.use(
-    (error: { type?: string }, _request: Request, response: Response, next: NextFunction) => {
+    async (error: { type?: string }, request: Request, response: Response, next: NextFunction) => {
       if (error.type === 'entity.too.large') {
+        if (input.provenance && request.method === 'POST' && request.path === '/') {
+          await recordIngestProvenanceBestEffort(input.provenance.database, {
+            route: 'releases',
+            ingress: ingressFor(request),
+            producer: 'unauthenticated',
+            outcome: 'rejected_4xx',
+            at: now()
+          }, input.provenance.onWriteFailure);
+        }
         response.status(413).json({ accepted: false, code: 'PAYLOAD_TOO_LARGE' });
         return;
       }
