@@ -57,7 +57,7 @@ request() {
   local status
   : >"${BODY_FILE}"
   : >"${HEADERS_FILE}"
-  status=$(curl --silent --show-error --max-time 30 --request "${method}" \
+  status=$(curl --disable --silent --show-error --max-time 30 --request "${method}" \
     --output "${BODY_FILE}" --dump-header "${HEADERS_FILE}" --write-out '%{http_code}' \
     "$@" "https://${HOST}${path}") || fail "curl failed for ${method} ${path}"
   [[ ${status} =~ ^[0-9]{3}$ ]] || fail "invalid HTTP status for ${method} ${path}"
@@ -83,16 +83,20 @@ probe_neighbor realtime_config GET /api/v2/realtime/config
 probe_neighbor zalo_zns_unsigned POST /api/v1/zalo/webhook \
   --header 'Content-Type: application/json' --data-binary '{}'
 probe_neighbor missing_receipt GET /receipt/__smoke_nonexistent__
+probe_neighbor payos_status GET '/api/v1/payments/payos?action=status'
+probe_neighbor staff_session GET '/api/v1/auth?action=session'
 
 status_is_2xx "${NEIGHBOR_STATUS[get_root]}" || fail 'GET / is not 2xx'
 status_is_2xx "${NEIGHBOR_STATUS[get_health]}" || fail 'GET /api/v1/health is not 2xx'
 [[ ! ${NEIGHBOR_STATUS[missing_receipt]} =~ ^5[0-9]{2}$ ]] || fail 'nonexistent receipt returned 5xx'
+[[ ${NEIGHBOR_STATUS[payos_status]} == 401 ]] || fail 'unauthenticated PayOS status probe did not return 401'
+[[ ${NEIGHBOR_STATUS[staff_session]} == 401 ]] || fail 'unauthenticated staff session probe did not return 401'
 
 if [[ ${RECORD_BASELINE} == true ]]; then
   {
-    printf '{"schemaVersion":1,"host":"%s","checks":{' "${HOST}"
+    printf '{"schemaVersion":2,"host":"%s","checks":{' "${HOST}"
     first=true
-    for name in get_root get_health realtime_config zalo_zns_unsigned missing_receipt; do
+    for name in get_root get_health realtime_config zalo_zns_unsigned missing_receipt payos_status staff_session; do
       [[ ${first} == true ]] || printf ','
       printf '"%s":{"status":%s}' "${name}" "${NEIGHBOR_STATUS[${name}]}"
       first=false
@@ -116,8 +120,8 @@ try {
   console.error('baseline JSON is invalid');
   process.exit(2);
 }
-const names = ['get_root', 'get_health', 'realtime_config', 'zalo_zns_unsigned', 'missing_receipt'];
-if (value?.schemaVersion !== 1 || value.host !== host || !value.checks || names.some((name) => !Number.isInteger(value.checks[name]?.status))) {
+const names = ['get_root', 'get_health', 'realtime_config', 'zalo_zns_unsigned', 'missing_receipt', 'payos_status', 'staff_session'];
+if (value?.schemaVersion !== 2 || value.host !== host || !value.checks || names.some((name) => !Number.isInteger(value.checks[name]?.status))) {
   console.error('baseline schema or host does not match');
   process.exit(2);
 }

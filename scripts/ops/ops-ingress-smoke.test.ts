@@ -35,8 +35,9 @@ for (let i = 0; i < args.length; i += 1) {
   else if (args[i].startsWith('https://')) url = args[i];
 }
 const parsed = new URL(url);
-const key = method + ' ' + parsed.pathname + (origin ? ' ' + origin : '');
-fs.appendFileSync(process.env.OPS_SMOKE_CURL_LOG, JSON.stringify({ key, dataFile }) + '\\n');
+const requestTarget = parsed.pathname + parsed.search;
+const key = method + ' ' + requestTarget + (origin ? ' ' + origin : '');
+fs.appendFileSync(process.env.OPS_SMOKE_CURL_LOG, JSON.stringify({ key, dataFile, curlrcDisabled: args[0] === '--disable' }) + '\\n');
 let status = 200;
 let body = '';
 let responseHeaders = 'HTTP/1.1 200 OK\\r\\n';
@@ -44,6 +45,8 @@ if (parsed.pathname === '/api/v1/health') status = 200;
 if (parsed.pathname === '/api/v2/realtime/config') status = 200;
 if (parsed.pathname === '/api/v1/zalo/webhook') status = 403;
 if (parsed.pathname.startsWith('/receipt/')) status = 404;
+if (requestTarget === '/api/v1/payments/payos?action=status') status = 401;
+if (requestTarget === '/api/v1/auth?action=session') status = 401;
 if (parsed.pathname === '/api/v1/ingest/server') {
   status = process.env.OPS_SMOKE_PLATFORM_404 === '1' ? 404 : 401;
   body = process.env.OPS_SMOKE_PLATFORM_404 === '1' ? '<!doctype html>' : '{"accepted":false,"code":"INVALID_SIGNATURE"}';
@@ -96,12 +99,16 @@ describe('Ops VPS ingress smoke', () => {
     const result = run(files);
     expect(result.status, result.stderr).toBe(0);
     const calls = readFileSync(files.callLog, 'utf8');
+    const invocations = calls.trim().split('\n').map((line) => JSON.parse(line) as { key: string; curlrcDisabled: boolean });
+    expect(invocations.every((invocation) => invocation.curlrcDisabled)).toBe(true);
     for (const expected of [
       'GET /',
       'GET /api/v1/health',
       'GET /api/v2/realtime/config',
       'POST /api/v1/zalo/webhook',
       'GET /receipt/__smoke_nonexistent__',
+      'GET /api/v1/payments/payos?action=status',
+      'GET /api/v1/auth?action=session',
       'POST /api/v1/ingest/server',
       'OPTIONS /api/v1/ingest/browser https://vps.thienuy.edu.vn',
       'OPTIONS /api/v1/ingest/browser https://esp.thienuy.edu.vn',
@@ -111,16 +118,23 @@ describe('Ops VPS ingress smoke', () => {
       'POST /api/v1/releases',
     ]) expect(calls).toContain(expected);
     expect(JSON.parse(readFileSync(files.baseline, 'utf8'))).toMatchObject({
-      schemaVersion: 1,
+      schemaVersion: 2,
       host: 'vps.thienuy.edu.vn',
-      checks: { get_root: { status: 200 }, get_health: { status: 200 } },
+      checks: {
+        get_root: { status: 200 },
+        get_health: { status: 200 },
+        payos_status: { status: 401 },
+        staff_session: { status: 401 },
+      },
     });
   });
 
-  it('fails when a neighboring status changes, ingest falls through to Platform, JSON is wrong, or CORS fails', () => {
+  it('fails when any neighboring status changes, ingest falls through to Platform, JSON is wrong, or CORS fails', () => {
     const files = fixture();
     expect(run(files, ['--record-baseline']).status).toBe(0);
     expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/payments/payos' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/auth' }).status).not.toBe(0);
     expect(run(files, [], { OPS_SMOKE_PLATFORM_404: '1' }).status).not.toBe(0);
     expect(run(files, [], { OPS_SMOKE_BAD_SHAPE: '1' }).status).not.toBe(0);
     expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/ingest/browser' }).status).not.toBe(0);
