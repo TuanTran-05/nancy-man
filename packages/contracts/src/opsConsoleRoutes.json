@@ -13,6 +13,14 @@
   },
   {
     "method": "GET",
+    "pattern": "^audit$",
+    "suffix": "audit",
+    "mutation": false,
+    "maxBodyBytes": 65536,
+    "stream": false
+  },
+  {
+    "method": "GET",
     "pattern": "^infrastructure/history$",
     "suffix": "infrastructure/history",
     "mutation": false

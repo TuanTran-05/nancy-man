@@ -31,6 +31,7 @@ function entry(
 export const BROKER_ROUTES: ReadonlyArray<BrokerRouteEntry> = Object.freeze([
   entry('GET', '^flags$', 'flags'),
   entry('GET', '^overview$', 'overview'),
+  { ...entry('GET', '^audit$', 'audit'), mutation: false, stream: false },
   entry('GET', '^infrastructure/history$', 'infrastructure/history'),
   entry('GET', '^realtime-browser$', 'realtime-browser'),
   entry('GET', '^issues$', 'issues'),
