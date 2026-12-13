@@ -228,7 +228,7 @@ describe('Platform database broker routes', () => {
           protocolVersion: 2 as const,
           commandId: 'worker-1',
           ok: false as const,
-          error: { code: 'DATABASE_TARGET_DISABLED', safeMessage: 'secret target configuration' }
+          error: { code: 'DATABASE_TARGET_UNAVAILABLE', safeMessage: 'secret target configuration' }
         }))
       } as never,
       operations: {
@@ -247,7 +247,7 @@ describe('Platform database broker routes', () => {
     );
 
     expect(state.status).toBe(503);
-    expect(state.body).toMatchObject({ code: 'DATABASE_TARGET_DISABLED' });
+    expect(state.body).toMatchObject({ code: 'DATABASE_TARGET_UNAVAILABLE' });
     expect(JSON.stringify(state.body)).not.toContain('secret target configuration');
   });
 

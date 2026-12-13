@@ -84,4 +84,32 @@ describe('Platform SQL read preview', () => {
     })).rejects.toThrow('PRIVILEGED_AUDIT_UNAVAILABLE');
     expect(worker.platformCommand).not.toHaveBeenCalled();
   });
+
+  it('preserves the explorer-disabled worker code as a safe 503 failure', async () => {
+    const operations = {
+      admitPrivilegedOperation: vi.fn(async () => ({ operationId: 'operation-1', admittedAt: 'now' })),
+      completePrivilegedOperation: vi.fn(async () => undefined)
+    };
+    const worker = {
+      platformCommand: vi.fn(async () => ({
+        protocolVersion: 2 as const,
+        commandId: 'worker-1',
+        ok: false as const,
+        error: { code: 'DATABASE_EXPLORER_DISABLED', safeMessage: 'private explorer configuration' }
+      }))
+    };
+    const service = createPlatformSqlReadPreview({ worker, operations });
+
+    await expect(service.preview({
+      ctx, targetId: 'edutrack_production', sql: 'SELECT 1', reason: 'Support review', grantId: 'grant-1'
+    })).rejects.toMatchObject({
+      code: 'DATABASE_EXPLORER_DISABLED',
+      status: 503,
+      message: 'DATABASE_EXPLORER_DISABLED'
+    });
+    expect(operations.completePrivilegedOperation).toHaveBeenCalledWith(expect.objectContaining({
+      phase: 'failed', resultCode: 'DATABASE_EXPLORER_DISABLED'
+    }));
+    expect(JSON.stringify(operations.completePrivilegedOperation.mock.calls)).not.toContain('private explorer configuration');
+  });
 });

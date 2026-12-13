@@ -285,13 +285,23 @@ describe('createSqlWorkerCommandHandler', () => {
       code: 'DATABASE_EXPLORER_DISABLED'
     });
 
+    const sqlPreviewCommand = {
+      ...platformCommand,
+      actor: { ...platformCommand.actor, capability: 'sql_read_preview' as const },
+      kind: 'sql.previewRead' as const,
+      payload: { targetId: 'edutrack_production', sql: 'SELECT 1' }
+    } satisfies PlatformWorkerCommand;
+    await expect(explorerDisabled(sqlPreviewCommand)).rejects.toMatchObject({
+      code: 'DATABASE_EXPLORER_DISABLED'
+    });
+
     const targetDisabled = createSqlWorkerCommandHandler({
       read: { enabled: false },
       explorer: {
         enabled: true,
         schema: async () => {
           throw Object.assign(new Error('private target configuration'), {
-            code: 'DATABASE_TARGET_DISABLED'
+            code: 'DATABASE_TARGET_UNAVAILABLE'
           });
         },
         rows: async () => ({}),
@@ -299,7 +309,7 @@ describe('createSqlWorkerCommandHandler', () => {
       }
     });
     await expect(targetDisabled(platformCommand)).rejects.toMatchObject({
-      code: 'DATABASE_TARGET_DISABLED'
+      code: 'DATABASE_TARGET_UNAVAILABLE'
     });
   });
 

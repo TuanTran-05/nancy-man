@@ -191,11 +191,15 @@ export function createSqlWorkerCommandHandler(input: {
         );
       }
       if (command.kind === 'sql.previewRead') {
-        if (
-          actor.capability !== 'sql_read_preview' ||
-          !input.explorer?.enabled ||
-          !input.explorer.previewRead
-        ) throw new SqlWorkerCommandError('WORKER_COMMAND_DENIED');
+        if (actor.capability !== 'sql_read_preview') {
+          throw new SqlWorkerCommandError('WORKER_COMMAND_DENIED');
+        }
+        if (!input.explorer?.enabled) {
+          throw new SqlWorkerCommandError('DATABASE_EXPLORER_DISABLED');
+        }
+        if (!input.explorer.previewRead) {
+          throw new SqlWorkerCommandError('WORKER_COMMAND_DENIED');
+        }
         const parsed = platformSqlReadPayloadSchema.safeParse(command.payload);
         if (!parsed.success || parsed.data.targetId !== actor.targetId) {
           throw new SqlWorkerCommandError('WORKER_COMMAND_INVALID');
