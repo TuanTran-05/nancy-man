@@ -1,0 +1,9 @@
+[Unit]
+Description=Start the U6 audit checkpoint uploader when a spool checkpoint changes
+
+[Path]
+PathChanged=/var/lib/edutrack-ops/audit-checkpoint/spool/latest.json
+Unit=edutrack-ops-audit-checkpoint-upload.service
+
+[Install]
+WantedBy=multi-user.target

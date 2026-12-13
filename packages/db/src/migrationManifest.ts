@@ -210,6 +210,11 @@ export const opsMigrationTrustRoot: readonly MigrationTrustRootEntry[] = [
     id: '0040_ingest_provenance',
     fileName: '0040_ingest_provenance.sql',
     checksum: '4003f212be8aacf4309a821300d431c85c1d40981c780236050ad5ff6c3873be'
+  },
+  {
+    id: '0041_ops_privileged_audit_retention',
+    fileName: '0041_ops_privileged_audit_retention.sql',
+    checksum: 'ec95e13fbd9c20e4f67886c4890a613506fe06697187bb07681a8d8f0f27293f'
   }
 ];
 
