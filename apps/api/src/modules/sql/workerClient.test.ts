@@ -28,4 +28,28 @@ describe('SqlWorkerClient', () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+
+  it('normalizes an unavailable worker socket to a safe error code', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'ops-api-worker-off-'));
+    try {
+      const client = new SqlWorkerClient({ socketPath: join(directory, 'missing.sock'), secret: 'secret' });
+      await expect(client.platformCommand({
+        actor: {
+          kind: 'platform_staff',
+          authUid: 'staff-1',
+          sessionRef: 'a'.repeat(64),
+          capability: 'database_read',
+          targetId: 'edutrack_production'
+        },
+        kind: 'database.schema',
+        payload: { targetId: 'edutrack_production' }
+      })).rejects.toMatchObject({
+        name: 'SqlWorkerClientError',
+        code: 'SQL_WORKER_UNAVAILABLE',
+        message: 'SQL_WORKER_UNAVAILABLE'
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 });

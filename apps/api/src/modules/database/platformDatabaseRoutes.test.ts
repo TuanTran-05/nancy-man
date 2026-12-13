@@ -4,7 +4,7 @@ import { createPlatformDatabaseRoutes } from './platformDatabaseRoutes.js';
 const context = {
   principal: {
     ref: { kind: 'platform_staff', authUid: 'staff-1', sessionRef: 'a'.repeat(64) },
-    sid: 'session-1', deadline: new Date('2026-12-12T12:30:00.000Z'), displayName: 'Admin'
+    sid: 'session-1', deadline: new Date('2099-12-12T12:30:00.000Z'), displayName: 'Admin'
   },
   gate: { freeze: false, maintenance_on: false, maintenance_generation: 1n, session_pass_valid: true },
   requestId: 'request-1', entry: { method: 'POST', pattern: /^$/, suffix: 'database/:targetId/rows/query', mutation: false, maxBodyBytes: 65_536 }, params: ['ops']
@@ -182,5 +182,106 @@ describe('Platform database broker routes', () => {
     }));
     expect(rowsReply.state.status).toBe(200);
     expect(rowsReply.state.body).toMatchObject({ piiMode: 'revealed' });
+  });
+
+  it('turns a disabled explorer worker response into a safe 503 and logs only its code', async () => {
+    const worker = {
+      platformCommand: vi.fn(async () => ({
+        protocolVersion: 2 as const,
+        commandId: 'worker-1',
+        ok: false as const,
+        error: { code: 'DATABASE_EXPLORER_DISABLED', safeMessage: 'secret internal detail' }
+      }))
+    };
+    const routes = createPlatformDatabaseRoutes({
+      worker: worker as never,
+      operations: {
+        admitPrivilegedOperation: vi.fn(async () => ({ operationId: 'op', admittedAt: 'now' })),
+        completePrivilegedOperation: vi.fn(async () => undefined)
+      },
+      flags: { read: async () => ({ console_read: true }) },
+      identities: { upsert: async () => undefined }
+    });
+    const { response, state } = reply();
+    const journal = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await routes['GET database/:targetId/schema']!(
+        { ...context, params: ['edutrack_production'] } as never,
+        {} as never,
+        response
+      );
+
+      expect(state.status).toBe(503);
+      expect(state.body).toMatchObject({ code: 'DATABASE_EXPLORER_DISABLED' });
+      expect(JSON.stringify(state.body)).not.toContain('secret internal detail');
+      expect(journal).toHaveBeenCalledWith(expect.stringContaining('code=DATABASE_EXPLORER_DISABLED'));
+      expect(journal.mock.calls.flat().join('')).not.toContain('secret internal detail');
+    } finally {
+      journal.mockRestore();
+    }
+  });
+
+  it('returns a specific unavailable code when the requested database target is disabled', async () => {
+    const routes = createPlatformDatabaseRoutes({
+      worker: {
+        platformCommand: vi.fn(async () => ({
+          protocolVersion: 2 as const,
+          commandId: 'worker-1',
+          ok: false as const,
+          error: { code: 'DATABASE_TARGET_UNAVAILABLE', safeMessage: 'secret target configuration' }
+        }))
+      } as never,
+      operations: {
+        admitPrivilegedOperation: vi.fn(async () => ({ operationId: 'op', admittedAt: 'now' })),
+        completePrivilegedOperation: vi.fn(async () => undefined)
+      },
+      flags: { read: async () => ({ console_read: true }) },
+      identities: { upsert: async () => undefined }
+    });
+    const { response, state } = reply();
+
+    await routes['GET database/:targetId/schema']!(
+      { ...context, params: ['edutrack_production'] } as never,
+      {} as never,
+      response
+    );
+
+    expect(state.status).toBe(503);
+    expect(state.body).toMatchObject({ code: 'DATABASE_TARGET_UNAVAILABLE' });
+    expect(JSON.stringify(state.body)).not.toContain('secret target configuration');
+  });
+
+  it('maps a rejected SQL worker command to a safe unavailable response', async () => {
+    const worker = {
+      platformCommand: vi.fn(async () => {
+        throw new Error('connect /run/private/worker.sock: internal-secret');
+      })
+    };
+    const routes = createPlatformDatabaseRoutes({
+      worker: worker as never,
+      operations: {
+        admitPrivilegedOperation: vi.fn(async () => ({ operationId: 'op', admittedAt: 'now' })),
+        completePrivilegedOperation: vi.fn(async () => undefined)
+      },
+      flags: { read: async () => ({ console_read: true }) },
+      identities: { upsert: async () => undefined }
+    });
+    const { response, state } = reply();
+    const journal = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await routes['GET database/:targetId/schema']!(
+        { ...context, params: ['edutrack_production'] } as never,
+        {} as never,
+        response
+      );
+
+      expect(state.status).toBe(503);
+      expect(state.body).toMatchObject({ code: 'SQL_WORKER_UNAVAILABLE' });
+      expect(JSON.stringify(state.body)).not.toContain('internal-secret');
+      expect(journal).toHaveBeenCalledWith(expect.stringContaining('code=SQL_WORKER_UNAVAILABLE'));
+      expect(journal.mock.calls.flat().join('')).not.toContain('internal-secret');
+    } finally {
+      journal.mockRestore();
+    }
   });
 });

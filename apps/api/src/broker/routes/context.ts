@@ -26,6 +26,12 @@ const SAFE_MESSAGES: Record<string, string> = {
   ISSUE_NOT_FOUND: 'Issue not found.',
   FLAGS_UNAVAILABLE: 'Feature flags are unavailable.',
   UPSTREAM_UNAVAILABLE: 'A required service is unavailable.',
+  DATABASE_EXPLORER_DISABLED: 'The database explorer is not enabled.',
+  DATABASE_TARGET_DISABLED: 'This database target is not enabled.',
+  SQL_WORKER_UNAVAILABLE: 'The database worker is unavailable.',
+  SQL_WORKER_TIMEOUT: 'The database worker did not respond in time.',
+  SQL_WORKER_PROTOCOL_ERROR: 'The database worker returned an invalid response.',
+  DATABASE_WORKER_ERROR: 'The database worker could not complete the request.',
   INTERNAL_ERROR: 'Unexpected error.'
 };
 

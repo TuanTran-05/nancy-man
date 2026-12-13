@@ -260,6 +260,59 @@ describe('createSqlWorkerCommandHandler', () => {
     ).rejects.toMatchObject({ code: 'DATABASE_DATA_PERMISSION_DENIED' });
   });
 
+  it('returns stable disabled codes for the platform explorer and target paths', async () => {
+    const platformCommand = {
+      protocolVersion: 2 as const,
+      commandId: 'cmd_platform',
+      issuedAt: new Date().toISOString(),
+      nonce: 'nonce-platform',
+      actor: {
+        kind: 'platform_staff' as const,
+        authUid: 'staff-1',
+        sessionRef: 'a'.repeat(64),
+        capability: 'database_read' as const,
+        targetId: 'edutrack_production' as const
+      },
+      kind: 'database.schema' as const,
+      payload: { targetId: 'edutrack_production' },
+      signature: 'signature'
+    } satisfies PlatformWorkerCommand;
+    const explorerDisabled = createSqlWorkerCommandHandler({
+      read: { enabled: false },
+      explorer: { enabled: false, targets: async () => [] }
+    });
+    await expect(explorerDisabled(platformCommand)).rejects.toMatchObject({
+      code: 'DATABASE_EXPLORER_DISABLED'
+    });
+
+    const sqlPreviewCommand = {
+      ...platformCommand,
+      actor: { ...platformCommand.actor, capability: 'sql_read_preview' as const },
+      kind: 'sql.previewRead' as const,
+      payload: { targetId: 'edutrack_production', sql: 'SELECT 1' }
+    } satisfies PlatformWorkerCommand;
+    await expect(explorerDisabled(sqlPreviewCommand)).rejects.toMatchObject({
+      code: 'DATABASE_EXPLORER_DISABLED'
+    });
+
+    const targetDisabled = createSqlWorkerCommandHandler({
+      read: { enabled: false },
+      explorer: {
+        enabled: true,
+        schema: async () => {
+          throw Object.assign(new Error('private target configuration'), {
+            code: 'DATABASE_TARGET_UNAVAILABLE'
+          });
+        },
+        rows: async () => ({}),
+        relatedRows: async () => ({})
+      }
+    });
+    await expect(targetDisabled(platformCommand)).rejects.toMatchObject({
+      code: 'DATABASE_TARGET_UNAVAILABLE'
+    });
+  });
+
   it('rejects invalid target ID in database.schema', async () => {
     const handler = createSqlWorkerCommandHandler({
       read: { enabled: false },

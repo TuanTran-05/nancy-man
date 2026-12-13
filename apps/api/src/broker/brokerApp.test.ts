@@ -11,10 +11,13 @@ const principal = {
   deadline: new Date(Date.now() + 60_000)
 };
 
-function build(authorize: BrokerAuthorizer) {
+function build(
+  authorize: BrokerAuthorizer,
+  flags: BrokerDependencies['flags'] = { read: async () => ({}) }
+) {
   const dependencies: BrokerDependencies = {
     authorize,
-    flags: { read: async () => ({}) },
+    flags,
     issues: { list: async () => ({ issues: [], nextCursor: null }), detail: async () => null },
     workflow: { transition: async () => true, assign: async () => true, comment: async () => true },
     monitoring: {
@@ -120,6 +123,27 @@ describe('createBrokerApi', () => {
     const response = await request(app).get('/broker/v1/does-not-exist');
     expect(response.status).toBe(404);
     expect(response.body).toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('returns the database explorer disabled code when the SQL worker is not configured', async () => {
+    const app = build(
+      async () => ({ ok: true, principal, gate: OPEN_GATE }),
+      { read: async () => ({ console_read: true }) }
+    );
+    const response = await request(app).get('/broker/v1/database/edutrack_production/schema');
+    expect(response.status).toBe(503);
+    expect(response.body).toMatchObject({
+      code: 'DATABASE_EXPLORER_DISABLED',
+      requestId: expect.any(String)
+    });
+
+    const hidden = build(
+      async () => ({ ok: true, principal, gate: OPEN_GATE }),
+      { read: async () => ({ console_read: false }) }
+    );
+    const hiddenResponse = await request(hidden).get('/broker/v1/database/edutrack_production/schema');
+    expect(hiddenResponse.status).toBe(404);
+    expect(hiddenResponse.body).toMatchObject({ code: 'FEATURE_DISABLED' });
   });
 
   it('an authorizer that throws => 503 SESSION_CHECK_UNAVAILABLE, never 200', async () => {
