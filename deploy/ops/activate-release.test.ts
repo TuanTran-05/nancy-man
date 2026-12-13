@@ -119,7 +119,10 @@ printf '%s\\n' "$*" >> "$ROOT/cli-argv.log"
 env >> "$ROOT/cli-env.log"
 LOCK="$ROOT/installed/run/activate.lock"
 if flock -n "$LOCK" true 2>/dev/null; then echo free >> "$ROOT/cli-lock.log"; else echo held >> "$ROOT/cli-lock.log"; fi
-: "\${OPS_SECRET_DIRECTORY:?OPS_SECRET_DIRECTORY is required}"
+: "\${CREDENTIALS_DIRECTORY:?CREDENTIALS_DIRECTORY is required}"
+[[ "$CREDENTIALS_DIRECTORY" == /* ]] || exit 1
+OPS_SECRET_DIRECTORY="$CREDENTIALS_DIRECTORY"
+export OPS_SECRET_DIRECTORY
 : "\${OPS_DATABASE_URL_REFERENCE:?OPS_DATABASE_URL_REFERENCE is required}"
 [ -f "$OPS_SECRET_DIRECTORY/$OPS_DATABASE_URL_REFERENCE" ] || exit 1
 : "\${OPS_FREEZE_VERIFIER_URL_REFERENCE:?OPS_FREEZE_VERIFIER_URL_REFERENCE is required}"
@@ -179,6 +182,9 @@ const path = require('node:path');
 const root = process.env.EDUTRACK_OPS_RELEASE_TEST_ROOT;
 fs.appendFileSync(path.join(root, 'cli-entrypoint-path.log'), process.argv[1] + '\\n');
 fs.appendFileSync(path.join(root, 'cli-argv.log'), process.argv.slice(2).join(' ') + '\\n');
+const credentialDirectory = process.env.CREDENTIALS_DIRECTORY;
+if (!credentialDirectory || !path.isAbsolute(credentialDirectory)) process.exit(1);
+process.env.OPS_SECRET_DIRECTORY = credentialDirectory;
 fs.appendFileSync(path.join(root, 'cli-env.log'), Object.entries(process.env).map(([k, v]) => k + '=' + v).join('\\n') + '\\n');
 const secretDirectory = process.env.OPS_SECRET_DIRECTORY;
 if (!secretDirectory || !process.env.OPS_DATABASE_URL_REFERENCE || !process.env.OPS_FREEZE_VERIFIER_URL_REFERENCE) process.exit(1);
@@ -352,7 +358,8 @@ for credential in "\${credentials[@]}"; do
   [ -f "$source" ] || exit 93
   cp -- "$source" "$test_root/credential-directory/$name" || exit 94
 done
-export OPS_SECRET_DIRECTORY="$test_root/credential-directory"
+export CREDENTIALS_DIRECTORY="$test_root/credential-directory"
+unset OPS_SECRET_DIRECTORY
 export EDUTRACK_OPS_RELEASE_TEST_ROOT="$test_root"
 exec "$command" "$@"`
   );
@@ -619,7 +626,9 @@ describe('topology-driven activate-release', () => {
     expect(log).toContain(
       '--property=EnvironmentFile=' + join(s.root, 'installed/etc/edutrack-ops/api.env')
     );
-    expect(log).toContain('--property=Environment=OPS_SECRET_DIRECTORY=%d');
+    expect(log).not.toContain('--property=Environment=OPS_SECRET_DIRECTORY=%d');
+    expect(log).not.toContain('OPS_SECRET_DIRECTORY=');
+    expect(log).not.toContain('%d');
     const systemdRunEnvironment = read(join(s.root, 'systemd-run-env.log'));
     expect(systemdRunEnvironment).toContain('PATH=/usr/bin:/bin');
     expect(
@@ -634,6 +643,7 @@ describe('topology-driven activate-release', () => {
       'OPS_FREEZE_VERIFIER_URL_REFERENCE=platform-verifier-database-url'
     );
     expect(cliEnvironment).toContain('OPS_SECRET_DIRECTORY=' + join(s.root, 'credential-directory'));
+    expect(cliEnvironment).toContain('CREDENTIALS_DIRECTORY=' + join(s.root, 'credential-directory'));
     for (const credential of API_CREDENTIALS) {
       expect(log).toContain(
         'LoadCredential=' +

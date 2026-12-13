@@ -33,7 +33,7 @@ sudo edutrack-ops freeze wait-drain --timeout 300
 sudo edutrack-ops freeze off --reason "<recovery verified>"
 ```
 
-The freeze write credential reference must be `ops-freeze-operator-url` in
+The freeze write credential reference must be `ops-freeze-operator-database-url` in
 `OPS_FREEZE_OPERATOR_URL_REFERENCE`. Never pass a database URL as an argument or environment value.
 
 ## Platform staff TOTP

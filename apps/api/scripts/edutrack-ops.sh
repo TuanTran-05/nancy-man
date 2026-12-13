@@ -86,10 +86,10 @@ case "$1" in
       on|off)
         COMMAND_LABEL="freeze-$2"
         NEEDS_FREEZE_WRITE=1
-        CREDENTIALS=(ops-database-url platform-verifier-database-url ops-freeze-operator-url)
+        CREDENTIALS=(ops-database-url platform-verifier-database-url ops-freeze-operator-database-url)
         ENVIRONMENT_OVERRIDES=(
           OPS_FREEZE_VERIFIER_URL_REFERENCE=platform-verifier-database-url
-          OPS_FREEZE_OPERATOR_URL_REFERENCE=ops-freeze-operator-url
+          OPS_FREEZE_OPERATOR_URL_REFERENCE=ops-freeze-operator-database-url
         )
         ;;
       wait-drain)
@@ -125,7 +125,6 @@ case "$1" in
 esac
 
 readonly UNIT="edutrack-ops-cli-${COMMAND_LABEL}-${BASHPID}"
-ENVIRONMENT_OVERRIDES=("OPS_SECRET_DIRECTORY=%d" "${ENVIRONMENT_OVERRIDES[@]}")
 if [[ "${SUDO_USER:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._:@-]{0,79}$ ]]; then
   ENVIRONMENT_OVERRIDES+=("SUDO_USER=$SUDO_USER")
 fi
@@ -156,7 +155,9 @@ fi
 if [[ "$NEEDS_FREEZE_WRITE" == 1 ]]; then
   SYSTEMD_ARGS+=(--property=ReadWritePaths=/run/edutrack-ops)
 fi
-SYSTEMD_ARGS+=("--property=Environment=${ENVIRONMENT_OVERRIDES[*]}")
+if [[ "${#ENVIRONMENT_OVERRIDES[@]}" -gt 0 ]]; then
+  SYSTEMD_ARGS+=("--property=Environment=${ENVIRONMENT_OVERRIDES[*]}")
+fi
 for credential in "${CREDENTIALS[@]}"; do
   SYSTEMD_ARGS+=("--property=LoadCredential=$credential:$CREDENTIAL_DIRECTORY/$credential")
 done

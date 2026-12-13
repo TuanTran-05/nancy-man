@@ -94,7 +94,6 @@ run_telemetry_canary() {
     --gid="$API_IDENTITY" \
     --working-directory="$RELEASE" \
     --property="EnvironmentFile=$API_ENV" \
-    --property='Environment=OPS_SECRET_DIRECTORY=%d' \
     --property="LoadCredential=ops-database-url:$CONFIG_DIRECTORY/credentials/ops-database-url" \
     --property="LoadCredential=ops-telemetry-hmac:$CONFIG_DIRECTORY/credentials/ops-telemetry-hmac" \
     --property="ReadWritePaths=/var/lib/edutrack-ops/telemetry/telemetry-canary" \

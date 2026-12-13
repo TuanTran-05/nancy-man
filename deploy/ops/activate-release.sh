@@ -325,7 +325,6 @@ freeze_live() {
     --gid=edutrack-ops-api
     --working-directory="$API_WORKING_DIRECTORY"
     --property="EnvironmentFile=$API_ENV_FILE"
-    --property=Environment=OPS_SECRET_DIRECTORY=%d
     --property="SupplementaryGroups=edutrack-config-api edutrack-ops-sql"
     --property=TimeoutStartSec=15s
     --property=TimeoutStopSec=5s

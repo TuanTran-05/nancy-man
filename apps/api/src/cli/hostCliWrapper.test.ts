@@ -94,7 +94,10 @@ describe('edutrack-ops host wrapper', () => {
       expect(args).toContain(
         `<--property=EnvironmentFile=${join(s.root, 'installed/etc/edutrack-ops/api.env')}>`
       );
-      expect(args).toContain('<--property=Environment=OPS_SECRET_DIRECTORY=%d\\ SUDO_USER=ops.operator>');
+      expect(args).not.toContain('OPS_SECRET_DIRECTORY=%d');
+      expect(args).not.toContain('OPS_SECRET_DIRECTORY=');
+      expect(args).not.toContain('%d');
+      expect(args).toContain('<--property=Environment=SUDO_USER=ops.operator>');
       expect(args).toContain(
         `<--property=LoadCredential=ops-database-url:${join(s.root, 'installed/etc/edutrack-ops/credentials/ops-database-url')}>`
       );
@@ -133,11 +136,13 @@ describe('edutrack-ops host wrapper', () => {
       const args = log(s);
       expect(args).toContain('<--property=ReadWritePaths=/run/edutrack-ops>');
       expect(args).toContain(
-        `<--property=LoadCredential=ops-freeze-operator-url:${join(s.root, 'installed/etc/edutrack-ops/credentials/ops-freeze-operator-url')}>`
+        `<--property=LoadCredential=ops-freeze-operator-database-url:${join(s.root, 'installed/etc/edutrack-ops/credentials/ops-freeze-operator-database-url')}>`
       );
       expect(args).toContain(
-        '<--property=Environment=OPS_SECRET_DIRECTORY=%d\\ OPS_FREEZE_VERIFIER_URL_REFERENCE=platform-verifier-database-url\\ OPS_FREEZE_OPERATOR_URL_REFERENCE=ops-freeze-operator-url>'
+        '<--property=Environment=OPS_FREEZE_VERIFIER_URL_REFERENCE=platform-verifier-database-url\\ OPS_FREEZE_OPERATOR_URL_REFERENCE=ops-freeze-operator-database-url>'
       );
+      expect(args).not.toContain('OPS_SECRET_DIRECTORY=');
+      expect(args).not.toContain('%d');
       expect(args).toContain(`<${s.cli}><freeze><on><--reason><incident-42>`);
     } finally {
       rmSync(s.root, { recursive: true, force: true });

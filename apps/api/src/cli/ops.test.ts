@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { PostgresOpsAuditLedger } from '../modules/audit/postgresAuditLedger.js';
 import { createFlagsCommand, OPS_FEATURE_FLAG_KEYS, createPostgresFlagStore } from './flags.js';
-import { registerOpsCommand, runOpsCli } from './ops.js';
+import { registerOpsCommand, runOpsCli, runOpsCliEntrypoint } from './ops.js';
 
 function io() {
   const out: string[] = [];
@@ -47,7 +47,47 @@ describe('runOpsCli', () => {
     });
     const c = io();
     expect(await runOpsCli(['boom'], c.io)).toBe(1);
+    expect(c.err.join('\n')).toContain('boom failed (Error)');
     expect(c.err.join('\n')).not.toContain('secret detail');
+  });
+
+  it('prints a validated error code without exposing the error message', async () => {
+    registerOpsCommand('coded-failure', async () => {
+      throw Object.assign(new Error('postgres://credential-secret@host/db'), {
+        code: 'OPS_DATABASE_AUTH_FAILED'
+      });
+    });
+    const c = io();
+    expect(await runOpsCli(['coded-failure'], c.io)).toBe(1);
+    expect(c.err).toEqual(['coded-failure failed (OPS_DATABASE_AUTH_FAILED)']);
+    expect(c.err.join('\n')).not.toContain('credential-secret');
+  });
+
+  it('sets OPS_SECRET_DIRECTORY from an absolute CREDENTIALS_DIRECTORY at entrypoint startup', async () => {
+    const environment = { CREDENTIALS_DIRECTORY: '/run/credentials/edutrack-ops-cli-test' } as NodeJS.ProcessEnv;
+    let seenSecretDirectory: string | undefined;
+    registerOpsCommand('credential-directory', async (_args, output) => {
+      seenSecretDirectory = environment.OPS_SECRET_DIRECTORY;
+      output.stdout('ready');
+      return 0;
+    });
+    const c = io();
+    expect(await runOpsCliEntrypoint(['credential-directory'], c.io, environment)).toBe(0);
+    expect(seenSecretDirectory).toBe(environment.CREDENTIALS_DIRECTORY);
+  });
+
+  it('fails closed when CREDENTIALS_DIRECTORY is missing or relative', async () => {
+    let called = false;
+    registerOpsCommand('credential-guard', async () => {
+      called = true;
+      return 0;
+    });
+    for (const environment of [{}, { CREDENTIALS_DIRECTORY: 'relative/credentials' }]) {
+      const c = io();
+      expect(await runOpsCliEntrypoint(['credential-guard'], c.io, environment as NodeJS.ProcessEnv)).toBe(1);
+      expect(c.err[0]).toMatch(/OPS_CREDENTIALS_DIRECTORY_(REQUIRED|NOT_ABSOLUTE)/u);
+    }
+    expect(called).toBe(false);
   });
 });
 

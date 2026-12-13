@@ -85,8 +85,13 @@ function canConnectUnixSocket(input: {
 describe('canonical Ops systemd assets', () => {
   it('runs config-agent smoke commands in isolated credentialed transient units', async () => {
     const deploy = await readFile(new URL('../scripts/deploy-release.sh', import.meta.url), 'utf8');
+    const telemetryCanary = await readFile(
+      new URL('../../../apps/api/src/cli/telemetry-canary.ts', import.meta.url),
+      'utf8'
+    );
 
     expect(deploy).toContain('/usr/bin/systemd-run');
+    expect(deploy).not.toContain('Environment=OPS_SECRET_DIRECTORY=%d');
     expect(deploy).toContain('--uid="$API_IDENTITY"');
     expect(deploy).toContain('--property="EnvironmentFile=$API_ENV"');
     expect(deploy).toContain(
@@ -99,6 +104,7 @@ describe('canonical Ops systemd assets', () => {
       '--property="ReadWritePaths=/var/lib/edutrack-ops/telemetry/config-agent-smoke"'
     );
     expect(deploy).toContain('telemetry-canary');
+    expect(telemetryCanary).toContain('configureOpsSecretDirectory(process.env)');
     expect(deploy).toContain(
       '--property="LoadCredential=ops-database-url:$CONFIG_DIRECTORY/credentials/ops-database-url"'
     );

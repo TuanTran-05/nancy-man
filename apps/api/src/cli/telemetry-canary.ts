@@ -11,11 +11,10 @@ import {
 } from '../../../../packages/telemetry-sdk/src/oneShot.js';
 import type { RuntimeTelemetry } from '../../../../packages/telemetry-sdk/src/runtimeTelemetry.js';
 
-import { resolve } from 'node:path';
-
 import { FileSecretResolver } from '../runtime/fileSecretResolver.js';
 import { readOpsRuntimeConfig } from '../runtime/runtimeConfig.js';
 import { isDirectEntrypoint } from './entrypoint.js';
+import { configureOpsSecretDirectory, OpsCredentialDirectoryError } from './credentialDirectory.js';
 
 export type TelemetryCanaryEnvelope = TelemetryEnvelopeV1;
 
@@ -328,6 +327,16 @@ export function runTelemetryCanaryEntrypoint(
 
 const entrypoint = process.argv[1];
 if (isDirectEntrypoint(import.meta.url, entrypoint)) {
+  try {
+    configureOpsSecretDirectory(process.env);
+  } catch (error) {
+    const code =
+      error instanceof OpsCredentialDirectoryError
+        ? error.code
+        : 'OPS_CREDENTIAL_DIRECTORY_INVALID';
+    process.stderr.write(`Telemetry canary failed (${code})\n`);
+    process.exit(1);
+  }
   void runTelemetryCanaryEntrypoint({
     rethrow: false,
     onFailure: () => {
