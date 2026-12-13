@@ -10,6 +10,13 @@ import {
   type RealtimeMetricsSummaryEnvelopeV1
 } from './realtimeMetricsSummary.js';
 import { IngestIdempotencyConflictError } from './postgresIngestStore.js';
+import {
+  IngestProvenanceWriteError,
+  browserIngestProducer,
+  type IngestIngress,
+  type IngestProvenanceIdentity,
+  type IngestProvenanceOutcome
+} from './ingestProvenance.js';
 
 const maximumBrowserPayloadBytes = 64 * 1024;
 const maximumRealtimeMetricsPayloadBytes = 8 * 1024;
@@ -44,6 +51,7 @@ export type RawIngestRecord = {
   };
   payloadHash: string;
   redacted: boolean;
+  provenance?: IngestProvenanceIdentity;
 };
 
 export type MetricsSummaryIngestRecord = {
@@ -54,6 +62,7 @@ export type MetricsSummaryIngestRecord = {
   summary: RealtimeMetricsSummaryEnvelopeV1;
   roleBucket: RealtimeMetricsRoleBucket;
   authenticatedContext: boolean;
+  provenance?: IngestProvenanceIdentity;
 };
 
 export type IngestStore = {
@@ -74,7 +83,15 @@ export type IngestRateLimiter = {
 
 type BrowserIngestResult =
   | { status: 202; accepted: true; duplicate: boolean; eventId: string }
-  | { status: 400 | 401 | 403 | 409 | 413 | 429 | 503; accepted: false; code: string };
+  | {
+      status: 400 | 401 | 403 | 409 | 413 | 429 | 503;
+      accepted: false;
+      code: string;
+      provenance?: {
+        producer: string;
+        outcome: Extract<IngestProvenanceOutcome, 'rejected_4xx' | 'failed_5xx'>;
+      };
+    };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -110,6 +127,28 @@ function hash(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
+function serviceFromEnvelope(value: unknown): string {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'unknown';
+  const context = (value as Record<string, unknown>).context;
+  if (typeof context !== 'object' || context === null || Array.isArray(context)) return 'unknown';
+  const service = (context as Record<string, unknown>).service;
+  return typeof service === 'string' ? service : 'unknown';
+}
+
+function browserRejectionProvenance(
+  request: { ingress?: IngestIngress; projectKey?: string; origin?: string },
+  service: string,
+  outcome: Extract<IngestProvenanceOutcome, 'rejected_4xx' | 'failed_5xx'>
+): { provenance?: { producer: string; outcome: typeof outcome } } {
+  if (!request.ingress || !request.projectKey || !request.origin) return {};
+  return {
+    provenance: {
+      producer: browserIngestProducer(request.projectKey, request.origin, service),
+      outcome
+    }
+  };
+}
+
 export function createBrowserIngestService(input: {
   store: IngestStore;
   sessionPepper: string;
@@ -123,6 +162,7 @@ export function createBrowserIngestService(input: {
     clientIp: string;
     rawBody: string;
     telemetryContextToken?: string;
+    ingress?: IngestIngress;
   }) => Promise<BrowserIngestResult>;
 } {
   const now = input.now ?? (() => new Date());
@@ -148,39 +188,53 @@ export function createBrowserIngestService(input: {
 
   async function ingestMetricsSummary(
     request: {
+      origin: string;
+      projectKey: string;
       clientIp: string;
       rawBody: string;
       telemetryContextToken?: string;
+      ingress?: IngestIngress;
     },
     client: BrowserIngestClient,
     untrustedEnvelope: Record<string, unknown>
   ): Promise<BrowserIngestResult> {
+    const producer = browserIngestProducer(
+      request.projectKey,
+      request.origin,
+      serviceFromEnvelope(untrustedEnvelope)
+    );
+    const rejected = (status: 400 | 413 | 429 | 409, code: string): BrowserIngestResult => ({
+      status,
+      accepted: false,
+      code,
+      ...(request.ingress ? { provenance: { producer, outcome: 'rejected_4xx' } } : {})
+    });
     if (Buffer.byteLength(request.rawBody, 'utf8') > maximumRealtimeMetricsPayloadBytes) {
-      return { status: 413, accepted: false, code: 'PAYLOAD_TOO_LARGE' };
+      return rejected(413, 'PAYLOAD_TOO_LARGE');
     }
 
     const key = parseRealtimeMetricsIdempotencyKey(untrustedEnvelope.idempotencyKey);
     if (!key) {
-      return { status: 400, accepted: false, code: 'INVALID_IDEMPOTENCY_KEY' };
+      return rejected(400, 'INVALID_IDEMPOTENCY_KEY');
     }
 
     const parsed = realtimeMetricsSummarySchema.safeParse(untrustedEnvelope);
     if (!parsed.success) {
-      return { status: 400, accepted: false, code: 'INVALID_METRICS_SUMMARY' };
+      return rejected(400, 'INVALID_METRICS_SUMMARY');
     }
 
     const bucketStartEpochMs = realtimeMetricsBucketStartEpochMs(parsed.data.summary.bucketStart);
     if (bucketStartEpochMs === null) {
-      return { status: 400, accepted: false, code: 'INVALID_METRICS_SUMMARY' };
+      return rejected(400, 'INVALID_METRICS_SUMMARY');
     }
     if (key.bucketStartEpochSeconds * 1_000 !== bucketStartEpochMs) {
-      return { status: 400, accepted: false, code: 'INVALID_IDEMPOTENCY_KEY' };
+      return rejected(400, 'INVALID_IDEMPOTENCY_KEY');
     }
 
     const currentTime = now();
     const bucketAgeMs = currentTime.getTime() - bucketStartEpochMs;
     if (bucketAgeMs > 48 * 60 * 60 * 1_000 || bucketAgeMs < -15 * 60 * 1_000) {
-      return { status: 400, accepted: false, code: 'INVALID_BUCKET_WINDOW' };
+      return rejected(400, 'INVALID_BUCKET_WINDOW');
     }
 
     const verifiedIdentity = request.telemetryContextToken
@@ -196,7 +250,7 @@ export function createBrowserIngestService(input: {
       eventType: 'realtime_metrics_summary'
     });
     if (!allowed) {
-      return { status: 429, accepted: false, code: 'RATE_LIMITED' };
+      return rejected(429, 'RATE_LIMITED');
     }
 
     try {
@@ -207,7 +261,20 @@ export function createBrowserIngestService(input: {
         payloadHash: hash(JSON.stringify(parsed.data)),
         summary: parsed.data,
         roleBucket,
-        authenticatedContext: verifiedIdentity !== null
+        authenticatedContext: verifiedIdentity !== null,
+        ...(request.ingress
+          ? {
+              provenance: {
+                route: 'ingest_browser',
+                ingress: request.ingress,
+                producer: browserIngestProducer(
+                  request.projectKey,
+                  request.origin,
+                  parsed.data.context.service
+                )
+              }
+            }
+          : {})
       });
       return {
         status: 202,
@@ -217,7 +284,15 @@ export function createBrowserIngestService(input: {
       };
     } catch (error) {
       if (error instanceof IngestIdempotencyConflictError) {
-        return { status: 409, accepted: false, code: 'IDEMPOTENCY_CONFLICT' };
+        return rejected(409, 'IDEMPOTENCY_CONFLICT');
+      }
+      if (error instanceof IngestProvenanceWriteError) {
+        return {
+          status: 503,
+          accepted: false,
+          code: 'INGEST_PROVENANCE_WRITE_FAILED',
+          ...(request.ingress ? { provenance: { producer, outcome: 'failed_5xx' } } : {})
+        };
       }
       throw error;
     }
@@ -242,21 +317,61 @@ export function createBrowserIngestService(input: {
 
       const untrustedEnvelope = parseEnvelope(request.rawBody);
       if (!untrustedEnvelope) {
-        return { status: 400, accepted: false, code: 'INVALID_ENVELOPE' };
+        return {
+          status: 400,
+          accepted: false,
+          code: 'INVALID_ENVELOPE',
+          ...browserRejectionProvenance(request, 'unknown', 'rejected_4xx')
+        };
       }
 
       if (untrustedEnvelope.eventType === 'realtime_metrics_summary') {
         if (untrustedEnvelope.source !== 'browser') {
-          return { status: 400, accepted: false, code: 'INVALID_SOURCE' };
+          return {
+            status: 400,
+            accepted: false,
+            code: 'INVALID_SOURCE',
+            ...browserRejectionProvenance(
+              request,
+              serviceFromEnvelope(untrustedEnvelope),
+              'rejected_4xx'
+            )
+          };
         }
-        return ingestMetricsSummary(request, client, untrustedEnvelope);
+        return ingestMetricsSummary(
+          {
+            ...request,
+            origin: request.origin,
+            projectKey: request.projectKey
+          },
+          client,
+          untrustedEnvelope
+        );
       }
 
       if (!isValidEnvelopeId(untrustedEnvelope)) {
-        return { status: 400, accepted: false, code: 'INVALID_ENVELOPE' };
+        return {
+          status: 400,
+          accepted: false,
+          code: 'INVALID_ENVELOPE',
+          ...browserRejectionProvenance(
+            request,
+            serviceFromEnvelope(untrustedEnvelope),
+            'rejected_4xx'
+          )
+        };
       }
       if (untrustedEnvelope.source !== 'browser') {
-        return { status: 400, accepted: false, code: 'INVALID_SOURCE' };
+        return {
+          status: 400,
+          accepted: false,
+          code: 'INVALID_SOURCE',
+          ...browserRejectionProvenance(
+            request,
+            serviceFromEnvelope(untrustedEnvelope),
+            'rejected_4xx'
+          )
+        };
       }
 
       const token = getContextToken(untrustedEnvelope);
@@ -276,7 +391,12 @@ export function createBrowserIngestService(input: {
         fingerprint
       });
       if (!allowed) {
-        return { status: 429, accepted: false, code: 'RATE_LIMITED' };
+        return {
+          status: 429,
+          accepted: false,
+          code: 'RATE_LIMITED',
+          ...browserRejectionProvenance(request, sanitized.envelope.context.service, 'rejected_4xx')
+        };
       }
 
       const identity = verifiedIdentity
@@ -289,23 +409,48 @@ export function createBrowserIngestService(input: {
           }
         : undefined;
       const receivedAt = now();
-      const stored = await input.store.insertRaw({
-        id: randomUUID(),
-        receivedAt,
-        ingestClientId: client.id,
-        idempotencyKey: sanitized.envelope.idempotencyKey,
-        eventId: sanitized.envelope.eventId,
-        source: 'browser',
-        ...(sanitized.envelope.context.requestId
-          ? { requestId: sanitized.envelope.context.requestId }
-          : {}),
-        ...(sanitized.envelope.context.traceId
-          ? { traceId: sanitized.envelope.context.traceId }
-          : {}),
-        payload: { envelope: sanitized.envelope, ...(identity ? { identity } : {}) },
-        payloadHash: hash(JSON.stringify(sanitized.envelope)),
-        redacted: sanitized.redacted
-      });
+      const producer = browserIngestProducer(
+        request.projectKey,
+        request.origin,
+        sanitized.envelope.context.service
+      );
+      let stored: { duplicate: boolean };
+      try {
+        stored = await input.store.insertRaw({
+          id: randomUUID(),
+          receivedAt,
+          ingestClientId: client.id,
+          idempotencyKey: sanitized.envelope.idempotencyKey,
+          eventId: sanitized.envelope.eventId,
+          source: 'browser',
+          ...(sanitized.envelope.context.requestId
+            ? { requestId: sanitized.envelope.context.requestId }
+            : {}),
+          ...(sanitized.envelope.context.traceId
+            ? { traceId: sanitized.envelope.context.traceId }
+            : {}),
+          payload: { envelope: sanitized.envelope, ...(identity ? { identity } : {}) },
+          payloadHash: hash(JSON.stringify(sanitized.envelope)),
+          redacted: sanitized.redacted,
+          ...(request.ingress
+            ? {
+                provenance: {
+                  route: 'ingest_browser',
+                  ingress: request.ingress,
+                  producer
+                }
+              }
+            : {})
+        });
+      } catch (error) {
+        if (!(error instanceof IngestProvenanceWriteError)) throw error;
+        return {
+          status: 503,
+          accepted: false,
+          code: 'INGEST_PROVENANCE_WRITE_FAILED',
+          ...(request.ingress ? { provenance: { producer, outcome: 'failed_5xx' } } : {})
+        };
+      }
 
       return {
         status: 202,

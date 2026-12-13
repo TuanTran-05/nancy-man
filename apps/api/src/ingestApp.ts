@@ -8,12 +8,19 @@ import { createReleaseRouter } from './modules/releases/releaseRoutes.js';
 import type { createOpsApi } from './index.js';
 import { captureOpsException } from './telemetry/runtimeTelemetry.js';
 import { OpsAdmissionError } from '../../../packages/db/src/opsSchemaAdmission.js';
+import {
+  resolveIngestIngress,
+  type IngestIngressResolver,
+  type IngestProvenanceDependencies
+} from './modules/ingest/ingestProvenance.js';
 
 type IngestTelemetry = NonNullable<Parameters<typeof createOpsApi>[0]['telemetry']>;
 
 export function createIngestOnlyApi(input: {
   ingest: Parameters<typeof createIngestRouter>[0];
   releases?: Parameters<typeof createReleaseRouter>[0];
+  ingress?: IngestIngressResolver;
+  ingestProvenance?: IngestProvenanceDependencies;
   /** Router owned by P2 (OM-21b); mounted at /internal/v1/logs so it serves POST /internal/v1/logs/batch. */
   logsBatch?: Router;
   /** Same semantics as the legacy app (createOpsApi): loopback nginx forwards the real client IP. */
@@ -39,8 +46,24 @@ export function createIngestOnlyApi(input: {
     }
     response.status(200).json({ status: 'ok' });
   });
-  app.use('/api/v1/ingest', createIngestRouter(input.ingest));
-  if (input.releases) app.use('/api/v1/releases', createReleaseRouter(input.releases));
+  app.use(
+    '/api/v1/ingest',
+    createIngestRouter({
+      ...input.ingest,
+      ingress: input.ingress ?? resolveIngestIngress,
+      ...(input.ingestProvenance ? { provenance: input.ingestProvenance } : {})
+    })
+  );
+  if (input.releases) {
+    app.use(
+      '/api/v1/releases',
+      createReleaseRouter({
+        ...input.releases,
+        ingress: input.ingress ?? resolveIngestIngress,
+        ...(input.ingestProvenance ? { provenance: input.ingestProvenance } : {})
+      })
+    );
+  }
   if (input.logsBatch) app.use('/internal/v1/logs', input.logsBatch);
   const errorHandler: ErrorRequestHandler = (error, request, response, next) => {
     const admissionClosed =

@@ -76,6 +76,23 @@ describe('readOpsRuntimeConfig', () => {
     });
   });
 
+  it('accepts either canonical public host while rejecting lookalike hosts', () => {
+    expect(
+      readOpsRuntimeConfig({
+        ...validEnvironment,
+        OPS_PUBLIC_URL: 'https://vps.thienuy.edu.vn',
+        OPS_TELEMETRY_INGEST_URL: 'https://vps.thienuy.edu.vn/api/v1/ingest/server'
+      })
+    ).toMatchObject({
+      publicUrl: 'https://vps.thienuy.edu.vn',
+      telemetry: { endpoint: 'https://vps.thienuy.edu.vn/api/v1/ingest/server' }
+    });
+
+    expect(() =>
+      readOpsRuntimeConfig({ ...validEnvironment, OPS_PUBLIC_URL: 'https://man.thienuy.edu.vn.evil' })
+    ).toThrow('OPS_PUBLIC_URL must be a canonical Ops host');
+  });
+
   it('reads the OM-21 log quota from OPS_LOG_* and fails closed on an invalid quota', () => {
     expect(
       readOpsRuntimeConfig({ ...validEnvironment, OPS_LOG_SPOOL_BYTES: '52428800' }).logQuota

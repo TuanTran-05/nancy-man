@@ -202,6 +202,11 @@ const expectedTrustRoot = [
     '0038_ops_platform_grants',
     '0038_ops_platform_grants.sql',
     '2bd7617d8ed11f23455327f92ecde4c50de87b8777ff2057e319376084504530'
+  ],
+  [
+    '0040_ingest_provenance',
+    '0040_ingest_provenance.sql',
+    '4003f212be8aacf4309a821300d431c85c1d40981c780236050ad5ff6c3873be'
   ]
 ] as const;
 
@@ -256,7 +261,7 @@ describe('Ops migration manifest', () => {
   });
 
   it('registers the OM-21, OM-25B, OM-27, OM-28 and OM-37 migrations after 0029', () => {
-    expect(opsMigrationTrustRoot.slice(-9).map(({ id }) => id)).toEqual([
+    expect(opsMigrationTrustRoot.slice(-10).map(({ id }) => id)).toEqual([
       '0030_ops_log_store',
       '0031_ops_log_quota',
       '0032_ops_schema_admission',
@@ -265,7 +270,8 @@ describe('Ops migration manifest', () => {
       '0035_ops_alert_sender',
       '0036_ops_privileged_outbox',
       '0037_ops_platform_totp',
-      '0038_ops_platform_grants'
+      '0038_ops_platform_grants',
+      '0040_ingest_provenance'
     ]);
     const sqlOf = (id: string) =>
       opsMigrationManifest.find((migration) => migration.id === id)!.sql;
@@ -299,6 +305,19 @@ describe('Ops migration manifest', () => {
     const linksCode = links.slice(linksStart, retentionStart).replace(/--.*$/gmu, '');
     expect(linksCode).not.toMatch(/\bDROP\b|\bTRIGGER\b/iu);
     expect(linksCode).not.toMatch(/\bmessage\b/iu); // the relation row never stores log text
+  });
+
+  it('adds separate item-outcome and per-request minute counters in OM-51 0040', () => {
+    const provenance = opsMigrationManifest.find(({ id }) => id === '0040_ingest_provenance')?.sql;
+    expect(provenance).toMatch(
+      /CREATE TABLE ingest_provenance_minute[\s\S]*PRIMARY KEY \(bucket, route, ingress, producer, outcome\)/u
+    );
+    expect(provenance).toContain("outcome IN ('accepted', 'duplicate', 'rejected_4xx', 'failed_5xx')");
+    expect(provenance).toMatch(
+      /CREATE TABLE ingest_request_minute[\s\S]*PRIMARY KEY \(bucket, route, ingress, http_status_class\)/u
+    );
+    expect(provenance).toContain("http_status_class IN ('2xx', '4xx', '5xx')");
+    expect(provenance).not.toMatch(/\bDROP\s+(?:TABLE|COLUMN)\b/iu);
   });
 
   it('registers the additive privileged ledger before the 0037-0038 Platform factor and grant state', () => {

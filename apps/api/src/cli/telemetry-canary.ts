@@ -15,6 +15,7 @@ import { FileSecretResolver } from '../runtime/fileSecretResolver.js';
 import { readOpsRuntimeConfig } from '../runtime/runtimeConfig.js';
 import { isDirectEntrypoint } from './entrypoint.js';
 import { configureOpsSecretDirectory, OpsCredentialDirectoryError } from './credentialDirectory.js';
+import { CANONICAL_SERVER_INGEST_ENDPOINTS } from '../../../../packages/telemetry-sdk/src/serverRuntimeConfig.js';
 
 export type TelemetryCanaryEnvelope = TelemetryEnvelopeV1;
 
@@ -194,24 +195,58 @@ function createBrowserCanaryIngest(input: {
   };
 }
 
-type CanaryMode =
-  | { kind: 'server'; service: string }
-  | { kind: 'browser'; projectKey: string; origin: string; service: string };
+export type TelemetryCanaryMode =
+  | { kind: 'server'; service: string; endpoint?: string }
+  | { kind: 'browser'; projectKey: string; origin: string; service: string; endpoint?: string };
 
-function parseArguments(arguments_: readonly string[]): CanaryMode {
-  if (arguments_.length === 0 || arguments_[0] === '--server') {
-    const service = arguments_[1] ?? 'edutrack-ops-api';
-    if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(service))
-      throw new Error('TELEMETRY_CANARY_SERVICE_INVALID');
-    return { kind: 'server', service };
+const canonicalServerEndpoints = new Set<string>(CANONICAL_SERVER_INGEST_ENDPOINTS);
+const canonicalBrowserEndpoints = new Set<string>([
+  'https://man.thienuy.edu.vn/api/v1/ingest/browser',
+  'https://vps.thienuy.edu.vn/api/v1/ingest/browser'
+]);
+
+function endpointOption(arguments_: readonly string[]): {
+  arguments_: string[];
+  endpoint?: string;
+} {
+  const flagIndex = arguments_.indexOf('--endpoint');
+  if (flagIndex === -1) return { arguments_: [...arguments_] };
+  if (flagIndex !== arguments_.length - 2 || arguments_.indexOf('--endpoint', flagIndex + 1) !== -1) {
+    throw new Error('TELEMETRY_CANARY_USAGE');
   }
-  if (arguments_[0] === '--browser' && arguments_.length === 4) {
-    const projectKey = browserProjectKey(arguments_[1]!);
-    const origin = browserOrigin(arguments_[2]!);
-    const service = arguments_[3]!;
+  const endpoint = arguments_[flagIndex + 1];
+  if (!endpoint) throw new Error('TELEMETRY_CANARY_USAGE');
+  return { arguments_: arguments_.slice(0, flagIndex), endpoint };
+}
+
+export function parseTelemetryCanaryArguments(arguments_: readonly string[]): TelemetryCanaryMode {
+  const parsed = endpointOption(arguments_);
+  if (parsed.arguments_.length === 0 || parsed.arguments_[0] === '--server') {
+    const service = parsed.arguments_[1] ?? 'edutrack-ops-api';
     if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(service))
       throw new Error('TELEMETRY_CANARY_SERVICE_INVALID');
-    return { kind: 'browser', projectKey, origin, service };
+    if (parsed.arguments_.length > 2) throw new Error('TELEMETRY_CANARY_USAGE');
+    if (parsed.endpoint && !canonicalServerEndpoints.has(parsed.endpoint)) {
+      throw new Error('TELEMETRY_CANARY_ENDPOINT_INVALID');
+    }
+    return { kind: 'server', service, ...(parsed.endpoint ? { endpoint: parsed.endpoint } : {}) };
+  }
+  if (parsed.arguments_[0] === '--browser' && parsed.arguments_.length === 4) {
+    const projectKey = browserProjectKey(parsed.arguments_[1]!);
+    const origin = browserOrigin(parsed.arguments_[2]!);
+    const service = parsed.arguments_[3]!;
+    if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(service))
+      throw new Error('TELEMETRY_CANARY_SERVICE_INVALID');
+    if (parsed.endpoint && !canonicalBrowserEndpoints.has(parsed.endpoint)) {
+      throw new Error('TELEMETRY_CANARY_ENDPOINT_INVALID');
+    }
+    return {
+      kind: 'browser',
+      projectKey,
+      origin,
+      service,
+      ...(parsed.endpoint ? { endpoint: parsed.endpoint } : {})
+    };
   }
   throw new Error('TELEMETRY_CANARY_USAGE');
 }
@@ -222,7 +257,7 @@ export async function runConfiguredTelemetryCanary(
 ): Promise<TelemetryCanaryResult> {
   const config = readOpsRuntimeConfig(environment);
   if (!config.telemetry.enabled) throw new Error('TELEMETRY_CANARY_REQUIRES_ENABLED_TELEMETRY');
-  const mode = parseArguments(arguments_);
+  const mode = parseTelemetryCanaryArguments(arguments_);
   const resolver = new FileSecretResolver(config.secretDirectory);
   const databaseUrl = await resolver.resolve(config.databaseUrlReference);
   if (!databaseUrl) throw new Error('TELEMETRY_CANARY_DATABASE_CREDENTIAL_UNAVAILABLE');
@@ -243,12 +278,14 @@ export async function runConfiguredTelemetryCanary(
     const ingest =
       mode.kind === 'browser'
         ? createBrowserCanaryIngest({
-            endpoint: 'https://man.thienuy.edu.vn/api/v1/ingest/browser',
+            endpoint:
+              mode.endpoint ??
+              config.telemetry.endpoint.replace('/api/v1/ingest/server', '/api/v1/ingest/browser'),
             projectKey: mode.projectKey,
             origin: mode.origin
           })
         : createSignedServerTransport({
-            endpoint: config.telemetry.endpoint,
+            endpoint: mode.endpoint ?? config.telemetry.endpoint,
             keyId: config.telemetry.keyId,
             secret: hmacSecret!
           });

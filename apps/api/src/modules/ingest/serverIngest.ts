@@ -3,6 +3,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sanitizeTelemetry } from '../../../../../packages/security/src/telemetry/sanitizer.js';
 
 import { type NonceStore, verifyServerIngestRequest } from './hmac.js';
+import {
+  IngestProvenanceWriteError,
+  serverIngestProducer,
+  type IngestIngress,
+  type IngestProvenanceIdentity,
+  type IngestProvenanceOutcome,
+  type IngestProvenanceRoute
+} from './ingestProvenance.js';
 
 const maximumServerPayloadBytes = 512 * 1024;
 const maximumServerBatchBytes = 5 * 1024 * 1024;
@@ -49,12 +57,27 @@ export type ServerIngestStore = {
     payload: { envelope: ReturnType<typeof sanitizeTelemetry>['envelope'] };
     payloadHash: string;
     redacted: boolean;
+    provenance?: IngestProvenanceIdentity;
   }) => Promise<{ duplicate: boolean }>;
 };
 
+type ServerItemProvenance = {
+  producer: string;
+  outcome: Extract<IngestProvenanceOutcome, 'rejected_4xx' | 'failed_5xx'>;
+};
+
+type ServerItemResult =
+  | { accepted: true; eventId: string; duplicate: boolean }
+  | { accepted: false; code: string; status?: 400 | 503; provenance?: ServerItemProvenance };
+
 type ServerIngestResult =
   | { status: 202; accepted: true; duplicate: boolean; eventId: string }
-  | { status: 400 | 401 | 413; accepted: false; code: string };
+  | {
+      status: 400 | 401 | 413 | 503;
+      accepted: false;
+      code: string;
+      provenance?: ServerItemProvenance;
+    };
 
 type ServerIngestRequest = {
   keyId?: string;
@@ -63,6 +86,7 @@ type ServerIngestRequest = {
   nonce?: string;
   clientIp: string;
   rawBody: string;
+  ingress?: IngestIngress;
 };
 
 type ServerBatchResult =
@@ -71,10 +95,15 @@ type ServerBatchResult =
       accepted: number;
       rejected: number;
       results: Array<
-        { accepted: true; eventId: string; duplicate: boolean } | { accepted: false; code: string }
+        ServerItemResult
       >;
     }
-  | { status: 400 | 401 | 413; accepted: false; code: string };
+  | {
+      status: 400 | 401 | 413 | 503;
+      accepted: false;
+      code: string;
+      provenance?: ServerItemProvenance | ServerItemProvenance[];
+    };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -112,6 +141,13 @@ function parseBatch(rawBody: string): unknown[] | null {
   } catch {
     return null;
   }
+}
+
+function serviceFromEnvelope(value: unknown): string {
+  if (!isRecord(value) || !isRecord(value.context) || typeof value.context.service !== 'string') {
+    return 'unknown';
+  }
+  return value.context.service;
 }
 
 function hash(value: string): string {
@@ -166,33 +202,63 @@ export function createServerIngestService(input: {
 
   const storeEnvelope = async (
     client: ServerIngestClient,
-    untrustedEnvelope: unknown
-  ): Promise<
-    { accepted: true; eventId: string; duplicate: boolean } | { accepted: false; code: string }
-  > => {
+    untrustedEnvelope: unknown,
+    request: ServerIngestRequest,
+    route: Extract<IngestProvenanceRoute, 'ingest_server' | 'ingest_server_batch'>
+  ): Promise<ServerItemResult> => {
+    const producer = serverIngestProducer(client.id, serviceFromEnvelope(untrustedEnvelope));
     if (!isRecord(untrustedEnvelope) || !isValidEnvelope(untrustedEnvelope)) {
-      return { accepted: false, code: 'INVALID_ENVELOPE' };
+      return {
+        accepted: false,
+        code: 'INVALID_ENVELOPE',
+        ...(request.ingress
+          ? { provenance: { producer, outcome: 'rejected_4xx' as const } }
+          : {})
+      };
     }
 
     const sanitized = sanitizeTelemetry(untrustedEnvelope, { sessionPepper: input.sessionPepper });
     const receivedAt = now();
-    const stored = await input.store.insertRaw({
-      id: randomUUID(),
-      receivedAt,
-      ingestClientId: client.id,
-      idempotencyKey: sanitized.envelope.idempotencyKey,
-      eventId: sanitized.envelope.eventId,
-      source: untrustedEnvelope.source,
-      ...(sanitized.envelope.context.requestId
-        ? { requestId: sanitized.envelope.context.requestId }
-        : {}),
-      ...(sanitized.envelope.context.traceId
-        ? { traceId: sanitized.envelope.context.traceId }
-        : {}),
-      payload: { envelope: sanitized.envelope },
-      payloadHash: hash(JSON.stringify(sanitized.envelope)),
-      redacted: sanitized.redacted
-    });
+    const sanitizedProducer = serverIngestProducer(client.id, sanitized.envelope.context.service);
+    let stored: { duplicate: boolean };
+    try {
+      stored = await input.store.insertRaw({
+        id: randomUUID(),
+        receivedAt,
+        ingestClientId: client.id,
+        idempotencyKey: sanitized.envelope.idempotencyKey,
+        eventId: sanitized.envelope.eventId,
+        source: untrustedEnvelope.source,
+        ...(sanitized.envelope.context.requestId
+          ? { requestId: sanitized.envelope.context.requestId }
+          : {}),
+        ...(sanitized.envelope.context.traceId
+          ? { traceId: sanitized.envelope.context.traceId }
+          : {}),
+        payload: { envelope: sanitized.envelope },
+        payloadHash: hash(JSON.stringify(sanitized.envelope)),
+        redacted: sanitized.redacted,
+        ...(request.ingress
+          ? {
+              provenance: {
+                route,
+                ingress: request.ingress,
+                producer: sanitizedProducer
+              }
+            }
+          : {})
+      });
+    } catch (error) {
+      if (!(error instanceof IngestProvenanceWriteError)) throw error;
+      return {
+        accepted: false,
+        code: 'INGEST_PROVENANCE_WRITE_FAILED',
+        status: 503,
+        ...(request.ingress
+          ? { provenance: { producer: sanitizedProducer, outcome: 'failed_5xx' as const } }
+          : {})
+      };
+    }
     return { accepted: true, duplicate: stored.duplicate, eventId: sanitized.envelope.eventId };
   };
 
@@ -204,10 +270,14 @@ export function createServerIngestService(input: {
       const authenticated = await authenticate(request, '/api/v1/ingest/server');
       if ('result' in authenticated) return authenticated.result;
       const untrustedEnvelope = parseEnvelope(request.rawBody);
-      const result = await storeEnvelope(authenticated.client, untrustedEnvelope);
-      return result.accepted
-        ? { status: 202, ...result }
-        : { status: 400, accepted: false, code: result.code };
+      const result = await storeEnvelope(authenticated.client, untrustedEnvelope, request, 'ingest_server');
+      if (result.accepted) return { status: 202, ...result };
+      return {
+        status: result.status ?? 400,
+        accepted: false,
+        code: result.code,
+        ...(result.provenance ? { provenance: result.provenance } : {})
+      };
     },
     ingestBatch: async (request) => {
       if (Buffer.byteLength(request.rawBody, 'utf8') > maximumServerBatchBytes) {
@@ -217,14 +287,39 @@ export function createServerIngestService(input: {
       if ('result' in authenticated) return authenticated.result;
       const batch = parseBatch(request.rawBody);
       if (!batch || batch.length === 0 || batch.length > maximumServerBatchEvents) {
-        return { status: 400, accepted: false, code: 'INVALID_BATCH' };
+        return {
+          status: 400,
+          accepted: false,
+          code: 'INVALID_BATCH',
+          ...(request.ingress
+            ? {
+                provenance: {
+                  producer: serverIngestProducer(authenticated.client.id, 'unknown'),
+                  outcome: 'rejected_4xx' as const
+                }
+              }
+            : {})
+        };
       }
 
       const results = await Promise.all(
-        batch.map((untrustedEnvelope) => storeEnvelope(authenticated.client, untrustedEnvelope))
+        batch.map((untrustedEnvelope) =>
+          storeEnvelope(authenticated.client, untrustedEnvelope, request, 'ingest_server_batch')
+        )
       );
+      const provenanceFailures = results.flatMap((result) =>
+        !result.accepted && result.provenance?.outcome === 'failed_5xx' ? [result.provenance] : []
+      );
+      if (provenanceFailures.length > 0) {
+        return {
+          status: 503,
+          accepted: false,
+          code: 'INGEST_PROVENANCE_WRITE_FAILED',
+          provenance: provenanceFailures
+        };
+      }
       const accepted = results.filter(
-        (result): result is Extract<typeof result, { accepted: true }> => result.accepted
+        (result): result is Extract<ServerItemResult, { accepted: true }> => result.accepted
       ).length;
       const rejected = results.length - accepted;
       return {

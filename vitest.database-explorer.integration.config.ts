@@ -17,7 +17,8 @@ export default defineConfig({
       'apps/processor/src/jobs/dailyErrorRetention.postgres.test.ts',
       'apps/processor/src/jobs/errorCutoverParityPostgres.integration.test.ts',
       'apps/processor/src/jobs/errorSchemaCutoverPostgres.integration.test.ts',
-      'apps/api/src/modules/logs/logQueryCoverage.postgres.integration.test.ts'
+      'apps/api/src/modules/logs/logQueryCoverage.postgres.integration.test.ts',
+      'apps/api/src/modules/ingest/ingestProvenancePostgres.integration.test.ts'
     ],
     fileParallelism: false,
     testTimeout: 60_000,

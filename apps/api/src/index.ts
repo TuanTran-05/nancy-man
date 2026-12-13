@@ -14,9 +14,16 @@ import { createMonitoringRouter } from './modules/monitoring/monitoringRoutes.js
 import { createVariablesRouter } from './modules/variables/variablesRoutes.js';
 import { createConfigChangeRouter } from './modules/variables/configChangeRoutes.js';
 import { OpsAdmissionError } from '../../../packages/db/src/opsSchemaAdmission.js';
+import {
+  resolveIngestIngress,
+  type IngestIngressResolver,
+  type IngestProvenanceDependencies
+} from './modules/ingest/ingestProvenance.js';
 
 export function createOpsApi(input: {
   ingest: Parameters<typeof createIngestRouter>[0];
+  ingress?: IngestIngressResolver;
+  ingestProvenance?: IngestProvenanceDependencies;
   releases?: Parameters<typeof createReleaseRouter>[0];
   auth?: Parameters<typeof createAuthRouter>[0];
   issues?: Parameters<typeof createIssueRouter>[0];
@@ -66,7 +73,14 @@ export function createOpsApi(input: {
     });
     app.use('/api/v1/database', express.json({ limit: '64kb', strict: true }));
   }
-  app.use('/api/v1/ingest', createIngestRouter(input.ingest));
+  app.use(
+    '/api/v1/ingest',
+    createIngestRouter({
+      ...input.ingest,
+      ingress: input.ingress ?? resolveIngestIngress,
+      ...(input.ingestProvenance ? { provenance: input.ingestProvenance } : {})
+    })
+  );
   if (input.auth) app.use('/api/v1/auth', createAuthRouter(input.auth));
   if (input.accounts) app.use('/api/v1/users', createAccountRouter(input.accounts));
   if (input.monitoring) app.use('/api/v1', createMonitoringRouter(input.monitoring));
@@ -77,7 +91,14 @@ export function createOpsApi(input: {
   if (input.database) app.use('/api/v1/database', createDatabaseRouter(input.database));
   if (input.sql) app.use('/api/v1/sql', createSqlRouter(input.sql));
   if (input.releases) {
-    app.use('/api/v1/releases', createReleaseRouter(input.releases));
+    app.use(
+      '/api/v1/releases',
+      createReleaseRouter({
+        ...input.releases,
+        ingress: input.ingress ?? resolveIngestIngress,
+        ...(input.ingestProvenance ? { provenance: input.ingestProvenance } : {})
+      })
+    );
   }
 
   const errorHandler: ErrorRequestHandler = (error, request, response, next) => {
