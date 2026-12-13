@@ -1,7 +1,11 @@
 import type { TelemetryEnvelopeV1 } from '../../../../packages/contracts/src/telemetry.js';
 import { describe, expect, it } from 'vitest';
 
-import { normalizeEvent } from './normalizeEvent.js';
+import {
+  normalizeEvent,
+  normalizeIssueSource,
+  normalizeTelemetrySource
+} from './normalizeEvent.js';
 
 const envelope: TelemetryEnvelopeV1 = {
   schemaVersion: 1,
@@ -66,5 +70,40 @@ describe('normalizeEvent', () => {
 
     expect(normalized.occurredAt).toEqual(new Date('2026-08-22T08:00:01.000Z'));
     expect(normalized.severity).toBe('critical');
+  });
+
+  it('normalizes telemetry sources and maps extended sources into the error_issues allowlist', () => {
+    expect(normalizeTelemetrySource('document_store')).toBe('document_store');
+    expect(normalizeTelemetrySource('deployment')).toBe('deployment');
+    expect(normalizeTelemetrySource(' DOCUMENT_STORE ')).toBe('document_store');
+    expect(normalizeTelemetrySource('unknown_source')).toBe('api');
+    expect(normalizeTelemetrySource(null)).toBe('api');
+
+    expect(normalizeIssueSource('browser')).toBe('browser');
+    expect(normalizeIssueSource('api')).toBe('api');
+    expect(normalizeIssueSource('database')).toBe('database');
+    expect(normalizeIssueSource('job')).toBe('job');
+    expect(normalizeIssueSource('provider')).toBe('provider');
+    expect(normalizeIssueSource('process')).toBe('process');
+    expect(normalizeIssueSource('synthetic')).toBe('synthetic');
+    expect(normalizeIssueSource('document_store')).toBe('database');
+    expect(normalizeIssueSource('deployment')).toBe('process');
+    expect(normalizeIssueSource('unexpected')).toBe('api');
+
+    const deploymentEvent = normalizeEvent({
+      receivedAt: new Date('2026-08-22T08:00:01.000Z'),
+      envelope: { ...envelope, source: 'deployment' }
+    });
+    expect(deploymentEvent.source).toBe('deployment');
+    expect(deploymentEvent.severity).toBe('high');
+
+    const unknownEvent = normalizeEvent({
+      receivedAt: new Date('2026-08-22T08:00:01.000Z'),
+      envelope: {
+        ...envelope,
+        source: 'unexpected_source' as unknown as TelemetryEnvelopeV1['source']
+      }
+    });
+    expect(unknownEvent.source).toBe('api');
   });
 });

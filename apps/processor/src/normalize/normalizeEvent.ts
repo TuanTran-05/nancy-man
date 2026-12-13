@@ -5,6 +5,59 @@ import type {
 
 export type SymbolicationStatus = 'symbolicated' | 'unavailable' | 'checksum_mismatch';
 
+/** Sources permitted by `error_issues_source_check` in migration `0002_error_operations.sql`. */
+export type ErrorIssueSource =
+  | 'browser'
+  | 'api'
+  | 'database'
+  | 'job'
+  | 'provider'
+  | 'process'
+  | 'synthetic';
+
+const allowedTelemetrySources = new Set<TelemetrySource>([
+  'browser',
+  'api',
+  'database',
+  'document_store',
+  'job',
+  'provider',
+  'process',
+  'deployment',
+  'synthetic'
+]);
+
+/**
+ * Migration `0004_error_source_extensions.sql` added `document_store` and `deployment` to
+ * `ingest_envelopes` and `error_events`, leaving `error_issues_source_check` on the original
+ * 7-source allowlist. Map extended sources to their closest issue-table counterpart without DDL.
+ */
+const issueSourceByTelemetrySource: Record<TelemetrySource, ErrorIssueSource> = {
+  browser: 'browser',
+  api: 'api',
+  database: 'database',
+  document_store: 'database',
+  job: 'job',
+  provider: 'provider',
+  process: 'process',
+  deployment: 'process',
+  synthetic: 'synthetic'
+};
+
+/** Normalizes any untrusted source value into the 9-source `TelemetrySource` allowlist. */
+export function normalizeTelemetrySource(source: unknown): TelemetrySource {
+  if (typeof source !== 'string') return 'api';
+  const normalized = source.trim().toLowerCase();
+  return allowedTelemetrySources.has(normalized as TelemetrySource)
+    ? (normalized as TelemetrySource)
+    : 'api';
+}
+
+/** Maps a telemetry source onto the 7-source `error_issues_source_check` allowlist. */
+export function normalizeIssueSource(source: unknown): ErrorIssueSource {
+  return issueSourceByTelemetrySource[normalizeTelemetrySource(source)];
+}
+
 export type NormalizedEvent = {
   eventId: `EVT_${string}`;
   occurredAt: Date;
@@ -60,16 +113,15 @@ function stackFrames(stack: string | undefined): string[] {
     .slice(0, 8);
 }
 
-function severity(envelope: TelemetryEnvelopeV1): NormalizedEvent['severity'] {
+function severity(
+  source: TelemetrySource,
+  envelope: TelemetryEnvelopeV1
+): NormalizedEvent['severity'] {
   if (envelope.level === 'fatal') return 'critical';
   if (/(DB_UNAVAILABLE|AUTH_UNAVAILABLE|DATA_LOSS|WAL_|BACKUP_)/.test(envelope.error.code)) {
     return 'critical';
   }
-  if (
-    envelope.source === 'database' ||
-    envelope.source === 'process' ||
-    envelope.source === 'deployment'
-  ) {
+  if (source === 'database' || source === 'process' || source === 'deployment') {
     return 'high';
   }
   return envelope.level === 'warning' ? 'low' : 'medium';
@@ -82,12 +134,13 @@ export function normalizeEvent(input: {
   ingestClientId?: string;
 }): NormalizedEvent {
   const { envelope, identity } = input;
+  const source = normalizeTelemetrySource(envelope.source);
   return {
     eventId: envelope.eventId,
     occurredAt: occurredAt(envelope.capturedAt, input.receivedAt),
     receivedAt: input.receivedAt,
-    source: envelope.source,
-    severity: severity(envelope),
+    source,
+    severity: severity(source, envelope),
     errorCode: envelope.error.code,
     exceptionType: envelope.error.name,
     safeMessage: envelope.error.safeMessage,

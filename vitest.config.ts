@@ -9,6 +9,7 @@ export default defineConfig({
       'apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts',
       'apps/api/src/modules/audit/privilegedOperationsPostgres.integration.test.ts',
       'apps/api/src/modules/logs/logBatchPostgres.integration.test.ts',
+      'apps/processor/src/issues/postgresIssueRepository.postgres.test.ts',
       'apps/processor/src/issues/postgresLogIssueLinks.postgres.test.ts',
       'apps/notifier/src/outbox/dispatchPending.postgres.test.ts',
       'apps/api/src/modules/issues/postgresIssueInbox.postgres.test.ts',

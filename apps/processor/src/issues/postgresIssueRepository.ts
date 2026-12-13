@@ -7,7 +7,11 @@ import {
   type OpsRuntimeDatabase
 } from '../../../../packages/db/src/opsSchemaAdmission.js';
 import type { ErrorClaimToken } from '../jobs/errorSchemaCutover.js';
-import type { NormalizedEvent } from '../normalize/normalizeEvent.js';
+import {
+  normalizeIssueSource,
+  normalizeTelemetrySource,
+  type NormalizedEvent
+} from '../normalize/normalizeEvent.js';
 import { PostgresLogIssueLinks } from './postgresLogIssueLinks.js';
 import type {
   IssueProcessorOperations,
@@ -96,7 +100,7 @@ class PostgresIssueOperations implements IssueProcessorOperations {
         input.event.safeMessage,
         input.event.errorCode,
         input.event.exceptionType,
-        input.event.source,
+        normalizeIssueSource(input.event.source),
         input.event.severity,
         input.event.occurredAt,
         JSON.stringify({ service: input.event.service, release: input.event.release })
@@ -159,7 +163,7 @@ class PostgresIssueOperations implements IssueProcessorOperations {
         event.eventId,
         input.issueId,
         event.ingestClientId,
-        event.source,
+        normalizeTelemetrySource(event.source),
         event.severity,
         event.requestId ?? null,
         event.traceId ?? null,
