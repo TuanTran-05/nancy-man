@@ -11,6 +11,7 @@ import { FileObjectStore } from '../../../api/src/modules/releases/fileObjectSto
 import type { NormalizedEvent } from '../normalize/normalizeEvent.js';
 import { processEnvelope, type IssueProcessorRepository } from '../issues/processEnvelope.js';
 import type { ErrorClaimToken } from '../jobs/errorSchemaCutover.js';
+import { installOpsRuntimeTelemetry } from '../telemetry/runtimeTelemetry.js';
 
 import { PostgresSourceMapStorage } from './postgresSourceMapStorage.js';
 import { createProcessorSymbolicator } from './releaseSymbolication.js';
@@ -231,6 +232,34 @@ describe('release symbolication from the private object store', () => {
       });
     }
     expect(aborted).toBe(true);
+  });
+
+  it('does not report source-map failures while symbolication processes a processor self-capture', async () => {
+    const captured: unknown[] = [];
+    const dispose = installOpsRuntimeTelemetry({
+      captureException: (error) => {
+        captured.push(error);
+        return undefined;
+      },
+      flush: async () => undefined,
+      healthy: () => true
+    });
+    const symbolicator = createProcessorSymbolicator({
+      readMap: async () => {
+        throw new Error('source map unavailable');
+      },
+      isEnabled: async () => true
+    });
+
+    try {
+      await expect(
+        symbolicator.symbolicate({ serviceName: 'edutrack-ops-processor', release, stack })
+      ).resolves.toMatchObject({ status: 'unavailable' });
+    } finally {
+      dispose();
+    }
+
+    expect(captured).toEqual([]);
   });
 
   it('rejects unsafe service/release/file names before touching the store', async () => {

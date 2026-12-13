@@ -1,6 +1,5 @@
-import { captureOpsException } from '../telemetry/runtimeTelemetry.js';
-
 import { createHash } from 'node:crypto';
+import { basename } from 'node:path';
 import { SourceMapConsumer } from 'source-map';
 
 type GeneratedFrame = {
@@ -41,14 +40,9 @@ function generatedFrames(stack: string): GeneratedFrame[] {
 
 function filename(value: string): string {
   try {
-    return new URL(value).pathname.split('/').at(-1) ?? value;
-  } catch (error) {
-    captureOpsException(error, {
-      code: 'UNHANDLED_OPS_EXCEPTION',
-      source: 'job',
-      status: 500
-    });
-    return value.split('/').at(-1) ?? value;
+    return basename(new URL(value).pathname) || basename(value) || value;
+  } catch {
+    return basename(value) || value;
   }
 }
 

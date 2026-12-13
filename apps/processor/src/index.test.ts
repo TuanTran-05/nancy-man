@@ -1,7 +1,10 @@
+import type { TelemetryEnvelopeV1 } from '../../../packages/contracts/src/telemetry.js';
 import { describe, expect, it } from 'vitest';
 
+import type { IssueProcessorOperations, IssueProcessorRepository } from './issues/processEnvelope.js';
 import { runProcessorOnce } from './index.js';
 import type { ErrorClaimToken } from './jobs/errorSchemaCutover.js';
+import { installOpsRuntimeTelemetry } from './telemetry/runtimeTelemetry.js';
 
 function claimToken(envelopeId: string): ErrorClaimToken {
   const timestamp = new Date('2026-08-22T08:00:00.000Z');
@@ -127,5 +130,98 @@ describe('runProcessorOnce', () => {
         failureCode: 'PROCESSING_FAILED'
       })
     ]);
+  });
+});
+
+function selfCaptureEnvelope(): TelemetryEnvelopeV1 {
+  return {
+    schemaVersion: 1,
+    eventId: 'EVT_01K3ZABCDEF0123456789ABCDE',
+    idempotencyKey: 'idem-processor-self-capture',
+    capturedAt: '2026-08-22T08:00:00.000Z',
+    source: 'job',
+    level: 'error',
+    error: {
+      name: 'TypeError',
+      code: 'UNHANDLED_OPS_EXCEPTION',
+      safeMessage: 'Source map filename could not be parsed',
+      stack: 'TypeError: failed\n    at filename (/srv/edutrack-ops/current/x.js:1:2)'
+    },
+    context: {
+      release: '0123456789abcdef0123456789abcdef01234567',
+      service: 'edutrack-ops-processor',
+      environment: 'production'
+    }
+  };
+}
+
+function failingIssueOperations(): IssueProcessorOperations {
+  return {
+    findIssue: async () => {
+      throw new Error('issue grouping failed');
+    },
+    createIssue: async () => {
+      throw new Error('unreachable');
+    },
+    insertOccurrence: async () => ({ inserted: true, newAffectedUser: false }),
+    updateIssue: async () => undefined,
+    appendActivity: async () => undefined,
+    markProcessed: async () => undefined
+  };
+}
+
+describe('runProcessorOnce self-capture handling', () => {
+  it('does not capture failures while processing an event emitted by the processor itself', async () => {
+    const facadeCaptures: unknown[] = [];
+    const processingCaptures: unknown[] = [];
+    const dispose = installOpsRuntimeTelemetry({
+      captureException: (error) => {
+        facadeCaptures.push(error);
+        return undefined;
+      },
+      flush: async () => undefined,
+      healthy: () => true
+    });
+    const issueOperations = failingIssueOperations();
+    const repository: IssueProcessorRepository = {
+      ...issueOperations,
+      withTransaction: async (_token, operation) => operation(issueOperations)
+    };
+    const envelope = selfCaptureEnvelope();
+
+    try {
+      await expect(
+        runProcessorOnce({
+          workerId: 'processor-1',
+          queue: {
+            claimNext: async () => ({
+              envelopeId: 'env-self-capture',
+              receivedAt: new Date('2026-08-22T08:00:01.000Z'),
+              ingestClientId: 'ingest-client-1',
+              attemptCount: 0,
+              claimToken: claimToken('env-self-capture'),
+              envelope
+            }),
+            markRetry: async () => undefined
+          },
+          repository,
+          sourceMaps: {
+            symbolicate: async () => {
+              throw new Error('symbolication failed');
+            }
+          },
+          telemetry: {
+            captureException: (error) => {
+              processingCaptures.push(error);
+            }
+          }
+        })
+      ).resolves.toEqual({ processed: false, retried: true });
+    } finally {
+      dispose();
+    }
+
+    expect(facadeCaptures).toEqual([]);
+    expect(processingCaptures).toEqual([]);
   });
 });

@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { SourceMapGenerator } from 'source-map';
 import { describe, expect, it } from 'vitest';
 
+import { installOpsRuntimeTelemetry } from '../telemetry/runtimeTelemetry.js';
+
 import { SourceMapService } from './sourceMapService.js';
 
 function createMap(): string {
@@ -57,5 +59,40 @@ describe('SourceMapService', () => {
       status: 'checksum_mismatch',
       stackFrames: ['a (https://thienuy.edu.vn/assets/app.min.js:1:10)']
     });
+  });
+
+  it('silently extracts filenames from non-URL stack frames without capturing exceptions', async () => {
+    const lookedUp: string[] = [];
+    const captured: unknown[] = [];
+    const dispose = installOpsRuntimeTelemetry({
+      captureException: (error) => {
+        captured.push(error);
+        return undefined;
+      },
+      flush: async () => undefined,
+      healthy: () => true
+    });
+    const service = new SourceMapService({
+      find: async ({ generatedFile }) => {
+        lookedUp.push(generatedFile);
+        return null;
+      }
+    });
+
+    try {
+      await expect(
+        service.symbolicate({
+          serviceName: 'edutrack-ops-processor',
+          release: 'release-1',
+          stack:
+            'TypeError: failed\n    at load (/srv/edutrack/current/x.js:1:2)\n    at node:internal/url:818:25\n    at <anonymous>:3:4\n    at <anonymous>'
+        })
+      ).resolves.toMatchObject({ status: 'unavailable' });
+    } finally {
+      dispose();
+    }
+
+    expect(lookedUp).toEqual(['x.js', 'url', '<anonymous>']);
+    expect(captured).toEqual([]);
   });
 });

@@ -1,4 +1,4 @@
-import { captureOpsException } from '../telemetry/runtimeTelemetry.js';
+import { captureOpsException, isProcessorSelfCapture } from '../telemetry/runtimeTelemetry.js';
 
 import type { TelemetryEnvelopeV1 } from '../../../../packages/contracts/src/telemetry.js';
 
@@ -108,11 +108,13 @@ export async function processEnvelopeInTransaction(
         ...(symbolicated.stackFrames.length > 0 ? { stackFrames: symbolicated.stackFrames } : {})
       };
     } catch (error) {
-      captureOpsException(error, {
-        code: 'UNHANDLED_OPS_EXCEPTION',
-        source: 'job',
-        status: 500
-      });
+      if (!isProcessorSelfCapture(event.service)) {
+        captureOpsException(error, {
+          code: 'UNHANDLED_OPS_EXCEPTION',
+          source: 'job',
+          status: 500
+        });
+      }
       event = { ...event, symbolication: 'unavailable' };
       // Persist the sanitized generated stack; source-map failures must not drop an error occurrence.
     }

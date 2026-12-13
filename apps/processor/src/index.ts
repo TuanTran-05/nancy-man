@@ -1,4 +1,4 @@
-import { captureOpsException } from './telemetry/runtimeTelemetry.js';
+import { captureOpsException, isProcessorSelfCapture } from './telemetry/runtimeTelemetry.js';
 
 import type { TelemetryEnvelopeV1 } from '../../../packages/contracts/src/telemetry.js';
 
@@ -65,30 +65,32 @@ export async function runProcessorOnce(input: {
     );
     return { processed: true };
   } catch (error) {
-    try {
-      const failureContext = {
-        code: 'PROCESSOR_ENVELOPE_FAILED',
-        source: 'job' as const,
-        tags: { envelopeId: claimed.envelopeId }
-      };
-      if (input.telemetry) input.telemetry.captureException(error, failureContext);
-      else
+    if (!isProcessorSelfCapture(claimed.envelope.context.service)) {
+      try {
+        const failureContext = {
+          code: 'PROCESSOR_ENVELOPE_FAILED',
+          source: 'job' as const,
+          tags: { envelopeId: claimed.envelopeId }
+        };
+        if (input.telemetry) input.telemetry.captureException(error, failureContext);
+        else
+          captureOpsException(error, {
+            code: 'PROCESSOR_ENVELOPE_FAILED',
+            source: 'job',
+            tags: { envelopeId: claimed.envelopeId }
+          });
+      } catch (telemetryError) {
         captureOpsException(error, {
           code: 'PROCESSOR_ENVELOPE_FAILED',
           source: 'job',
           tags: { envelopeId: claimed.envelopeId }
         });
-    } catch (telemetryError) {
-      captureOpsException(error, {
-        code: 'PROCESSOR_ENVELOPE_FAILED',
-        source: 'job',
-        tags: { envelopeId: claimed.envelopeId }
-      });
-      captureOpsException(telemetryError, {
-        code: 'TELEMETRY_REPORTER_FAILED',
-        source: 'process',
-        status: 500
-      });
+        captureOpsException(telemetryError, {
+          code: 'TELEMETRY_REPORTER_FAILED',
+          source: 'process',
+          status: 500
+        });
+      }
     }
     const attemptCount = (claimed.attemptCount ?? 0) + 1;
     if (input.queue.deadLetter && attemptCount >= maxAttempts) {

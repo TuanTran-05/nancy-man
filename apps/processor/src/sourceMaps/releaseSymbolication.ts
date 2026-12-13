@@ -1,4 +1,4 @@
-import { captureOpsException } from '../telemetry/runtimeTelemetry.js';
+import { captureOpsException, isProcessorSelfCapture } from '../telemetry/runtimeTelemetry.js';
 
 import { SourceMapService } from './sourceMapService.js';
 
@@ -12,8 +12,9 @@ const servicePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const releasePattern = /^[a-f0-9]{40}$/;
 const generatedFilePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
 
-function reportUnavailable(reason: string): void {
+function reportUnavailable(reason: string, serviceName: string): void {
   // Fixed code + generic message: never forward object-store paths or map content to telemetry.
+  if (isProcessorSelfCapture(serviceName)) return;
   captureOpsException(new Error(`Release source map unavailable: ${reason}`), {
     code: 'SOURCE_MAP_READ_FAILED',
     source: 'job',
@@ -53,19 +54,19 @@ export function createProcessorSymbolicator(input: {
       const result = await input.readMap(query, signal);
       if (!result) return null;
       if (Buffer.byteLength(result.content, 'utf8') > maximumMapBytes) {
-        reportUnavailable('map exceeds size limit');
+        reportUnavailable('map exceeds size limit', query.serviceName);
         return null;
       }
       try {
         const parsed: unknown = JSON.parse(result.content);
         if ((parsed as { version?: unknown } | null)?.version !== 3) throw new Error('not v3');
       } catch {
-        reportUnavailable('map is not a valid version 3 source map');
+        reportUnavailable('map is not a valid version 3 source map', query.serviceName);
         return null;
       }
       return result;
     } catch (error) {
-      if (!isAbort(error)) reportUnavailable('read failed');
+      if (!isAbort(error)) reportUnavailable('read failed', query.serviceName);
       return null;
     }
   }
@@ -93,12 +94,12 @@ export function createProcessorSymbolicator(input: {
       try {
         const result = await Promise.race([operation, timeout]);
         if (result === 'timeout') {
-          reportUnavailable('read timed out');
+          reportUnavailable('read timed out', query.serviceName);
           return fallback.symbolicate(query);
         }
         return result;
       } catch (error) {
-        if (!isAbort(error)) reportUnavailable('symbolication failed');
+        if (!isAbort(error)) reportUnavailable('symbolication failed', query.serviceName);
         return fallback.symbolicate(query);
       } finally {
         clearTimeout(timer);
