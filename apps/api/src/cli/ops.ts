@@ -1,4 +1,4 @@
-import { pathToFileURL } from 'node:url';
+import { isDirectEntrypoint } from './entrypoint.js';
 
 export type CliIo = { stdout(line: string): void; stderr(line: string): void };
 export type OpsCommandHandler = (args: readonly string[], io: CliIo) => Promise<number>;
@@ -37,7 +37,7 @@ registerDefaultFlagsCommand(registerOpsCommand);
 registerDefaultStatusCommand(registerOpsCommand);
 registerDefaultPlatformTotpCommands(registerOpsCommand);
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isDirectEntrypoint(import.meta.url, process.argv[1])) {
   void runOpsCli(process.argv.slice(2), {
     stdout: (line) => process.stdout.write(`${line}\n`),
     stderr: (line) => process.stderr.write(`${line}\n`)

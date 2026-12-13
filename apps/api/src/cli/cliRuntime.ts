@@ -24,8 +24,8 @@ import { createPostgresFlagStore, type FlagStore } from './flags.js';
 import { STATUS_POOL_OPTIONS, type StatusRuntime } from './opsStatus.js';
 
 /**
- * Default dependencies for the host CLI (`sudo -u edutrack-ops-api edutrack-ops ...`). It reads the
- * same credential references as the API (env + secret directory); no secret appears in argv.
+ * Default dependencies for the host CLI's transient systemd service. It reads the same credential
+ * references as the API (environment file + private credential directory); no secret appears in argv.
  */
 async function openOpsDatabase(poolOptions: Parameters<typeof getOpsPool>[1] = { max: 2 }) {
   const config = readOpsRuntimeConfig(process.env);

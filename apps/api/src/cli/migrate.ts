@@ -1,5 +1,4 @@
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 import { getOpsPool } from '../../../../packages/db/src/client.js';
 import { migrateOpsDatabase } from '../../../../packages/db/src/migrate.js';
@@ -11,6 +10,7 @@ import type { RuntimeTelemetry } from '../../../../packages/telemetry-sdk/src/ru
 
 import { FileSecretResolver } from '../runtime/fileSecretResolver.js';
 import { readOpsRuntimeConfig } from '../runtime/runtimeConfig.js';
+import { isDirectEntrypoint } from './entrypoint.js';
 
 type MigrationDatabase = {
   query: <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
@@ -111,7 +111,7 @@ export function runOpsDatabaseMigrationEntrypoint(
 }
 
 const entrypoint = process.argv[1];
-if (entrypoint && import.meta.url === pathToFileURL(resolve(entrypoint)).href) {
+if (isDirectEntrypoint(import.meta.url, entrypoint)) {
   void runOpsDatabaseMigrationEntrypoint({
     rethrow: false,
     run: async () => {

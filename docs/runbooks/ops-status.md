@@ -8,8 +8,8 @@ connection strings or credentials, and `--help` shows no environment values.
 
 ## Run it
 
-    sudo -u edutrack-ops-api edutrack-ops status
-    sudo -u edutrack-ops-api edutrack-ops status --protocol
+    sudo edutrack-ops status
+    sudo edutrack-ops status --protocol
 
 Deadline: 5 seconds in total. At most 10 recent unresolved issues are listed.
 
@@ -40,6 +40,6 @@ SSH instruction is sent. Re-check the link after any console endpoint move (OM-5
 
 ## Smoke (staging)
 
-With the PM2 fixture stopped: `sudo -u edutrack-ops-api edutrack-ops status` must show the monitors
+With the PM2 fixture stopped: `sudo edutrack-ops status` must show the monitors
 and recent issues, or a `degraded:` line. Rollback is only the CLI and the alert text; the collector
 keeps sending.

@@ -107,7 +107,7 @@ else
   readonly API_WORKING_DIRECTORY=/srv/edutrack-ops/current
 fi
 readonly FREEZE_INCLUDE='include /etc/nginx/edutrack-freeze.d/*.conf;'
-readonly CLI_RELATIVE=apps/api/dist/bin/edutrack-ops
+readonly CLI_RELATIVE=apps/api/dist/bin/edutrack-ops-cli
 # Host-absolute paths declared by a topology (retiredFlag, binLinks.from) live under HOST_PREFIX in test mode.
 host_path() { printf '%s%s\n' "$HOST_PREFIX" "$1"; }
 
@@ -271,6 +271,8 @@ for line in "${BIN_LINES[@]}"; do
 done
 for required in \
   apps/api/dist/apps/api/src/runtime/main.js \
+  apps/api/dist/bin/edutrack-ops \
+  apps/api/dist/bin/edutrack-ops-cli \
   apps/notifier/dist/apps/notifier/src/runtime/main.js \
   apps/processor/dist/apps/processor/src/runtime/main.js \
   apps/sql-worker/dist/apps/sql-worker/src/index.js \

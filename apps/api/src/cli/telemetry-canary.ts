@@ -12,10 +12,10 @@ import {
 import type { RuntimeTelemetry } from '../../../../packages/telemetry-sdk/src/runtimeTelemetry.js';
 
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 import { FileSecretResolver } from '../runtime/fileSecretResolver.js';
 import { readOpsRuntimeConfig } from '../runtime/runtimeConfig.js';
+import { isDirectEntrypoint } from './entrypoint.js';
 
 export type TelemetryCanaryEnvelope = TelemetryEnvelopeV1;
 
@@ -327,7 +327,7 @@ export function runTelemetryCanaryEntrypoint(
 }
 
 const entrypoint = process.argv[1];
-if (entrypoint && import.meta.url === pathToFileURL(resolve(entrypoint)).href) {
+if (isDirectEntrypoint(import.meta.url, entrypoint)) {
   void runTelemetryCanaryEntrypoint({
     rethrow: false,
     onFailure: () => {

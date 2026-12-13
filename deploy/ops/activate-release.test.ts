@@ -138,6 +138,8 @@ function makeRelease(
   const release = join(root, 'releases', sha);
   for (const file of [
     'apps/api/dist/apps/api/src/runtime/main.js',
+    'apps/api/dist/bin/edutrack-ops',
+    'apps/api/dist/bin/edutrack-ops-cli',
     'apps/notifier/dist/apps/notifier/src/runtime/main.js',
     'apps/notifier/dist/apps/notifier/src/runtime/opsAlertVerifierMain.js',
     'apps/processor/dist/apps/processor/src/runtime/main.js',
@@ -160,7 +162,7 @@ function makeRelease(
   if (topo) {
     writeFileSync(join(release, 'deploy/ops/release-topology.json'), `${JSON.stringify(topo, null, 2)}\n`);
   }
-  if (options.cli) executable(join(release, 'apps/api/dist/bin/edutrack-ops'), FREEZE_CLI);
+  if (options.cli) executable(join(release, 'apps/api/dist/bin/edutrack-ops-cli'), FREEZE_CLI);
   for (const link of topo?.binLinks ?? []) {
     executable(join(release, link.to), 'exit 0');
   }
@@ -531,7 +533,7 @@ describe('topology-driven activate-release', () => {
     expect(result.status).toBe(5);
     expect(result.stderr).toContain('FREEZE_STATE_UNKNOWN');
     expect(read(join(s.root, 'systemd-run.log'))).toContain(
-      join(s.prev, 'apps/api/dist/bin/edutrack-ops') + ' freeze status --live'
+      join(s.prev, 'apps/api/dist/bin/edutrack-ops-cli') + ' freeze status --live'
     );
     expect(reloads(result.calls)).toBe(0);
     const assume = runActivate(s, ['--assume-no-freeze']);
@@ -565,7 +567,7 @@ describe('topology-driven activate-release', () => {
     const result = runActivate(s);
     expect(result.status).toBe(0);
     const log = read(join(s.root, 'systemd-run.log'));
-    const targetCli = join(s.next, 'apps/api/dist/bin/edutrack-ops');
+    const targetCli = join(s.next, 'apps/api/dist/bin/edutrack-ops-cli');
     expect(log.split('\n').filter((line) => line.includes(targetCli + ' freeze status --live'))).toHaveLength(2);
     expect(log).toContain('--uid=edutrack-ops-api');
     expect(log).toContain('--gid=edutrack-ops-api');

@@ -1,7 +1,6 @@
 import { StringDecoder } from 'node:string_decoder';
 import { stdin as input, stdout as output } from 'node:process';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 
 import { issueEnrollmentToken } from '../../../../packages/security/src/mfa/enrollmentToken.js';
@@ -21,6 +20,7 @@ import { bootstrapOwner, type OwnerBootstrapRepository } from './bootstrapOwner.
 import { PostgresOwnerBootstrapRepository } from './postgresOwnerBootstrapRepository.js';
 import { FileSecretResolver } from '../runtime/fileSecretResolver.js';
 import { readOpsRuntimeConfig } from '../runtime/runtimeConfig.js';
+import { isDirectEntrypoint } from './entrypoint.js';
 
 type OwnerBootstrapCommandInput = {
   publicUrl: string;
@@ -217,7 +217,7 @@ export function runOwnerBootstrapEntrypoint(
 }
 
 const entrypoint = process.argv[1];
-if (entrypoint && import.meta.url === pathToFileURL(resolve(entrypoint)).href) {
+if (isDirectEntrypoint(import.meta.url, entrypoint)) {
   void runOwnerBootstrapEntrypoint({
     rethrow: false,
     onFailure: () => {

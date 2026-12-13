@@ -8,8 +8,8 @@ config apply) refuse with `503 GLOBAL_WRITE_FREEZE`. Privileged in-flight writer
 ## Freeze
 
 ```
-sudo -u edutrack-ops-api edutrack-ops freeze on --reason "<why>" --database-url-file <admin-dsn-file>
-sudo -u edutrack-ops-api edutrack-ops freeze wait-drain --timeout 300   # exit 0 = safe to proceed
+sudo edutrack-ops freeze on --reason "<why>"
+sudo edutrack-ops freeze wait-drain --timeout 300   # exit 0 = safe to proceed
 ```
 
 `freeze on|off` takes `flock /run/edutrack-ops/activate.lock` (shared with release activation; busy => exit 3)
@@ -23,9 +23,9 @@ If you run `freeze off` then `freeze on` within ~1 s, ops-web may keep the older
 ## Inspect / unblock
 
 ```
-edutrack-ops freeze status            # freeze=on|off|unknown, active=N, one line per reservation (stale / ambiguous)
-edutrack-ops freeze status --live     # prints on|off from read_freeze(); unreadable => exit 5 (used by activate)
-edutrack-ops freeze reconcile --id <uuid> --reason "<text>"   # closes a reservation (audited)
+sudo edutrack-ops freeze status            # freeze=on|off|unknown, active=N, one line per reservation (stale / ambiguous)
+sudo edutrack-ops freeze status --live     # prints on|off from read_freeze(); unreadable => exit 5 (used by activate)
+sudo edutrack-ops freeze reconcile --id <uuid> --reason "<text>"   # closes a reservation (audited)
 ```
 
 An `ambiguous` reservation (config apply whose outcome is unknown: timeout/disconnect after the request

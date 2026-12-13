@@ -4,12 +4,12 @@ Use the global freeze before a rollback or incident response that must stop appl
 
 ## Enable and drain
 
-Run the commands as the `edutrack-ops-api` host account through the approved operator access path. The operator credential is resolved from `OPS_FREEZE_OPERATOR_URL_REFERENCE`; never place a database URL in command arguments or a shell environment.
+Run the commands through the root-owned `edutrack-ops` host wrapper. It starts a transient systemd service as `edutrack-ops-api`, loads the configured environment and credential references, and keeps credential values out of command arguments and the caller environment. The freeze write credential is resolved from `OPS_FREEZE_OPERATOR_URL_REFERENCE`; never place a database URL in command arguments or a shell environment.
 
 ```text
-edutrack-ops freeze on --reason "<short incident or maintenance reason>"
-edutrack-ops freeze wait-drain --timeout 300
-edutrack-ops freeze status
+sudo edutrack-ops freeze on --reason "<short incident or maintenance reason>"
+sudo edutrack-ops freeze wait-drain --timeout 300
+sudo edutrack-ops freeze status
 ```
 
 `freeze on` creates `/run/edutrack-ops/freeze-edge` before it calls `ops_bridge.set_system_freeze`. If the result is ambiguous, the edge marker stays present; check `freeze status --live` and keep the fence until the DB flag and Nginx state are known. Do not treat an error response as proof that the DB flag stayed off.
@@ -35,8 +35,8 @@ After rollback, verify the application health checks, release identity, listener
 Unfreeze only after recovery is verified and no privileged reservation is open:
 
 ```text
-edutrack-ops freeze off --reason "<recovery verified>"
-edutrack-ops freeze status --live
+sudo edutrack-ops freeze off --reason "<recovery verified>"
+sudo edutrack-ops freeze status --live
 ```
 
 The CLI requires a release at the freeze compatibility floor, a verified external guard, and zero reservations before it calls `ops_bridge.set_system_freeze(false, ...)`. It removes the edge marker only after the DB write succeeds. If the DB response or marker cleanup is ambiguous, leave the fence in place and verify state before retrying.
