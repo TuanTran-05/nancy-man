@@ -44,6 +44,9 @@ function build(directory: string, sourceSha = sha): string {
   const output = join(directory, 'verified-build');
   for (const file of [
     'apps/api/dist/apps/api/src/runtime/main.js',
+    'apps/api/dist/bin/edutrack-ops',
+    'apps/api/dist/bin/edutrack-ops-test-mode-policy.sh',
+    'apps/api/dist/bin/edutrack-ops-cli',
     'apps/api/dist/apps/api/src/cli/smoke-config-agent.js',
     'apps/api/dist/apps/api/src/cli/telemetry-canary.js',
     'apps/api/dist/apps/api/src/cli/platformTotpCli.js',
