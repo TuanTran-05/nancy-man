@@ -167,14 +167,28 @@ function testEnvironment(directory: string, extra: Record<string, string> = {}) 
   };
 }
 
+function testNginxLogFormat(directory: string): string {
+  const path = join(directory, 'host', 'edutrack-ops-safe-log.conf');
+  mkdirSync(join(directory, 'host'), { recursive: true });
+  writeFileSync(path, "log_format ops_safe '$status';\n");
+  return path;
+}
+
 function run(
   script: string,
   directory: string,
   args: string[],
   extra: Record<string, string> = {}
 ) {
+  const environment =
+    script === activate && extra.EDUTRACK_OPS_TEST_NGINX_LOG_FORMAT === undefined
+      ? {
+          ...extra,
+          EDUTRACK_OPS_TEST_NGINX_LOG_FORMAT: testNginxLogFormat(directory)
+        }
+      : extra;
   return execFileSync('bash', [script, ...args], {
-    env: testEnvironment(directory, extra),
+    env: testEnvironment(directory, environment),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -461,6 +475,84 @@ describe('immutable Ops prepare and activate assets', () => {
     ).toThrow(/RELEASE_MARKER_INVALID/u);
     expect(existsSync(join(directory, 'installed'))).toBe(false);
     expect(existsSync(join(directory, 'current'))).toBe(false);
+  });
+
+  it('requires the host ops_safe log format before any activation mutation', () => {
+    const directory = root();
+    prepareRelease(directory);
+    const log = join(directory, 'calls.log');
+    const systemctl = stub(
+      directory,
+      'systemctl',
+      'printf "systemctl %s\\n" "$*" >> "$EDUTRACK_OPS_RELEASE_TEST_ROOT/calls.log"\ncase "${1:-}" in is-active) exit 1;; esac'
+    );
+    const nginx = stub(
+      directory,
+      'nginx',
+      'printf "nginx %s\\n" "$*" >> "$EDUTRACK_OPS_RELEASE_TEST_ROOT/calls.log"'
+    );
+    const missing = join(directory, 'host', 'missing-ops-safe-log.conf');
+
+    expect(() =>
+      run(activate, directory, [sha], {
+        EDUTRACK_OPS_TEST_SYSTEMCTL: systemctl,
+        EDUTRACK_OPS_TEST_NGINX: nginx,
+        EDUTRACK_OPS_TEST_NGINX_LOG_FORMAT: missing
+      })
+    ).toThrow(/RELEASE_NGINX_LOG_FORMAT_ABSENT/u);
+
+    expect(existsSync(join(directory, 'installed'))).toBe(false);
+    expect(existsSync(join(directory, '.activation-tmp'))).toBe(false);
+    expect(existsSync(join(directory, 'current'))).toBe(false);
+    expect(readFileSync(log, 'utf8')).toContain('systemctl verify ');
+    expect(readFileSync(log, 'utf8')).not.toMatch(/nginx|daemon-reload|restart|start|stop/u);
+  });
+
+  it('rejects a symlinked host ops_safe log format before activation', () => {
+    const directory = root();
+    prepareRelease(directory);
+    mkdirSync(join(directory, 'host'), { recursive: true });
+    const realFormat = join(directory, 'host', 'real-ops-safe-log.conf');
+    const linkedFormat = join(directory, 'host', 'edutrack-ops-safe-log.conf');
+    writeFileSync(realFormat, "log_format ops_safe '$status';\n");
+    symlinkSync(realFormat, linkedFormat);
+    const systemctl = stub(directory, 'systemctl', ':');
+    const nginx = stub(directory, 'nginx', ':');
+
+    expect(() =>
+      run(activate, directory, [sha], {
+        EDUTRACK_OPS_TEST_SYSTEMCTL: systemctl,
+        EDUTRACK_OPS_TEST_NGINX: nginx,
+        EDUTRACK_OPS_TEST_NGINX_LOG_FORMAT: linkedFormat
+      })
+    ).toThrow(/RELEASE_NGINX_LOG_FORMAT_ABSENT/u);
+    expect(existsSync(join(directory, 'installed'))).toBe(false);
+    expect(existsSync(join(directory, 'current'))).toBe(false);
+  });
+
+  it('includes the host ops_safe format in the isolated HTTP Nginx preflight config', () => {
+    const directory = root();
+    prepareRelease(directory);
+    const systemctl = stub(directory, 'systemctl', ':');
+    const nginx = stub(
+      directory,
+      'nginx',
+      'if [[ "${1:-}" == -t && "${2:-}" == -c ]]; then cp -- "$3" "$EDUTRACK_OPS_RELEASE_TEST_ROOT/nginx-preflight.conf"; fi'
+    );
+    const logFormat = testNginxLogFormat(directory);
+
+    expect(
+      run(activate, directory, [sha], {
+        EDUTRACK_OPS_TEST_SYSTEMCTL: systemctl,
+        EDUTRACK_OPS_TEST_NGINX: nginx,
+        EDUTRACK_OPS_TEST_NGINX_LOG_FORMAT: logFormat
+      })
+    ).toContain('RELEASE_ACTIVATED');
+    const config = readFileSync(join(directory, 'nginx-preflight.conf'), 'utf8');
+    expect(config).toContain(`include ${logFormat};`);
+    expect(config).toContain(
+      `include ${join(directory, 'releases', sha, 'deploy', 'ops', 'nginx', 'man.thienuy.edu.vn-api.conf')};`
+    );
   });
 
   it('uses a same-root temporary symlink for a successful pointer replacement and leaves no staging pointer behind', () => {

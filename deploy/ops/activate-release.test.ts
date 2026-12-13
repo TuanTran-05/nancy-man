@@ -95,6 +95,11 @@ function fixtureRoot(): string {
   const directory = mkdtempSync(join(tmpdir(), 'edutrack-ops-release-test-activate-'));
   mkdirSync(join(directory, 'releases'), { recursive: true });
   mkdirSync(join(directory, 'stubs'), { recursive: true });
+  mkdirSync(join(directory, 'host'), { recursive: true });
+  writeFileSync(
+    join(directory, 'host', 'edutrack-ops-safe-log.conf'),
+    "log_format ops_safe '$status';\n"
+  );
   return directory;
 }
 
@@ -324,6 +329,7 @@ function runActivate(
       EDUTRACK_OPS_RELEASE_TEST_ROOT: s.root,
       EDUTRACK_OPS_TEST_SYSTEMCTL: join(s.root, 'stubs/systemctl'),
       EDUTRACK_OPS_TEST_NGINX: join(s.root, 'stubs/nginx'),
+      EDUTRACK_OPS_TEST_NGINX_LOG_FORMAT: join(s.root, 'host', 'edutrack-ops-safe-log.conf'),
       EDUTRACK_OPS_TEST_SYSTEMD_RUN: join(s.root, 'stubs/systemd-run')
     },
     encoding: 'utf8'

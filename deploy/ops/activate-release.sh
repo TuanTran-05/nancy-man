@@ -65,6 +65,9 @@ if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then
   readonly RELEASE_ROOT
   readonly UNIT_DIRECTORY="$RELEASE_ROOT/installed/systemd"
   readonly NGINX_DIRECTORY="$RELEASE_ROOT/installed/nginx"
+  NGINX_LOG_FORMAT="${EDUTRACK_OPS_TEST_NGINX_LOG_FORMAT:-$RELEASE_ROOT/host/edutrack-ops-safe-log.conf}"
+  [[ "$NGINX_LOG_FORMAT" == "$RELEASE_ROOT/"* ]] || fail RELEASE_TEST_NGINX_LOG_FORMAT_INVALID
+  readonly NGINX_LOG_FORMAT
   SYSTEMCTL="$(test_command "${EDUTRACK_OPS_TEST_SYSTEMCTL:-}")" || fail RELEASE_TEST_SYSTEMCTL_INVALID
   readonly SYSTEMCTL
   NGINX="$(test_command "${EDUTRACK_OPS_TEST_NGINX:-}")" || fail RELEASE_TEST_NGINX_INVALID
@@ -82,10 +85,11 @@ if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then
   readonly API_CREDENTIAL_DIRECTORY="$RELEASE_ROOT/installed/etc/edutrack-ops/credentials"
   readonly API_WORKING_DIRECTORY="$RELEASE_ROOT/current"
 else
-  [[ -z "${EDUTRACK_OPS_RELEASE_TEST_ROOT:-}${EDUTRACK_OPS_TEST_SYSTEMCTL:-}${EDUTRACK_OPS_TEST_NGINX:-}${EDUTRACK_OPS_TEST_SYSTEMD_RUN:-}${EDUTRACK_OPS_TEST_RUNUSER:-}" ]] || fail RELEASE_TEST_OVERRIDE_FORBIDDEN
+  [[ -z "${EDUTRACK_OPS_RELEASE_TEST_ROOT:-}${EDUTRACK_OPS_TEST_SYSTEMCTL:-}${EDUTRACK_OPS_TEST_NGINX:-}${EDUTRACK_OPS_TEST_NGINX_LOG_FORMAT:-}${EDUTRACK_OPS_TEST_SYSTEMD_RUN:-}${EDUTRACK_OPS_TEST_RUNUSER:-}" ]] || fail RELEASE_TEST_OVERRIDE_FORBIDDEN
   readonly RELEASE_ROOT=/srv/edutrack-ops
   readonly UNIT_DIRECTORY=/etc/systemd/system
   readonly NGINX_DIRECTORY=/etc/nginx/conf.d
+  readonly NGINX_LOG_FORMAT=/etc/nginx/conf.d/edutrack-ops-safe-log.conf
   [[ "$(id -u)" == 0 ]] || fail RELEASE_ROOT_REQUIRED
   [[ -x /usr/bin/systemctl && -f /usr/bin/systemctl ]] || fail RELEASE_SYSTEMCTL_ABSENT
   [[ -x /usr/sbin/nginx && -f /usr/sbin/nginx ]] || fail RELEASE_NGINX_ABSENT
@@ -123,6 +127,7 @@ if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then
   test_directory_path "$RELEASE_ROOT/.activation-tmp"
   test_directory_path "$UNIT_DIRECTORY"
   test_directory_path "$NGINX_DIRECTORY"
+  test_directory_path "$(dirname -- "$NGINX_LOG_FORMAT")"
 fi
 
 # ---- Topology (release-topology.json) -------------------------------------------------------
@@ -279,6 +284,8 @@ fi
 
 "$SYSTEMD_ANALYZE" verify "${ALL_SYSTEMD_UNITS[@]/#/$RELEASE/deploy/ops/systemd/}" >/dev/null 2>&1 || fail RELEASE_SYSTEMD_PREFLIGHT_FAILED
 
+[[ -f "$NGINX_LOG_FORMAT" && ! -L "$NGINX_LOG_FORMAT" ]] || fail RELEASE_NGINX_LOG_FORMAT_ABSENT
+
 if [[ "${EDUTRACK_OPS_RELEASE_TEST_MODE:-}" == '1' ]]; then
   TEMP_DIRECTORY="$RELEASE_ROOT/.activation-tmp"
   ensure_test_directory "$TEMP_DIRECTORY"
@@ -289,6 +296,7 @@ nginx_preflight="$(mktemp "$TEMP_DIRECTORY/edutrack-ops-nginx-preflight.XXXXXX")
 trap 'rm -f -- "$nginx_preflight"' EXIT
 {
   printf 'events {}\nhttp {'
+  printf ' include %s;' "$NGINX_LOG_FORMAT"
   for file in "${VHOST_FILES[@]}"; do printf ' include %s;' "$RELEASE/deploy/ops/nginx/$file"; done
   printf ' }\n'
 } > "$nginx_preflight"
