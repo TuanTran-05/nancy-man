@@ -217,6 +217,7 @@ readonly CURRENT_TOPOLOGY
 
 topology_units() { topo_field "$1" unit | cut -f2; }
 topology_sockets() { topo_field "$1" socket | cut -f2; }
+sorted_nonempty() { printf '%s\n' "$@" | awk 'NF' | sort; }
 # Active vhost lines (name, file, retiredFlag, names) of a topology: retired vhosts are dropped.
 topology_active_vhosts() {
   local line flag
@@ -231,16 +232,16 @@ topology_active_names() {
   { topology_active_vhosts "$1" | cut -f5; topo_field "$1" ext | cut -f2; } | tr ',' '\n' | awk 'NF' | sort -u
 }
 
-mapfile -t UNITS < <(topology_units "$TARGET_TOPOLOGY")
-mapfile -t CURRENT_UNITS < <(topology_units "$CURRENT_TOPOLOGY")
-mapfile -t NEW_UNITS < <(comm -23 <(printf '%s\n' "${UNITS[@]}" | sort) <(printf '%s\n' "${CURRENT_UNITS[@]}" | sort))
-mapfile -t REMOVED_UNITS < <(comm -13 <(printf '%s\n' "${UNITS[@]}" | sort) <(printf '%s\n' "${CURRENT_UNITS[@]}" | sort))
-mapfile -t SOCKETS < <(topology_sockets "$TARGET_TOPOLOGY")
-mapfile -t CURRENT_SOCKETS < <(topology_sockets "$CURRENT_TOPOLOGY")
-mapfile -t NEW_SOCKETS < <(comm -23 <(printf '%s\n' "${SOCKETS[@]}" | sort) <(printf '%s\n' "${CURRENT_SOCKETS[@]}" | sort))
-mapfile -t REMOVED_SOCKETS < <(comm -13 <(printf '%s\n' "${SOCKETS[@]}" | sort) <(printf '%s\n' "${CURRENT_SOCKETS[@]}" | sort))
-mapfile -t ACTIVE_VHOST_LINES < <(topology_active_vhosts "$TARGET_TOPOLOGY")
-mapfile -t BIN_LINES < <(topo_field "$TARGET_TOPOLOGY" bin)
+mapfile -t UNITS < <(topology_units "$TARGET_TOPOLOGY" | awk 'NF')
+mapfile -t CURRENT_UNITS < <(topology_units "$CURRENT_TOPOLOGY" | awk 'NF')
+mapfile -t NEW_UNITS < <(comm -23 <(sorted_nonempty "${UNITS[@]}") <(sorted_nonempty "${CURRENT_UNITS[@]}") | awk 'NF')
+mapfile -t REMOVED_UNITS < <(comm -13 <(sorted_nonempty "${UNITS[@]}") <(sorted_nonempty "${CURRENT_UNITS[@]}") | awk 'NF')
+mapfile -t SOCKETS < <(topology_sockets "$TARGET_TOPOLOGY" | awk 'NF')
+mapfile -t CURRENT_SOCKETS < <(topology_sockets "$CURRENT_TOPOLOGY" | awk 'NF')
+mapfile -t NEW_SOCKETS < <(comm -23 <(sorted_nonempty "${SOCKETS[@]}") <(sorted_nonempty "${CURRENT_SOCKETS[@]}") | awk 'NF')
+mapfile -t REMOVED_SOCKETS < <(comm -13 <(sorted_nonempty "${SOCKETS[@]}") <(sorted_nonempty "${CURRENT_SOCKETS[@]}") | awk 'NF')
+mapfile -t ACTIVE_VHOST_LINES < <(topology_active_vhosts "$TARGET_TOPOLOGY" | awk 'NF')
+mapfile -t BIN_LINES < <(topo_field "$TARGET_TOPOLOGY" bin | awk 'NF')
 TARGET_FLOOR="$(topo_field "$TARGET_TOPOLOGY" floor | cut -f2)"
 CURRENT_FLOOR="$(topo_field "$CURRENT_TOPOLOGY" floor | cut -f2)"
 FLOOR_ACTIVE=0
@@ -492,15 +493,19 @@ for index in "${!CONFIG_DESTINATIONS[@]}"; do
   fi
 done
 for service in "${SERVICES[@]}"; do
+  [[ -n "$service" ]] || continue
   if "$SYSTEMCTL" is-active --quiet "$service"; then SERVICE_ACTIVE+=(active); else SERVICE_ACTIVE+=(inactive); fi
 done
 for unit in "${REMOVED_UNITS[@]}"; do
+  [[ -n "$unit" ]] || continue
   if "$SYSTEMCTL" is-active --quiet "$unit"; then REMOVED_ACTIVE+=(active); else REMOVED_ACTIVE+=(inactive); fi
 done
 for unit in "${SOCKETS[@]}"; do
+  [[ -n "$unit" ]] || continue
   if "$SYSTEMCTL" is-active --quiet "$unit"; then SOCKET_ACTIVE+=(active); else SOCKET_ACTIVE+=(inactive); fi
 done
 for unit in "${REMOVED_SOCKETS[@]}"; do
+  [[ -n "$unit" ]] || continue
   if "$SYSTEMCTL" is-active --quiet "$unit"; then REMOVED_SOCKET_ACTIVE+=(active); else REMOVED_SOCKET_ACTIVE+=(inactive); fi
 done
 for index in "${!BIN_FROM[@]}"; do
@@ -518,11 +523,13 @@ done
 rollback() {
   local primary="$1" code="${2:-1}" skip_reload="${3:-0}" rollback_failed=0 index service state destination
   for index in "${!SERVICES[@]}"; do
+    [[ -n "${SERVICES[$index]}" ]] || continue
     if [[ "${CANDIDATE_ATTEMPTED[$index]:-0}" == 1 ]]; then
       "$SYSTEMCTL" stop "${SERVICES[$index]}" >/dev/null 2>&1 || rollback_failed=1
     fi
   done
   for service in "${NEW_UNITS[@]}"; do
+    [[ -n "$service" ]] || continue
     case "$service" in
       edutrack-ops-alert-verifier.service|edutrack-ops-alert-verifier-directory.service)
         "$SYSTEMCTL" stop "$service" >/dev/null 2>&1 || rollback_failed=1
@@ -531,6 +538,7 @@ rollback() {
     esac
   done
   for socket in "${NEW_SOCKETS[@]}"; do
+    [[ -n "$socket" ]] || continue
     "$SYSTEMCTL" disable --now "$socket" >/dev/null 2>&1 || rollback_failed=1
   done
   if [[ -n "$previous" ]]; then swap_pointer "$previous" || rollback_failed=1; else rm -f -- "$RELEASE_ROOT/current" || rollback_failed=1; fi
@@ -551,21 +559,25 @@ rollback() {
   done
   "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || rollback_failed=1
   for index in "${!SOCKETS[@]}"; do
+    [[ -n "${SOCKETS[$index]}" ]] || continue
     if [[ "${SOCKET_ACTIVE[$index]:-inactive}" == active ]]; then
       "$SYSTEMCTL" restart "${SOCKETS[$index]}" >/dev/null 2>&1 || rollback_failed=1
     fi
   done
   for index in "${!REMOVED_SOCKETS[@]}"; do
+    [[ -n "${REMOVED_SOCKETS[$index]}" ]] || continue
     if [[ "${REMOVED_SOCKET_ACTIVE[$index]:-inactive}" == active ]]; then
       "$SYSTEMCTL" enable --now "${REMOVED_SOCKETS[$index]}" >/dev/null 2>&1 || rollback_failed=1
     fi
   done
   for index in "${!SERVICES[@]}"; do
     service="${SERVICES[$index]}"
+    [[ -n "$service" ]] || continue
     state="${SERVICE_ACTIVE[$index]}"
     if [[ "$state" == active ]]; then "$SYSTEMCTL" start "$service" >/dev/null 2>&1 || rollback_failed=1; fi
   done
   for index in "${!REMOVED_UNITS[@]}"; do
+    [[ -n "${REMOVED_UNITS[$index]}" ]] || continue
     if [[ "${REMOVED_ACTIVE[$index]}" == active ]]; then
       case "${REMOVED_UNITS[$index]}" in
         edutrack-ops-alert-verifier.service|edutrack-ops-alert-verifier-directory.service) ;;
@@ -632,34 +644,41 @@ done
 
 for index in 0 1 2; do
   service="${SERVICES[$index]}"
+  [[ -n "$service" ]] || continue
   CANDIDATE_ATTEMPTED[index]=1
   "$SYSTEMCTL" restart "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
 done
 for socket in "${NEW_SOCKETS[@]}"; do
+  [[ -n "$socket" ]] || continue
   "$SYSTEMCTL" enable --now "$socket" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
 done
 for index in "${!SOCKETS[@]}"; do
+  [[ -n "${SOCKETS[$index]}" ]] || continue
   if [[ "${SOCKET_ACTIVE[$index]:-inactive}" == active ]]; then
     "$SYSTEMCTL" restart "${SOCKETS[$index]}" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
   fi
 done
 for index in 3 4; do
   service="${SERVICES[$index]}"
+  [[ -n "$service" ]] || continue
   CANDIDATE_ATTEMPTED[index]=1
   "$SYSTEMCTL" restart "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
 done
 for index in 5 6; do
   service="${SERVICES[$index]}"
+  [[ -n "$service" ]] || continue
   CANDIDATE_ATTEMPTED[index]=1
   "$SYSTEMCTL" start "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
 done
 for service in "${NEW_UNITS[@]}"; do
+  [[ -n "$service" ]] || continue
   case "$service" in
     edutrack-ops-alert-verifier.service|edutrack-ops-alert-verifier-directory.service) continue ;;
   esac
   "$SYSTEMCTL" enable --now "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
 done
 for service in "${REMOVED_UNITS[@]}"; do
+  [[ -n "$service" ]] || continue
   case "$service" in
     edutrack-ops-alert-verifier.service|edutrack-ops-alert-verifier-directory.service)
       "$SYSTEMCTL" stop "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
@@ -667,7 +686,10 @@ for service in "${REMOVED_UNITS[@]}"; do
     *) "$SYSTEMCTL" disable --now "$service" || rollback RELEASE_ACTIVATION_SERVICE_FAILED ;;
   esac
 done
-for socket in "${REMOVED_SOCKETS[@]}"; do "$SYSTEMCTL" disable --now "$socket" || rollback RELEASE_ACTIVATION_SERVICE_FAILED; done
+for socket in "${REMOVED_SOCKETS[@]}"; do
+  [[ -n "$socket" ]] || continue
+  "$SYSTEMCTL" disable --now "$socket" || rollback RELEASE_ACTIVATION_SERVICE_FAILED
+done
 
 if [[ "$FLOOR_ACTIVE" == 1 ]]; then
   # Second LIVE read right before reload: the flag may have turned on after the preflight.

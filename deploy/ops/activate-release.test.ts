@@ -259,6 +259,8 @@ function setup(options: {
   executable(
     join(root, 'stubs/systemctl'),
     `printf '%s\\n' "$*" >> "$EDUTRACK_OPS_RELEASE_TEST_ROOT/calls.log"
+printf '<%q>' "$@" >> "$EDUTRACK_OPS_RELEASE_TEST_ROOT/systemctl-args.log"
+printf '\\n' >> "$EDUTRACK_OPS_RELEASE_TEST_ROOT/systemctl-args.log"
 case "$1" in
   verify) exit 0;;
   is-active) grep -qx "$3" "$EDUTRACK_OPS_RELEASE_TEST_ROOT/active.txt" && exit 0 || exit 1;;
@@ -364,6 +366,71 @@ describe('topology-driven activate-release', () => {
     expect(result.calls).not.toContain(`enable --now ${directory}`);
     expect(read(join(s.root, 'installed/systemd', socket))).toContain('Description');
     expect(read(join(s.root, 'installed/systemd', verifier))).toContain('Description');
+  });
+
+  it('activates a topology release from a legacy release without passing empty systemd names', () => {
+    const socket = 'edutrack-ops-alert-verifier.socket';
+    const target = topology({
+      units: [
+        ...CORE_UNITS,
+        'edutrack-ops-alert-verifier.service',
+        'edutrack-ops-alert-verifier-directory.service'
+      ],
+      sockets: [socket]
+    });
+    const s = setup({ previous: null, target });
+
+    const result = runActivate(s);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('RELEASE_ACTIVATED');
+    expect(read(join(s.root, 'systemctl-args.log'))).not.toContain("<''>");
+    expect(result.calls).toContain(`enable --now ${socket}`);
+  });
+
+  it('does not pass empty systemd names while rolling back a legacy topology activation', () => {
+    const socket = 'edutrack-ops-alert-verifier.socket';
+    const target = topology({
+      units: [
+        ...CORE_UNITS,
+        'edutrack-ops-alert-verifier.service',
+        'edutrack-ops-alert-verifier-directory.service'
+      ],
+      sockets: [socket]
+    });
+    const s = setup({
+      previous: null,
+      target,
+      systemctlExtra: `case "$*" in "restart edutrack-ops-sql-worker.service") exit 9;; esac`
+    });
+
+    const result = runActivate(s);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('RELEASE_ACTIVATION_SERVICE_FAILED');
+    expect(readlinkSync(join(s.root, 'current'))).toBe(s.prev);
+    expect(read(join(s.root, 'systemctl-args.log'))).not.toContain("<''>");
+  });
+
+  it('preserves socket handling when both releases have the same topology', () => {
+    const socket = 'edutrack-ops-alert-verifier.socket';
+    const sameTopology = topology({
+      units: [
+        ...CORE_UNITS,
+        'edutrack-ops-alert-verifier.service',
+        'edutrack-ops-alert-verifier-directory.service'
+      ],
+      sockets: [socket]
+    });
+    const s = setup({ previous: sameTopology, target: sameTopology, active: [socket] });
+
+    const result = runActivate(s);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('RELEASE_ACTIVATED');
+    expect(result.calls).toContain(`restart ${socket}`);
+    expect(result.calls).not.toContain(`enable --now ${socket}`);
+    expect(read(join(s.root, 'systemctl-args.log'))).not.toContain("<''>");
   });
 
   it('installs units declared by target topology and stops units only in current topology', () => {
