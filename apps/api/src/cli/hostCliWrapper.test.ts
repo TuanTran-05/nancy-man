@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const wrapper = fileURLToPath(new URL('../../scripts/edutrack-ops.sh', import.meta.url));
+const testModePolicy = fileURLToPath(new URL('../../scripts/edutrack-ops-test-mode-policy.sh', import.meta.url));
 
 type Fixture = { root: string; cli: string; systemdRun: string };
 
@@ -58,6 +59,29 @@ function log(input: Fixture): string {
 }
 
 describe('edutrack-ops host wrapper', () => {
+  it('rejects test-mode routing for the privileged production wrapper', () => {
+    const wrapperSource = readFileSync(wrapper, 'utf8');
+    expect(wrapperSource).toContain('ops_cli_test_mode_allowed "$TEST_MODE" "$EUID"');
+
+    const decide = (mode: string, effectiveUid: string) =>
+      spawnSync(
+        'bash',
+        [
+          '-c',
+          'source "$1"; ops_cli_test_mode_allowed "$2" "$3"',
+          'policy-test',
+          testModePolicy,
+          mode,
+          effectiveUid
+        ],
+        { encoding: 'utf8' }
+      ).status;
+
+    expect(decide('1', '0')).toBe(1);
+    expect(decide('1', '1000')).toBe(0);
+    expect(decide('2', '1000')).toBe(1);
+  });
+
   it('runs flags with API environment and only its database credential', () => {
     const s = fixture();
     try {

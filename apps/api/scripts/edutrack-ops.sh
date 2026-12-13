@@ -7,6 +7,16 @@ TEST_MODE="${EDUTRACK_OPS_CLI_TEST_MODE:-}"
 
 fail() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
 
+SCRIPT_PATH="$(/usr/bin/readlink -f -- "${BASH_SOURCE[0]}")" || fail OPS_CLI_SCRIPT_PATH_INVALID
+SCRIPT_DIRECTORY="${SCRIPT_PATH%/*}"
+POLICY_FILE="$SCRIPT_DIRECTORY/edutrack-ops-test-mode-policy.sh"
+[[ -f "$POLICY_FILE" && ! -L "$POLICY_FILE" ]] || fail OPS_CLI_POLICY_FILE_ABSENT
+source "$POLICY_FILE"
+
+if [[ -n "$TEST_MODE" ]]; then
+  ops_cli_test_mode_allowed "$TEST_MODE" "$EUID" || fail OPS_CLI_TEST_MODE_FORBIDDEN
+fi
+
 test_root() {
   local candidate resolved parent
   [[ "$TEST_MODE" == '1' ]] || fail OPS_CLI_TEST_MODE_REQUIRED
@@ -38,8 +48,8 @@ if [[ "$TEST_MODE" == '1' ]]; then
   readonly CLI="$TEST_ROOT/current/apps/api/dist/bin/edutrack-ops-cli"
   [[ -z "${EDUTRACK_OPS_CLI_TEST_TTY:-}" || "${EDUTRACK_OPS_CLI_TEST_TTY}" == 1 ]] || fail OPS_CLI_TEST_TTY_INVALID
 else
-  [[ -z "${EDUTRACK_OPS_CLI_TEST_ROOT:-}${EDUTRACK_OPS_CLI_TEST_SYSTEMD_RUN:-}${EDUTRACK_OPS_CLI_TEST_TTY:-}" ]] || fail OPS_CLI_TEST_OVERRIDE_FORBIDDEN
-  [[ "$(id -u)" == 0 ]] || fail OPS_CLI_ROOT_REQUIRED
+  [[ -z "${EDUTRACK_OPS_CLI_TEST_MODE:-}${EDUTRACK_OPS_CLI_TEST_ROOT:-}${EDUTRACK_OPS_CLI_TEST_SYSTEMD_RUN:-}${EDUTRACK_OPS_CLI_TEST_TTY:-}" ]] || fail OPS_CLI_TEST_OVERRIDE_FORBIDDEN
+  [[ "$EUID" == 0 ]] || fail OPS_CLI_ROOT_REQUIRED
   [[ -x /usr/bin/systemd-run && -f /usr/bin/systemd-run ]] || fail OPS_CLI_SYSTEMD_RUN_ABSENT
   readonly SYSTEMD_RUN=/usr/bin/systemd-run
   readonly API_ENV_FILE=/etc/edutrack-ops/api.env

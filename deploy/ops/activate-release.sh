@@ -272,6 +272,7 @@ done
 for required in \
   apps/api/dist/apps/api/src/runtime/main.js \
   apps/api/dist/bin/edutrack-ops \
+  apps/api/dist/bin/edutrack-ops-test-mode-policy.sh \
   apps/api/dist/bin/edutrack-ops-cli \
   apps/notifier/dist/apps/notifier/src/runtime/main.js \
   apps/processor/dist/apps/processor/src/runtime/main.js \

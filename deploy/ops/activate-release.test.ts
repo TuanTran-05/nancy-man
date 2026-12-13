@@ -18,6 +18,9 @@ import { describe, expect, it } from 'vitest';
 
 const activate = fileURLToPath(new URL('./activate-release.sh', import.meta.url));
 const manifestTool = fileURLToPath(new URL('./release-manifest.mjs', import.meta.url));
+const internalCliRunner = fileURLToPath(
+  new URL('../../apps/api/scripts/edutrack-ops-cli.sh', import.meta.url)
+);
 
 const CORE_UNITS = [
   'edutrack-ops-api.service',
@@ -133,12 +136,13 @@ function makeRelease(
   root: string,
   sha: string,
   topo: Topology | null,
-  options: { cli?: boolean } = {}
+  options: { cli?: boolean; cliRunner?: boolean } = {}
 ): string {
   const release = join(root, 'releases', sha);
   for (const file of [
     'apps/api/dist/apps/api/src/runtime/main.js',
     'apps/api/dist/bin/edutrack-ops',
+    'apps/api/dist/bin/edutrack-ops-test-mode-policy.sh',
     'apps/api/dist/bin/edutrack-ops-cli',
     'apps/notifier/dist/apps/notifier/src/runtime/main.js',
     'apps/notifier/dist/apps/notifier/src/runtime/opsAlertVerifierMain.js',
@@ -162,7 +166,34 @@ function makeRelease(
   if (topo) {
     writeFileSync(join(release, 'deploy/ops/release-topology.json'), `${JSON.stringify(topo, null, 2)}\n`);
   }
-  if (options.cli) executable(join(release, 'apps/api/dist/bin/edutrack-ops-cli'), FREEZE_CLI);
+  if (options.cliRunner) {
+    const runnerPath = join(release, 'apps/api/dist/bin/edutrack-ops-cli');
+    const cliEntry = join(release, 'apps/api/dist/apps/api/src/cli/ops.js');
+    writeFileSync(runnerPath, readFileSync(internalCliRunner));
+    chmodSync(runnerPath, 0o755);
+    mkdirSync(join(cliEntry, '..'), { recursive: true });
+    writeFileSync(
+      cliEntry,
+      `const fs = require('node:fs');
+const path = require('node:path');
+const root = process.env.EDUTRACK_OPS_RELEASE_TEST_ROOT;
+fs.appendFileSync(path.join(root, 'cli-entrypoint-path.log'), process.argv[1] + '\\n');
+fs.appendFileSync(path.join(root, 'cli-argv.log'), process.argv.slice(2).join(' ') + '\\n');
+fs.appendFileSync(path.join(root, 'cli-env.log'), Object.entries(process.env).map(([k, v]) => k + '=' + v).join('\\n') + '\\n');
+const secretDirectory = process.env.OPS_SECRET_DIRECTORY;
+if (!secretDirectory || !process.env.OPS_DATABASE_URL_REFERENCE || !process.env.OPS_FREEZE_VERIFIER_URL_REFERENCE) process.exit(1);
+if (!fs.existsSync(path.join(secretDirectory, process.env.OPS_DATABASE_URL_REFERENCE)) || !fs.existsSync(path.join(secretDirectory, process.env.OPS_FREEZE_VERIFIER_URL_REFERENCE))) process.exit(1);
+if (fs.existsSync(path.join(root, 'freeze-exit'))) process.exit(Number(fs.readFileSync(path.join(root, 'freeze-exit'), 'utf8')));
+const countFile = path.join(root, 'freeze-count');
+const count = Number(fs.existsSync(countFile) ? fs.readFileSync(countFile, 'utf8') : '0') + 1;
+fs.writeFileSync(countFile, String(count) + '\\n');
+const sequence = fs.readFileSync(path.join(root, 'freeze-sequence'), 'utf8').trim().split('\\n');
+process.stdout.write((sequence[count - 1] || sequence.at(-1) || '') + '\\n');
+`
+    );
+  } else if (options.cli) {
+    executable(join(release, 'apps/api/dist/bin/edutrack-ops-cli'), FREEZE_CLI);
+  }
   for (const link of topo?.binLinks ?? []) {
     executable(join(release, link.to), 'exit 0');
   }
@@ -209,6 +240,8 @@ function setup(options: {
   target: Topology;
   previousCli?: boolean;
   targetCli?: boolean;
+  previousCliRunner?: boolean;
+  targetCliRunner?: boolean;
   active?: string[];
   freeze?: string[];
   fence?: boolean;
@@ -222,8 +255,14 @@ function setup(options: {
   const prevSha = 'a'.repeat(40);
   const nextSha = 'c'.repeat(40);
   const previousTopo = options.previous === undefined ? topology() : options.previous;
-  const prev = makeRelease(root, prevSha, previousTopo, { cli: options.previousCli });
-  const next = makeRelease(root, nextSha, options.target, { cli: options.targetCli });
+  const prev = makeRelease(root, prevSha, previousTopo, {
+    cli: options.previousCli,
+    cliRunner: options.previousCliRunner
+  });
+  const next = makeRelease(root, nextSha, options.target, {
+    cli: options.targetCli,
+    cliRunner: options.targetCliRunner
+  });
   symlinkSync(prev, join(root, 'current'));
   mkdirSync(join(root, 'installed/systemd'), { recursive: true });
   mkdirSync(join(root, 'installed/nginx'), { recursive: true });
@@ -560,7 +599,7 @@ describe('topology-driven activate-release', () => {
     const s = setup({
       previous: topology(),
       target: topology({ freezeFloor: true }),
-      targetCli: true,
+      targetCliRunner: true,
       fence: true,
       freeze: ['off']
     });
@@ -569,6 +608,10 @@ describe('topology-driven activate-release', () => {
     const log = read(join(s.root, 'systemd-run.log'));
     const targetCli = join(s.next, 'apps/api/dist/bin/edutrack-ops-cli');
     expect(log.split('\n').filter((line) => line.includes(targetCli + ' freeze status --live'))).toHaveLength(2);
+    expect(read(join(s.root, 'cli-entrypoint-path.log')).trim().split('\n')).toEqual([
+      join(s.next, 'apps/api/dist/apps/api/src/cli/ops.js'),
+      join(s.next, 'apps/api/dist/apps/api/src/cli/ops.js')
+    ]);
     expect(log).toContain('--uid=edutrack-ops-api');
     expect(log).toContain('--gid=edutrack-ops-api');
     expect(log).toContain('--property=SupplementaryGroups=edutrack-config-api edutrack-ops-sql');
