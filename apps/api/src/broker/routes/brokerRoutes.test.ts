@@ -323,8 +323,11 @@ describe('broker P1 routes', () => {
     const wrong = await request(app).post('/broker/v1/zalo/link');
     expect(wrong.status).toBe(405);
     expect(wrong.headers.allow).toBe('GET, DELETE');
+    const wrongConfigChanges = await request(app).get('/broker/v1/config-changes');
+    expect(wrongConfigChanges.status).toBe(405);
+    expect(wrongConfigChanges.headers.allow).toBe('POST');
     expect((await request(app).get('/broker/v1/issues/a/b')).status).toBe(404);
-    expect((await request(app).get('/broker/v1/config-changes')).status).toBe(404);
+    expect((await request(app).get('/broker/v1/does-not-exist')).status).toBe(404);
   });
 
   it('a service defect => 500 INTERNAL_ERROR without leaking the message', async () => {
@@ -356,15 +359,15 @@ describe('broker P1 routes', () => {
     expect(authorize).not.toHaveBeenCalled();
   });
 
-  it('passes the entry mutation flag and body cap to the authorizer', async () => {
+  it('passes the entry mutation flag, fresh flag and body cap to the authorizer', async () => {
     const authorize = vi.fn(allow);
     const value = makeDeps({ authorize });
     const app = createBrokerApi(value.deps);
     await request(app).get('/broker/v1/overview');
     await request(app).delete('/broker/v1/zalo/link');
     expect(authorize.mock.calls.map((call) => call[1])).toEqual([
-      { mutation: false, maxBodyBytes: 65_536 },
-      { mutation: true, maxBodyBytes: 65_536 }
+      { mutation: false, fresh: false, maxBodyBytes: 65_536 },
+      { mutation: true, fresh: false, maxBodyBytes: 65_536 }
     ]);
   });
 });
