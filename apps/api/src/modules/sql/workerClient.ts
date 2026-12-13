@@ -13,6 +13,13 @@ import type {
 
 export const SQL_WORKER_COMMAND_TIMEOUT_MS = 25_000;
 
+export class SqlWorkerClientError extends Error {
+  constructor(readonly code: 'SQL_WORKER_UNAVAILABLE' | 'SQL_WORKER_TIMEOUT' | 'SQL_WORKER_PROTOCOL_ERROR') {
+    super(code);
+    this.name = 'SqlWorkerClientError';
+  }
+}
+
 function frame(value: unknown): Buffer {
   const body = Buffer.from(JSON.stringify(value), 'utf8');
   const header = Buffer.alloc(4);
@@ -65,7 +72,7 @@ export class SqlWorkerClient {
       let buffer = Buffer.alloc(0);
       const timeout = setTimeout(() => {
         socket.destroy();
-        reject(new Error('SQL_WORKER_TIMEOUT'));
+        reject(new SqlWorkerClientError('SQL_WORKER_TIMEOUT'));
       }, SQL_WORKER_COMMAND_TIMEOUT_MS);
       socket.on('connect', () => socket.write(frame(command)));
       socket.on('data', (chunk: Buffer) => {
@@ -80,20 +87,22 @@ export class SqlWorkerClient {
             buffer.subarray(4, length + 4).toString('utf8')
           ) as WorkerResponse;
           if (response.commandId !== command.commandId || response.protocolVersion !== expectedVersion)
-            throw new Error('SQL_WORKER_RESPONSE_MISMATCH');
+            throw new SqlWorkerClientError('SQL_WORKER_PROTOCOL_ERROR');
           resolve(response);
-        } catch (error) {
+        } catch {
+          const error = new SqlWorkerClientError('SQL_WORKER_PROTOCOL_ERROR');
           captureOpsException(error, {
-            code: 'UNHANDLED_OPS_EXCEPTION',
+            code: error.code,
+            errorMode: 'code-only',
             source: 'api',
-            status: 500
+            status: 503
           });
           reject(error);
         }
       });
-      socket.on('error', (error) => {
+      socket.on('error', () => {
         clearTimeout(timeout);
-        reject(error);
+        reject(new SqlWorkerClientError('SQL_WORKER_UNAVAILABLE'));
       });
     });
   }

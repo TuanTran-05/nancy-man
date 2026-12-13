@@ -21,7 +21,10 @@ import { createOpsLogQueryRouter } from '../modules/logs/logQueryRoutes.js';
 import { createExportOpsCsv, createOpsCsvExportRouter } from '../modules/logs/logExportRoutes.js';
 import { createPlatformTotpRouter } from '../modules/auth/platformTotpRoutes.js';
 import { createPrivilegedAuditRoutes } from '../modules/audit/privilegedAuditRoutes.js';
-import { createPlatformDatabaseRoutes } from '../modules/database/platformDatabaseRoutes.js';
+import {
+  createPlatformDatabaseDisabledRoutes,
+  createPlatformDatabaseRoutes
+} from '../modules/database/platformDatabaseRoutes.js';
 import { createPlatformVariableRoutes } from '../modules/variables/platformVariableRoutes.js';
 import { sendError, type BrokerHandlerMap } from './routes/context.js';
 import {
@@ -59,6 +62,8 @@ export function createBrokerApi(input: BrokerDependencies): express.Express {
       identities: input.identities,
       ...(input.admission ? { admission: input.admission } : {})
     }));
+  } else {
+    Object.assign(handlers, createPlatformDatabaseDisabledRoutes(input));
   }
   if (input.platformTotp) {
     app.use('/ops-auth/v1', createPlatformTotpRouter(input.platformTotp));

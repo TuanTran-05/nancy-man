@@ -8,7 +8,8 @@ import type { PlatformWorkerCommand, WorkerResponseV2 } from '../../../../../pac
 import { opsGrantDigest } from '../auth/platformGrantService.js';
 import type { PrivilegedOperationService } from '../audit/privilegedOperationService.js';
 import { DatabaseRelatedRowsQueryBodySchema, DatabaseRowsQueryBodySchema, TargetIdParamSchema } from './databaseSchemas.js';
-import { createPlatformSqlReadPreview, PlatformSqlReadPreviewError, type PlatformSqlReadWorker } from '../sql/platformSqlReadPreview.js';
+import { createPlatformSqlReadPreview, PlatformSqlReadPreviewError } from '../sql/platformSqlReadPreview.js';
+import { SqlWorkerClientError } from '../sql/workerClient.js';
 import { requireFlags, runWrite, sendError, type BrokerHandlerMap } from '../../broker/routes/context.js';
 import type { BrokerContext } from '../../broker/routes/context.js';
 import type { BrokerDependencies } from '../../broker/brokerDependencies.js';
@@ -19,6 +20,7 @@ const sqlBodySchema = z.object({ targetId: z.enum(['edutrack_production', 'ops']
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
 type Activation = { grantId: string; expiresAt: number; activationId: string; reasonCode: string };
+const databaseFailureLogTimes = new Map<string, number>();
 
 export type PlatformDatabaseRouteDependencies = {
   worker: {
@@ -61,17 +63,41 @@ function workerStatus(code: string): number {
   return 500;
 }
 
+function safeWorkerCode(value: unknown): string {
+  return typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/u.test(value)
+    ? value
+    : 'SQL_WORKER_PROTOCOL_ERROR';
+}
+
+function logDatabaseFailure(code: string, requestId: string): void {
+  const now = Date.now();
+  const previous = databaseFailureLogTimes.get(code) ?? 0;
+  if (now - previous < 60_000) return;
+  databaseFailureLogTimes.set(code, now);
+  if (databaseFailureLogTimes.size > 100) databaseFailureLogTimes.clear();
+  process.stderr.write(`ops-broker database code=${code} requestId=${requestId}\n`);
+}
+
 function sendOperationError(error: unknown, context: BrokerContext, response: Response): void {
   if (error instanceof PlatformSqlReadPreviewError) {
-    sendError(response, context.requestId, error.status, error.code);
+    const code = safeWorkerCode(error.code);
+    if (error.status >= 500) logDatabaseFailure(code, context.requestId);
+    sendError(response, context.requestId, error.status, code);
+    return;
+  }
+  if (error instanceof SqlWorkerClientError) {
+    logDatabaseFailure(error.code, context.requestId);
+    sendError(response, context.requestId, 503, error.code);
     return;
   }
   const message = error instanceof Error ? error.message : '';
   if (/^[A-Z][A-Z0-9_]{0,79}$/u.test(message)) {
     const status = /GRANT|FACTOR|TOTP|SESSION/u.test(message) ? 403 : 503;
+    if (status >= 500) logDatabaseFailure(safeWorkerCode(message), context.requestId);
     sendError(response, context.requestId, status, message);
     return;
   }
+  logDatabaseFailure('PRIVILEGED_OPERATION_UNAVAILABLE', context.requestId);
   sendError(response, context.requestId, 503, 'PRIVILEGED_OPERATION_UNAVAILABLE');
 }
 
@@ -111,23 +137,35 @@ async function command<T>(input: {
   response: Response;
 }): Promise<T | undefined> {
   const { context } = input;
-  const result = await input.worker.platformCommand({
-    actor: {
-      kind: 'platform_staff',
-      authUid: context.principal.ref.authUid,
-      sessionRef: context.principal.ref.sessionRef,
-      capability: input.capability,
-      ...(input.targetId ? { targetId: input.targetId } : {})
-    },
-    kind: input.kind,
-    payload: input.payload
-  });
+  let result: WorkerResponseV2;
+  try {
+    result = await input.worker.platformCommand({
+      actor: {
+        kind: 'platform_staff',
+        authUid: context.principal.ref.authUid,
+        sessionRef: context.principal.ref.sessionRef,
+        capability: input.capability,
+        ...(input.targetId ? { targetId: input.targetId } : {})
+      },
+      kind: input.kind,
+      payload: input.payload
+    });
+  } catch (error) {
+    const code = error instanceof SqlWorkerClientError ? error.code : 'SQL_WORKER_UNAVAILABLE';
+    logDatabaseFailure(code, context.requestId);
+    sendError(input.response, context.requestId, 503, code);
+    return undefined;
+  }
   if (!result.ok) {
-    sendError(input.response, context.requestId, workerStatus(result.error.code), result.error.code);
+    const code = safeWorkerCode(result.error.code);
+    const status = workerStatus(code);
+    if (status >= 500) logDatabaseFailure(code, context.requestId);
+    sendError(input.response, context.requestId, status === 500 ? 503 : status, status === 500 ? 'DATABASE_WORKER_ERROR' : code);
     return undefined;
   }
   const parsed = input.schema.safeParse(result.result);
   if (!parsed.success) {
+    logDatabaseFailure('WORKER_DATABASE_RESPONSE_INVALID', context.requestId);
     sendError(input.response, context.requestId, 503, 'WORKER_DATABASE_RESPONSE_INVALID');
     return undefined;
   }
@@ -305,4 +343,26 @@ export function createPlatformDatabaseRoutes(
     }
   };
   return handlers;
+}
+
+/** Keeps the known broker routes mounted when the SQL worker feature is not configured. */
+export function createPlatformDatabaseDisabledRoutes(
+  dependencies: Pick<BrokerDependencies, 'flags'>
+): BrokerHandlerMap {
+  const disabled = (requiredFlags: readonly string[]): BrokerHandlerMap[string] =>
+    async (context, _request, response) => {
+      if (!(await requireFlags(dependencies, context, response, requiredFlags))) return;
+      logDatabaseFailure('DATABASE_EXPLORER_DISABLED', context.requestId);
+      sendError(response, context.requestId, 503, 'DATABASE_EXPLORER_DISABLED');
+    };
+  const consoleRead = disabled(['console_read']);
+  return {
+    'GET database/targets': consoleRead,
+    'GET database/:targetId/schema': consoleRead,
+    'POST database/:targetId/rows/query': consoleRead,
+    'POST database/:targetId/relations/query': consoleRead,
+    'POST database/pii-reveal': disabled(['console_read', 'workflow_write', 'reveal_pii']),
+    'DELETE database/pii-reveal': disabled([]),
+    'POST sql/read-preview': disabled(['console_read', 'workflow_write', 'sql_read_preview'])
+  };
 }
