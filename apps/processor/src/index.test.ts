@@ -133,13 +133,13 @@ describe('runProcessorOnce', () => {
   });
 });
 
-function selfCaptureEnvelope(): TelemetryEnvelopeV1 {
+function selfCaptureEnvelope(source: TelemetryEnvelopeV1['source'] = 'job'): TelemetryEnvelopeV1 {
   return {
     schemaVersion: 1,
     eventId: 'EVT_01K3ZABCDEF0123456789ABCDE',
     idempotencyKey: 'idem-processor-self-capture',
     capturedAt: '2026-08-22T08:00:00.000Z',
-    source: 'job',
+    source,
     level: 'error',
     error: {
       name: 'TypeError',
@@ -171,7 +171,7 @@ function failingIssueOperations(): IssueProcessorOperations {
 }
 
 describe('runProcessorOnce self-capture handling', () => {
-  it('does not capture failures while processing an event emitted by the processor itself', async () => {
+  async function runFailureScenario(source: TelemetryEnvelopeV1['source']) {
     const facadeCaptures: unknown[] = [];
     const processingCaptures: unknown[] = [];
     const dispose = installOpsRuntimeTelemetry({
@@ -187,7 +187,7 @@ describe('runProcessorOnce self-capture handling', () => {
       ...issueOperations,
       withTransaction: async (_token, operation) => operation(issueOperations)
     };
-    const envelope = selfCaptureEnvelope();
+    const envelope = selfCaptureEnvelope(source);
 
     try {
       await expect(
@@ -221,7 +221,18 @@ describe('runProcessorOnce self-capture handling', () => {
       dispose();
     }
 
-    expect(facadeCaptures).toEqual([]);
-    expect(processingCaptures).toEqual([]);
+    return { facadeCaptures, processingCaptures };
+  }
+
+  it('does not capture failures while processing an event emitted by the processor itself', async () => {
+    const captures = await runFailureScenario('job');
+    expect(captures.facadeCaptures).toEqual([]);
+    expect(captures.processingCaptures).toEqual([]);
+  });
+
+  it('still captures failures for a browser event that forges the processor service name', async () => {
+    const captures = await runFailureScenario('browser');
+    expect(captures.facadeCaptures).toHaveLength(1);
+    expect(captures.processingCaptures).toHaveLength(1);
   });
 });

@@ -65,7 +65,7 @@ export async function runProcessorOnce(input: {
     );
     return { processed: true };
   } catch (error) {
-    if (!isProcessorSelfCapture(claimed.envelope.context.service)) {
+    if (!isProcessorSelfCapture(claimed.envelope.context.service, claimed.envelope.source)) {
       try {
         const failureContext = {
           code: 'PROCESSOR_ENVELOPE_FAILED',

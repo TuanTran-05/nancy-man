@@ -161,7 +161,9 @@ describe('release symbolication from the private object store', () => {
       isEnabled: async () => false
     });
 
-    await expect(symbolicator.symbolicate({ serviceName: 'edutrack-web', release, stack })).resolves.toEqual({
+    await expect(
+      symbolicator.symbolicate({ serviceName: 'edutrack-web', source: 'browser', release, stack })
+    ).resolves.toEqual({
       status: 'unavailable',
       stackFrames: [generatedFrame]
     });
@@ -173,8 +175,8 @@ describe('release symbolication from the private object store', () => {
     const readMap = vi.fn(async () => ({ content: sourceMap(), sha256: sha(sourceMap()) }));
     const symbolicator = createProcessorSymbolicator({ readMap, isEnabled });
 
-    await symbolicator.symbolicate({ serviceName: 'edutrack-web', release, stack });
-    await symbolicator.symbolicate({ serviceName: 'edutrack-web', release, stack });
+    await symbolicator.symbolicate({ serviceName: 'edutrack-web', source: 'browser', release, stack });
+    await symbolicator.symbolicate({ serviceName: 'edutrack-web', source: 'browser', release, stack });
 
     expect(isEnabled).toHaveBeenCalledTimes(2);
     expect(readMap).toHaveBeenCalledTimes(1);
@@ -190,7 +192,9 @@ describe('release symbolication from the private object store', () => {
       isEnabled: async () => true
     });
 
-    await expect(symbolicator.symbolicate({ serviceName: 'edutrack-web', release, stack })).resolves.toEqual({
+    await expect(
+      symbolicator.symbolicate({ serviceName: 'edutrack-web', source: 'browser', release, stack })
+    ).resolves.toEqual({
       status,
       stackFrames: [generatedFrame]
     });
@@ -226,7 +230,9 @@ describe('release symbolication from the private object store', () => {
     });
 
     for (const symbolicator of [failing, oversize, hung]) {
-      await expect(symbolicator.symbolicate({ serviceName: 'edutrack-web', release, stack })).resolves.toEqual({
+      await expect(
+        symbolicator.symbolicate({ serviceName: 'edutrack-web', source: 'browser', release, stack })
+      ).resolves.toEqual({
         status: 'unavailable',
         stackFrames: [generatedFrame]
       });
@@ -253,7 +259,12 @@ describe('release symbolication from the private object store', () => {
 
     try {
       await expect(
-        symbolicator.symbolicate({ serviceName: 'edutrack-ops-processor', release, stack })
+        symbolicator.symbolicate({
+          serviceName: 'edutrack-ops-processor',
+          source: 'job',
+          release,
+          stack
+        })
       ).resolves.toMatchObject({ status: 'unavailable' });
     } finally {
       dispose();
@@ -262,14 +273,54 @@ describe('release symbolication from the private object store', () => {
     expect(captured).toEqual([]);
   });
 
+  it('reports source-map failures for a browser event that forges the processor service name', async () => {
+    const captured: unknown[] = [];
+    const dispose = installOpsRuntimeTelemetry({
+      captureException: (error) => {
+        captured.push(error);
+        return undefined;
+      },
+      flush: async () => undefined,
+      healthy: () => true
+    });
+    const symbolicator = createProcessorSymbolicator({
+      readMap: async () => {
+        throw new Error('source map unavailable');
+      },
+      isEnabled: async () => true
+    });
+    const forgedBrowserEvent = {
+      serviceName: 'edutrack-ops-processor',
+      source: 'browser' as const,
+      release,
+      stack
+    };
+
+    try {
+      await expect(symbolicator.symbolicate(forgedBrowserEvent)).resolves.toMatchObject({
+        status: 'unavailable'
+      });
+    } finally {
+      dispose();
+    }
+
+    expect(captured).toHaveLength(1);
+  });
+
   it('rejects unsafe service/release/file names before touching the store', async () => {
     const readMap = vi.fn(async () => null);
     const symbolicator = createProcessorSymbolicator({ readMap, isEnabled: async () => true });
 
-    await symbolicator.symbolicate({ serviceName: '../etc', release, stack });
-    await symbolicator.symbolicate({ serviceName: 'edutrack-web', release: 'not-a-sha', stack });
+    await symbolicator.symbolicate({ serviceName: '../etc', source: 'browser', release, stack });
     await symbolicator.symbolicate({
       serviceName: 'edutrack-web',
+      source: 'browser',
+      release: 'not-a-sha',
+      stack
+    });
+    await symbolicator.symbolicate({
+      serviceName: 'edutrack-web',
+      source: 'browser',
       release,
       stack: 'E: x\n    at f (https://h/assets/..%2f..%2fpasswd:1:1)'
     });

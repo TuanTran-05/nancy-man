@@ -1,6 +1,9 @@
 import { captureOpsException, isProcessorSelfCapture } from '../telemetry/runtimeTelemetry.js';
 
-import type { TelemetryEnvelopeV1 } from '../../../../packages/contracts/src/telemetry.js';
+import type {
+  TelemetryEnvelopeV1,
+  TelemetrySource
+} from '../../../../packages/contracts/src/telemetry.js';
 
 import { fingerprintEvent } from './fingerprint.js';
 import { normalizeEvent, type NormalizedEvent } from '../normalize/normalizeEvent.js';
@@ -67,6 +70,7 @@ type SignedIdentity = {
 export type ProcessorSymbolicator = {
   symbolicate: (input: {
     serviceName: string;
+    source: TelemetrySource;
     release: string;
     stack?: string;
   }) => Promise<{ status: SymbolicationStatus; stackFrames: string[] }>;
@@ -98,6 +102,7 @@ export async function processEnvelopeInTransaction(
     try {
       const symbolicated = await sourceMaps.symbolicate({
         serviceName: event.service,
+        source: event.source,
         release: event.release,
         stack: event.stackTrace
       });
@@ -108,7 +113,7 @@ export async function processEnvelopeInTransaction(
         ...(symbolicated.stackFrames.length > 0 ? { stackFrames: symbolicated.stackFrames } : {})
       };
     } catch (error) {
-      if (!isProcessorSelfCapture(event.service)) {
+      if (!isProcessorSelfCapture(event.service, event.source)) {
         captureOpsException(error, {
           code: 'UNHANDLED_OPS_EXCEPTION',
           source: 'job',
