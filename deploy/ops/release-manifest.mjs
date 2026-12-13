@@ -9,6 +9,21 @@ const MANIFEST_NAME = '.release-manifest.json';
 const MARKER_NAME = '.release-source.json';
 const SELF_EXCLUDED = [MANIFEST_NAME, MARKER_NAME];
 
+function isCompiledLogsModule(segments) {
+  const logsIndex = segments.indexOf('logs');
+  const isModuleDirectory = logsIndex === segments.length - 1;
+  const isCompiledFile =
+    logsIndex === segments.length - 2 && segments.at(-1).endsWith('.js');
+  return (
+    (segments[0] === 'apps' || segments[0] === 'packages') &&
+    segments[1] &&
+    segments[2] === 'dist' &&
+    segments.lastIndexOf('logs') === logsIndex &&
+    segments[logsIndex - 1] === 'modules' &&
+    (isModuleDirectory || isCompiledFile)
+  );
+}
+
 function fail(code) {
   throw new Error(code);
 }
@@ -27,7 +42,7 @@ function forbiddenPath(path) {
   return (
     segments.includes('shared') ||
     segments.includes('node_modules') ||
-    segments.includes('logs') ||
+    (segments.includes('logs') && !isCompiledLogsModule(segments)) ||
     segments.includes('backups') ||
     segments.includes('credential') ||
     segments.includes('credentials') ||

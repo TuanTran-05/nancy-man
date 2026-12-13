@@ -255,6 +255,47 @@ describe('immutable Ops prepare and activate assets', () => {
     expect(() => prepareRelease(directory, safe)).toThrow(/RELEASE_TARGET_EXISTS/u);
   });
 
+  it('accepts compiled logs modules only inside application dist and verifies their release manifest', () => {
+    const directory = root();
+    const verifiedBuild = build(directory);
+    const compiledModule = join(
+      verifiedBuild,
+      'apps/api/dist/apps/api/src/modules/logs/routeLog.js'
+    );
+    const compiledPackageModule = join(
+      verifiedBuild,
+      'packages/contracts/dist/apps/api/src/modules/logs/manifestLog.js'
+    );
+    mkdirSync(join(compiledModule, '..'), { recursive: true });
+    mkdirSync(join(compiledPackageModule, '..'), { recursive: true });
+    writeFileSync(compiledModule, 'export const routeLog = true;\n');
+    writeFileSync(compiledPackageModule, 'export const manifestLog = true;\n');
+
+    const output = prepareRelease(directory, verifiedBuild);
+    const release = join(directory, 'releases', sha);
+    expect(output).toContain(`RELEASE_PREPARED release=${basename(release)}`);
+    expect(
+      execFileSync(process.execPath, [manifest, 'verify', release], { encoding: 'utf8' })
+    ).toContain('RELEASE_MANIFEST_PASS');
+  });
+
+  it.each([
+    ['build-root logs', 'logs/x.log'],
+    ['application runtime logs', 'apps/api/logs/x.log'],
+    ['non-JavaScript files in compiled logs module paths', 'apps/api/dist/apps/api/src/modules/logs/x.log']
+  ])('continues rejecting %s in prepare and release manifests', (_description, relativePath) => {
+    const directory = root();
+    const verifiedBuild = build(directory);
+    const forbiddenLog = join(verifiedBuild, relativePath);
+    mkdirSync(join(forbiddenLog, '..'), { recursive: true });
+    writeFileSync(forbiddenLog, 'runtime log\n');
+
+    expect(() => prepareRelease(directory, verifiedBuild)).toThrow(/RELEASE_INPUT_FORBIDDEN/u);
+    expect(() =>
+      execFileSync(process.execPath, [manifest, 'generate', verifiedBuild], { encoding: 'utf8' })
+    ).toThrow(/RELEASE_MANIFEST_PATH_FORBIDDEN/u);
+  });
+
   it('prepares only attested immutable runtime assets and binds source, tree, and manifest digest', () => {
     const directory = root();
     const output = prepareRelease(directory);

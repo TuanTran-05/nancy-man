@@ -55,6 +55,13 @@ try { const marker=JSON.parse(fs.readFileSync(file,"utf8")); if (marker.gitSha!=
 readonly TARGET="$RELEASE_ROOT/releases/$SHA"
 [[ ! -e "$TARGET" && ! -L "$TARGET" ]] || fail RELEASE_TARGET_EXISTS
 
+is_compiled_logs_module() {
+  local relative="$1" prefix
+  [[ "$relative" =~ ^(apps|packages)/[^/]+/dist(/[^/]+)*/modules/logs/[^/]+\.js$ ]] || return 1
+  prefix="${relative%/modules/logs/*}"
+  [[ "$prefix" != */logs/* ]]
+}
+
 is_safe_source_tree() {
   local base="$1" path relative links
   while IFS= read -r -d '' path; do
@@ -64,7 +71,10 @@ is_safe_source_tree() {
     links="$(stat -c '%h' -- "$path")"
     [[ "$links" == 1 ]] || return 1
     case "/$relative" in
-      */shared/*|*/node_modules/*|*/logs/*|*/backups/*|*/.env|*/.env.*|*/credential/*|*/credentials/*|*/secret/*|*/secrets/*|*/credential|*/credentials|*/secret|*/secrets|*.credential|*.credentials|*.secret|*.secrets|*.pem|*.key|*.p12|*.sqlite|*.sqlite-*|*.db|*.db-*|*.dump|*.sql.gz|*.sql.zip|*.sql.zst) return 1 ;;
+      */logs/*) is_compiled_logs_module "$relative" || return 1 ;;
+    esac
+    case "/$relative" in
+      */shared/*|*/node_modules/*|*/backups/*|*/.env|*/.env.*|*/credential/*|*/credentials/*|*/secret/*|*/secrets/*|*/credential|*/credentials|*/secret|*/secrets|*.credential|*.credentials|*.secret|*.secrets|*.pem|*.key|*.p12|*.sqlite|*.sqlite-*|*.db|*.db-*|*.dump|*.sql.gz|*.sql.zip|*.sql.zst) return 1 ;;
     esac
   done < <(find "$base" -xdev -type f -print0)
 }
