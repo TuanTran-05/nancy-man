@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildProducerTrafficReport,
+  evaluateCronWindow,
   runProducerTrafficReportCli,
 } from './producer-traffic-report.mjs';
 
@@ -526,5 +527,205 @@ describe('OM-53 producer-traffic-report (Step 1)', () => {
 
     expect(result.signOff.eligible).toBe(true);
     expect(existsSync(join(outDir, '2026-12-02.json'))).toBe(true);
+  });
+});
+
+describe('OM-53 review r1 regression checks', () => {
+  it('blocks sign-off when ops-web (pre-OM-54, requireVpsAccepted: false) still sends man traffic, and passes when man is 0', () => {
+    const opsWebEntry = {
+      producer: 'browser:ops-web-public-key|https://man.thienuy.edu.vn/edutrack-ops-web-browser',
+      cohort: 'cohort-3-browser-legacy-ops',
+      period: 'continuous' as const,
+      retired: false,
+      requireVpsAccepted: false,
+    };
+
+    const withManTraffic = buildProducerTrafficReport({
+      since: '2026-12-01T00:00:00.000Z',
+      until: '2026-12-09T00:00:00.000Z',
+      inventory: [opsWebEntry],
+      provenanceRows: [
+        {
+          bucket: '2026-12-02T01:00:00.000Z',
+          route: 'ingest_browser',
+          ingress: 'man',
+          producer: opsWebEntry.producer,
+          outcome: 'accepted',
+          count: 1,
+        },
+      ],
+      requestRows: [
+        { bucket: '2026-12-02T01:00:00.000Z', route: 'ingest_browser', ingress: 'man', http_status_class: '2xx', count: 1 },
+      ],
+      opsSafeRows: [
+        opsSafeRow({ at: '2026-12-02T01:00:05.000Z', host: 'man.thienuy.edu.vn', route_template: '/api/v1/ingest/browser', status: 202 }),
+      ],
+    });
+    expect(withManTraffic.producers[0]?.signOff.eligible).toBe(false);
+    expect(withManTraffic.producers[0]?.signOff.blockers).toContain('MAN_TRAFFIC_NONZERO');
+    expect(withManTraffic.signOff.eligible).toBe(false);
+
+    const withZeroMan = buildProducerTrafficReport({
+      since: '2026-12-01T00:00:00.000Z',
+      until: '2026-12-09T00:00:00.000Z',
+      inventory: [opsWebEntry],
+      provenanceRows: [],
+      requestRows: [],
+      opsSafeRows: [],
+    });
+    expect(withZeroMan.producers[0]?.signOff.eligible).toBe(true);
+    expect(withZeroMan.signOff.eligible).toBe(true);
+  });
+
+  it('never exempts retired entries that lack a retiredAt timestamp from man=0 sign-off', () => {
+    const report = buildProducerTrafficReport({
+      since: '2026-12-01T00:00:00.000Z',
+      until: '2026-12-09T00:00:00.000Z',
+      inventory: [
+        {
+          producer: 'browser:ops-web-public-key|https://man.thienuy.edu.vn/edutrack-ops-web-browser',
+          cohort: 'cohort-3-browser-legacy-ops',
+          period: 'continuous',
+          retired: true,
+        },
+      ],
+      provenanceRows: [
+        {
+          bucket: '2026-12-02T01:00:00.000Z',
+          route: 'ingest_browser',
+          ingress: 'man',
+          producer: 'browser:ops-web-public-key|https://man.thienuy.edu.vn/edutrack-ops-web-browser',
+          outcome: 'rejected_4xx',
+          count: 1,
+        },
+      ],
+      requestRows: [
+        { bucket: '2026-12-02T01:00:00.000Z', route: 'ingest_browser', ingress: 'man', http_status_class: '4xx', count: 1 },
+      ],
+      opsSafeRows: [
+        opsSafeRow({ at: '2026-12-02T01:00:05.000Z', host: 'man.thienuy.edu.vn', route_template: '/api/v1/ingest/browser', status: 403 }),
+      ],
+    });
+    expect(report.producers[0]?.signOff.eligible).toBe(false);
+    expect(report.signOff.eligible).toBe(false);
+  });
+
+  it('computes true calendar intervals for leap-day, leap-year, and sparse monthly crons', () => {
+    // 0 0 29 2 *: 2024-02-29 -> 2025-02-28 (365d) must NOT be sufficient; next fire is 2028-02-29 (1461d).
+    const leapTooShort = evaluateCronWindow(
+      '0 0 29 2 *',
+      Date.parse('2024-02-29T00:00:00+07:00'),
+      Date.parse('2025-02-28T00:00:00+07:00'),
+      'Asia/Ho_Chi_Minh'
+    );
+    expect(leapTooShort.scheduledCount).toBe(1);
+    expect(leapTooShort.sufficientCycle).toBe(false);
+    expect(leapTooShort.cycleMs).toBeGreaterThanOrEqual(1461 * 24 * 60 * 60 * 1_000);
+
+    const leapFullCycle = evaluateCronWindow(
+      '0 0 29 2 *',
+      Date.parse('2024-02-29T00:00:00+07:00'),
+      Date.parse('2028-02-29T01:00:00+07:00'),
+      'Asia/Ho_Chi_Minh'
+    );
+    expect(leapFullCycle.sufficientCycle).toBe(true);
+
+    // 0 0 31 * *: 31-day window starting Jan 31 skips Feb -> next fire Mar 31 (59d, max gap 61d).
+    const monthly31Short = evaluateCronWindow(
+      '0 0 31 * *',
+      Date.parse('2026-01-31T00:00:00+07:00'),
+      Date.parse('2026-03-03T00:00:00+07:00'),
+      'Asia/Ho_Chi_Minh'
+    );
+    expect(monthly31Short.scheduledCount).toBe(1);
+    expect(monthly31Short.sufficientCycle).toBe(false);
+    expect(monthly31Short.cycleMs).toBeGreaterThanOrEqual(59 * 24 * 60 * 60 * 1_000);
+
+    // 0 0 1 1 * in leap year 2024 requires 366 days, not 365.
+    const leapAnnualShort = evaluateCronWindow(
+      '0 0 1 1 *',
+      Date.parse('2024-01-01T00:00:00+07:00'),
+      Date.parse('2024-12-31T00:00:00+07:00'),
+      'Asia/Ho_Chi_Minh'
+    );
+    expect(leapAnnualShort.scheduledCount).toBe(1);
+    expect(leapAnnualShort.sufficientCycle).toBe(false);
+
+    // Report integration with 0 0 29 2 * must block sign-off with NOT_OBSERVED on 365-day window.
+    const report = buildProducerTrafficReport({
+      since: '2024-02-28T17:00:00.000Z',
+      until: '2025-02-27T17:00:00.000Z',
+      inventory: [{ producer: 'cron:leap-day', cohort: 'cohort-1', period: 'cron:0 0 29 2 *' }],
+      provenanceRows: [
+        { bucket: '2024-02-28T17:00:00.000Z', route: 'ingest_server', ingress: 'vps', producer: 'cron:leap-day', outcome: 'accepted', count: 1 },
+      ],
+      requestRows: [
+        { bucket: '2024-02-28T17:00:00.000Z', route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+      ],
+      opsSafeRows: [
+        opsSafeRow({ at: '2024-02-28T17:00:05.000Z', host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 }),
+      ],
+    });
+    expect(report.producers[0]?.flags).toContain('NOT_OBSERVED');
+    expect(report.signOff.eligible).toBe(false);
+  });
+
+  it('includes edutrack-ops-failsafe and keeps ops-web in the man=0 gate in P5-producer-inventory.json', () => {
+    const inventoryPath = '/home/deploy/edutrack-orch-20261107/ops-merge/evidence/P5-producer-inventory.json';
+    if (!existsSync(inventoryPath)) return;
+    const inventory = JSON.parse(readFileSync(inventoryPath, 'utf8')) as {
+      producers: Array<{ producer: string; retired?: boolean; requireVpsAccepted?: boolean }>;
+    };
+    const failsafe = inventory.producers.find(
+      (entry) => entry.producer === 'client:c54d5952-f5d6-47b2-a2de-959d6012d5ee/edutrack-ops-failsafe'
+    );
+    expect(failsafe).toBeDefined();
+
+    const opsWeb = inventory.producers.find(
+      (entry) => entry.producer === 'browser:ops-web-public-key|https://man.thienuy.edu.vn/edutrack-ops-web-browser'
+    );
+    expect(opsWeb).toBeDefined();
+    expect(opsWeb?.retired).not.toBe(true);
+
+    const reportWithFailsafeAndOpsWebMan = buildProducerTrafficReport({
+      since: '2026-12-01T00:00:00.000Z',
+      until: '2026-12-09T00:00:00.000Z',
+      inventory,
+      provenanceRows: [
+        {
+          bucket: '2026-12-02T01:00:00.000Z',
+          route: 'ingest_server',
+          ingress: 'vps',
+          producer: 'client:c54d5952-f5d6-47b2-a2de-959d6012d5ee/edutrack-ops-failsafe',
+          outcome: 'accepted',
+          count: 1,
+        },
+        {
+          bucket: '2026-12-02T01:01:00.000Z',
+          route: 'ingest_browser',
+          ingress: 'man',
+          producer: 'browser:ops-web-public-key|https://man.thienuy.edu.vn/edutrack-ops-web-browser',
+          outcome: 'accepted',
+          count: 1,
+        },
+      ],
+      requestRows: [
+        { bucket: '2026-12-02T01:00:00.000Z', route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+        { bucket: '2026-12-02T01:01:00.000Z', route: 'ingest_browser', ingress: 'man', http_status_class: '2xx', count: 1 },
+      ],
+      opsSafeRows: [
+        opsSafeRow({ at: '2026-12-02T01:00:05.000Z', host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 }),
+        opsSafeRow({ at: '2026-12-02T01:01:05.000Z', host: 'man.thienuy.edu.vn', route_template: '/api/v1/ingest/browser', status: 202 }),
+      ],
+    });
+    expect(reportWithFailsafeAndOpsWebMan.unclassifiedProducers).not.toContain(
+      'client:c54d5952-f5d6-47b2-a2de-959d6012d5ee/edutrack-ops-failsafe'
+    );
+    expect(
+      reportWithFailsafeAndOpsWebMan.producers.find(
+        (entry) => entry.producer === 'browser:ops-web-public-key|https://man.thienuy.edu.vn/edutrack-ops-web-browser'
+      )?.signOff.eligible
+    ).toBe(false);
+    expect(reportWithFailsafeAndOpsWebMan.signOff.eligible).toBe(false);
   });
 });

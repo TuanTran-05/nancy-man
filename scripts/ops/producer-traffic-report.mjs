@@ -186,9 +186,61 @@ function zonedDateParts(ms, timeZone) {
   };
 }
 
+function cronDayMatches(z, months, doms, dows, domRestricted, dowRestricted) {
+  if (!months.has(z.month)) return false;
+  if (domRestricted && dowRestricted) {
+    return doms.has(z.day) || dows.has(z.dow);
+  }
+  return doms.has(z.day) && dows.has(z.dow);
+}
+
+function hcmDayStartMs(ms) {
+  const shifted = ms + 7 * 60 * 60 * 1_000;
+  return Math.floor(shifted / DAY_MS) * DAY_MS - 7 * 60 * 60 * 1_000;
+}
+
+function collectDayFirings(
+  dayMidnightMs,
+  hours,
+  minutes,
+  months,
+  doms,
+  dows,
+  domRestricted,
+  dowRestricted,
+  timeZone
+) {
+  if (timeZone === 'Asia/Ho_Chi_Minh') {
+    const z = zonedDateParts(dayMidnightMs + 12 * 60 * 60 * 1_000, timeZone);
+    if (!cronDayMatches(z, months, doms, dows, domRestricted, dowRestricted)) return [];
+    const firings = [];
+    for (const hour of hours) {
+      for (const minute of minutes) {
+        firings.push(dayMidnightMs + hour * 60 * 60 * 1_000 + minute * MINUTE_MS);
+      }
+    }
+    return firings;
+  }
+
+  const hourSet = new Set(hours);
+  const firings = [];
+  for (let offset = 0; offset < 24; offset += 1) {
+    const hourMs = dayMidnightMs + offset * 60 * 60 * 1_000;
+    const z = zonedDateParts(hourMs, timeZone);
+    if (!cronDayMatches(z, months, doms, dows, domRestricted, dowRestricted)) continue;
+    if (!hourSet.has(z.hour)) continue;
+    for (const minute of minutes) {
+      firings.push(hourMs + minute * MINUTE_MS);
+    }
+  }
+  return firings;
+}
+
 /**
  * Evaluates whether [sinceMs, untilMs) covers at least one full cycle of a 5-field cron expression
  * and contains at least one scheduled firing minute in the target timezone.
+ * For calendar-restricted crons (month/dom/dow), cycleMs is computed from actual scheduled firing
+ * intervals across calendar boundaries (including leap days/years and sparse months like dom=31).
  */
 export function evaluateCronWindow(cronExpression, sinceMs, untilMs, timeZone = 'Asia/Ho_Chi_Minh') {
   const fields = cronExpression.trim().split(/\s+/u);
@@ -201,39 +253,153 @@ export function evaluateCronWindow(cronExpression, sinceMs, untilMs, timeZone = 
   const doms = new Set(parseCronField(domField, 1, 31));
   const months = new Set(parseCronField(monthField, 1, 12));
   const dows = new Set(parseCronField(dowField, 0, 7, { allowSevenAsZero: true }));
-
-  let cycleMs;
-  if (monthField !== '*') cycleMs = 365 * DAY_MS;
-  else if (domField !== '*') cycleMs = 31 * DAY_MS;
-  else if (dowField !== '*') cycleMs = 7 * DAY_MS;
-  else if (hourField === '*' && minField === '*') cycleMs = MINUTE_MS;
-  else if (hourField === '*') cycleMs = maxCyclicGap(minutes, 60) * MINUTE_MS;
-  else cycleMs = maxCyclicGap(hours, 24) * 60 * MINUTE_MS;
+  const domRestricted = domField !== '*';
+  const dowRestricted = dowField !== '*';
+  const calendarRestricted = monthField !== '*' || domRestricted || dowRestricted;
 
   const windowMs = untilMs - sinceMs;
-  let scheduledCount = 0;
 
-  if (windowMs > 0) {
-    // Step hour-by-hour across the window and check matching day/hour/minute counts.
-    const hourSet = new Set(hours);
-    const startHourMs = Math.floor(sinceMs / (60 * MINUTE_MS)) * 60 * MINUTE_MS;
-    for (let cursor = startHourMs; cursor < untilMs; cursor += 60 * MINUTE_MS) {
-      const z = zonedDateParts(cursor, timeZone);
-      if (!months.has(z.month) || !doms.has(z.day) || !dows.has(z.dow) || !hourSet.has(z.hour)) {
-        continue;
-      }
-      for (const minute of minutes) {
-        const fireMs = cursor + minute * MINUTE_MS;
-        if (fireMs >= sinceMs && fireMs < untilMs) scheduledCount += 1;
+  if (!calendarRestricted) {
+    let cycleMs;
+    if (hourField === '*' && minField === '*') cycleMs = MINUTE_MS;
+    else if (hourField === '*') cycleMs = maxCyclicGap(minutes, 60) * MINUTE_MS;
+    else cycleMs = maxCyclicGap(hours, 24) * 60 * MINUTE_MS;
+
+    let scheduledCount = 0;
+    if (windowMs > 0) {
+      const hourSet = new Set(hours);
+      const startHourMs = Math.floor(sinceMs / (60 * MINUTE_MS)) * 60 * MINUTE_MS;
+      for (let cursor = startHourMs; cursor < untilMs; cursor += 60 * MINUTE_MS) {
+        const z = zonedDateParts(cursor, timeZone);
+        if (!hourSet.has(z.hour)) continue;
+        for (const minute of minutes) {
+          const fireMs = cursor + minute * MINUTE_MS;
+          if (fireMs >= sinceMs && fireMs < untilMs) scheduledCount += 1;
+        }
       }
     }
+    return {
+      cycleMs,
+      windowMs,
+      scheduledCount,
+      sufficientCycle: windowMs >= cycleMs && scheduledCount >= 1,
+    };
+  }
+
+  const dayOrigin = (ms) =>
+    timeZone === 'Asia/Ho_Chi_Minh'
+      ? hcmDayStartMs(ms)
+      : Math.floor(ms / DAY_MS) * DAY_MS;
+
+  const sinceDayMs = dayOrigin(sinceMs) - DAY_MS;
+  const untilDayMs = dayOrigin(Math.max(sinceMs, untilMs)) + DAY_MS;
+  const inWindowFirings = [];
+  if (windowMs > 0) {
+    for (let dayMs = sinceDayMs; dayMs <= untilDayMs; dayMs += DAY_MS) {
+      const firings = collectDayFirings(
+        dayMs,
+        hours,
+        minutes,
+        months,
+        doms,
+        dows,
+        domRestricted,
+        dowRestricted,
+        timeZone
+      );
+      for (const fireMs of firings) {
+        if (fireMs >= sinceMs && fireMs < untilMs) inWindowFirings.push(fireMs);
+      }
+    }
+  }
+  const scheduledCount = inWindowFirings.length;
+
+  const MAX_CALENDAR_LOOK_DAYS = 3000;
+  let prevBeforeSince = null;
+  for (let offset = 0; offset <= MAX_CALENDAR_LOOK_DAYS; offset += 1) {
+    const dayMs = dayOrigin(sinceMs) - offset * DAY_MS;
+    const firings = collectDayFirings(
+      dayMs,
+      hours,
+      minutes,
+      months,
+      doms,
+      dows,
+      domRestricted,
+      dowRestricted,
+      timeZone
+    ).filter((fireMs) => fireMs < sinceMs);
+    if (firings.length > 0) {
+      prevBeforeSince = firings[firings.length - 1];
+      break;
+    }
+  }
+
+  const forwardEndMs =
+    monthField === '*' || months.size > 1
+      ? Math.max(untilMs, sinceMs + 370 * DAY_MS)
+      : untilMs;
+  const spanFirings = [...inWindowFirings];
+  if (forwardEndMs > untilMs) {
+    for (let dayMs = dayOrigin(untilMs) - DAY_MS; dayMs <= dayOrigin(forwardEndMs) + DAY_MS; dayMs += DAY_MS) {
+      const firings = collectDayFirings(
+        dayMs,
+        hours,
+        minutes,
+        months,
+        doms,
+        dows,
+        domRestricted,
+        dowRestricted,
+        timeZone
+      );
+      for (const fireMs of firings) {
+        if (fireMs >= untilMs && fireMs < forwardEndMs) spanFirings.push(fireMs);
+      }
+    }
+  }
+
+  let nextAfterSpan = null;
+  const spanOriginMs = dayOrigin(forwardEndMs);
+  for (let offset = -1; offset <= MAX_CALENDAR_LOOK_DAYS; offset += 1) {
+    const dayMs = spanOriginMs + offset * DAY_MS;
+    const firings = collectDayFirings(
+      dayMs,
+      hours,
+      minutes,
+      months,
+      doms,
+      dows,
+      domRestricted,
+      dowRestricted,
+      timeZone
+    ).filter((fireMs) => fireMs >= forwardEndMs);
+    if (firings.length > 0) {
+      nextAfterSpan = firings[0];
+      break;
+    }
+  }
+
+  const timeline = [...new Set([
+    ...(prevBeforeSince !== null ? [prevBeforeSince] : []),
+    ...spanFirings,
+    ...(nextAfterSpan !== null ? [nextAfterSpan] : []),
+  ])].sort((a, b) => a - b);
+
+  let cycleMs = null;
+  if (timeline.length >= 2) {
+    let maxGap = 0;
+    for (let i = 1; i < timeline.length; i += 1) {
+      maxGap = Math.max(maxGap, timeline[i] - timeline[i - 1]);
+    }
+    cycleMs = maxGap;
   }
 
   return {
     cycleMs,
     windowMs,
     scheduledCount,
-    sufficientCycle: windowMs >= cycleMs && scheduledCount >= 1,
+    sufficientCycle: cycleMs !== null && windowMs >= cycleMs && scheduledCount >= 1,
   };
 }
 
@@ -258,6 +424,11 @@ function normalizeInventory(inventory) {
       cohort: entry.cohort.trim(),
       period: entry.period.trim(),
       retired: Boolean(entry.retired),
+      retiredAt:
+        typeof entry.retiredAt === 'string' && entry.retiredAt.trim()
+          ? entry.retiredAt.trim()
+          : undefined,
+      requireVpsAccepted: entry.requireVpsAccepted !== false,
     };
   });
 }
@@ -583,37 +754,61 @@ export function buildProducerTrafficReport(input) {
     const flags = [];
     const blockers = [];
 
-    if (entry.retired) {
+    const hasValidRetiredAt = (() => {
+      if (!entry.retiredAt) return false;
+      try {
+        toEpochMs(entry.retiredAt, `retiredAt(${entry.producer})`);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+
+    if (entry.retired && hasValidRetiredAt) {
+      if (entry.allowResidualMan === false && manTotal > 0) {
+        blockers.push('MAN_TRAFFIC_NONZERO');
+      }
+      if (windowDays < minContinuousDays) {
+        blockers.push('WINDOW_SHORTER_THAN_MIN_DAYS');
+      }
       return {
         producer: entry.producer,
         cohort: entry.cohort,
         period: entry.period,
         retired: true,
-        ...(entry.retiredAt ? { retiredAt: entry.retiredAt } : {}),
+        retiredAt: entry.retiredAt,
         counts,
         flags,
         signOff: {
-          eligible: true,
+          eligible: blockers.length === 0,
           retired: true,
           blockers,
         },
       };
     }
 
+    if (entry.retired && !hasValidRetiredAt) {
+      blockers.push('RETIRED_MISSING_TIMESTAMP');
+    }
+
     let cronWindow = null;
-    if (entry.period.startsWith('cron:')) {
-      cronWindow = evaluateCronWindow(entry.period.slice('cron:'.length), sinceMs, untilMs, cronTimezone);
-      if (!cronWindow.sufficientCycle || vpsAccepted <= 0) {
+    if (entry.requireVpsAccepted) {
+      if (entry.period.startsWith('cron:')) {
+        cronWindow = evaluateCronWindow(entry.period.slice('cron:'.length), sinceMs, untilMs, cronTimezone);
+        if (!cronWindow.sufficientCycle || vpsAccepted <= 0) {
+          flags.push('NOT_OBSERVED');
+          blockers.push('NOT_OBSERVED');
+        }
+      } else if (vpsAccepted <= 0) {
         flags.push('NOT_OBSERVED');
         blockers.push('NOT_OBSERVED');
       }
-    } else if (vpsAccepted <= 0) {
-      flags.push('NOT_OBSERVED');
-      blockers.push('NOT_OBSERVED');
     }
 
     if (manTotal > 0) blockers.push('MAN_TRAFFIC_NONZERO');
-    if (vpsAccepted <= 0 && !blockers.includes('NOT_OBSERVED')) blockers.push('VPS_ACCEPTED_ZERO');
+    if (entry.requireVpsAccepted && vpsAccepted <= 0 && !blockers.includes('NOT_OBSERVED')) {
+      blockers.push('VPS_ACCEPTED_ZERO');
+    }
     if (windowDays < minContinuousDays) blockers.push('WINDOW_SHORTER_THAN_MIN_DAYS');
 
     return {
