@@ -6,6 +6,8 @@ BASELINE=''
 RECORD_BASELINE=false
 ALLOWED_ORIGINS=''
 ALLOWED_ORIGINS_SET=false
+API_ENV_FILE=''
+API_ENV_FILE_SET=false
 while (($#)); do
   case $1 in
     --host)
@@ -24,6 +26,12 @@ while (($#)); do
       ALLOWED_ORIGINS_SET=true
       shift 2
       ;;
+    --api-env-file)
+      (($# >= 2)) || { echo '--api-env-file requires a value' >&2; exit 2; }
+      API_ENV_FILE=$2
+      API_ENV_FILE_SET=true
+      shift 2
+      ;;
     --record-baseline)
       RECORD_BASELINE=true
       shift
@@ -34,8 +42,6 @@ while (($#)); do
       ;;
   esac
 done
-
-DEFAULT_VPS_ALLOWED_ORIGINS='https://vps.thienuy.edu.vn,https://esp.thienuy.edu.vn'
 
 [[ ${HOST} == vps.thienuy.edu.vn ]] || { echo 'host must be vps.thienuy.edu.vn' >&2; exit 2; }
 [[ ${BASELINE} == /* ]] || { echo '--baseline must be an absolute path' >&2; exit 2; }
@@ -160,12 +166,20 @@ RESOLVED_ORIGINS=$(
   node - \
     "${ALLOWED_ORIGINS_SET}" \
     "${ALLOWED_ORIGINS}" \
+    "${API_ENV_FILE_SET}" \
+    "${API_ENV_FILE}" \
     "${OPS_BROWSER_CORS_ORIGINS:-}" \
-    "${OPS_API_ENV_FILE:-}" \
-    "${DEFAULT_VPS_ALLOWED_ORIGINS}" <<'NODE'
+    "${OPS_API_ENV_FILE:-}" <<'NODE'
 const fs = require('node:fs');
 
-const [cliSet, cliValue, envValue, explicitEnvFile, defaultOrigins] = process.argv.slice(2);
+const [
+  cliOriginsSet,
+  cliOriginsValue,
+  cliEnvFileSet,
+  cliEnvFileValue,
+  envOriginsValue,
+  envFileValue,
+] = process.argv.slice(2);
 
 function readCorsOriginsFromEnvFile(filePath) {
   let content;
@@ -201,14 +215,23 @@ function readCorsOriginsFromEnvFile(filePath) {
 }
 
 let rawOrigins = null;
-if (cliSet === 'true') {
-  rawOrigins = cliValue;
-} else if (envValue.trim()) {
-  rawOrigins = envValue.trim();
-} else if (explicitEnvFile.trim()) {
-  rawOrigins = readCorsOriginsFromEnvFile(explicitEnvFile.trim());
+if (cliOriginsSet === 'true') {
+  rawOrigins = cliOriginsValue;
+} else if (cliEnvFileSet === 'true') {
+  if (!cliEnvFileValue.trim()) {
+    console.error('ops-ingress-smoke: --api-env-file must not be empty');
+    process.exit(2);
+  }
+  rawOrigins = readCorsOriginsFromEnvFile(cliEnvFileValue.trim());
+} else if (envOriginsValue.trim()) {
+  rawOrigins = envOriginsValue.trim();
+} else if (envFileValue.trim()) {
+  rawOrigins = readCorsOriginsFromEnvFile(envFileValue.trim());
 } else {
-  rawOrigins = defaultOrigins;
+  console.error(
+    'ops-ingress-smoke: missing CORS allowlist; pass --allowed-origins, --api-env-file, OPS_BROWSER_CORS_ORIGINS, or OPS_API_ENV_FILE'
+  );
+  process.exit(2);
 }
 
 if (!rawOrigins || !rawOrigins.trim()) {

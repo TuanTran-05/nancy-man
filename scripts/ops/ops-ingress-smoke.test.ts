@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 const temporaryDirectories: string[] = [];
 const smokeScript = resolve('scripts/ops/ops-ingress-smoke.sh');
+const apiEnvExample = resolve('deploy/ops/env/api.env.example');
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'ops-ingress-smoke-'));
@@ -93,13 +94,16 @@ process.stdout.write(String(status));
 }
 
 function run(files: ReturnType<typeof fixture>, extra: string[] = [], env: Record<string, string> = {}) {
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.OPS_BROWSER_CORS_ORIGINS;
+  delete cleanEnv.OPS_API_ENV_FILE;
   return spawnSync(
     'bash',
     [smokeScript, '--host', 'vps.thienuy.edu.vn', '--baseline', files.baseline, ...extra],
     {
       encoding: 'utf8',
       env: {
-        ...process.env,
+        ...cleanEnv,
         PATH: `${files.bin}:${process.env.PATH ?? ''}`,
         OPS_SMOKE_CURL_LOG: files.callLog,
         ...env,
@@ -114,12 +118,14 @@ afterEach(() => {
 });
 
 describe('Ops VPS ingress smoke', () => {
-  it('records a neighboring-route baseline and runs the ingest, CORS allowlist and body-limit matrix', () => {
+  it('records a neighboring-route baseline, requires resolved allowlist, and runs the full allowlist and body-limit matrix', () => {
     const files = fixture();
     const baselineResult = run(files, ['--record-baseline']);
     expect(baselineResult.status, baselineResult.stderr).toBe(0);
+    expect(run(files).status).not.toBe(0);
+
     writeFileSync(files.callLog, '');
-    const result = run(files);
+    const result = run(files, [], { OPS_API_ENV_FILE: apiEnvExample });
     expect(result.status, result.stderr).toBe(0);
     const calls = readFileSync(files.callLog, 'utf8');
     const invocations = calls.trim().split('\n').map((line) => JSON.parse(line) as { key: string; curlrcDisabled: boolean });
@@ -133,8 +139,10 @@ describe('Ops VPS ingress smoke', () => {
       'GET /api/v1/payments/payos/status',
       'GET /api/v1/auth/session',
       'POST /api/v1/ingest/server',
+      'OPTIONS /api/v1/ingest/browser https://man.thienuy.edu.vn',
       'OPTIONS /api/v1/ingest/browser https://vps.thienuy.edu.vn',
       'OPTIONS /api/v1/ingest/browser https://esp.thienuy.edu.vn',
+      'OPTIONS /api/v1/ingest/browser https://thienuy.edu.vn',
       'OPTIONS /api/v1/ingest/browser https://tracuu.thienuy.edu.vn',
       'OPTIONS /api/v1/ingest/browser https://evil.example',
       'POST /api/v1/releases',
@@ -155,11 +163,10 @@ describe('Ops VPS ingress smoke', () => {
     });
   });
 
-  it('resolves allowed origins from api.env, env var, or --allowed-origins and accepts 2xx without ACAO for blocked origins', () => {
+  it('resolves allowed origins from --api-env-file, api.env, env var, or --allowed-origins and accepts 2xx without ACAO for blocked origins', () => {
     const files = fixture();
     expect(run(files, ['--record-baseline']).status).toBe(0);
 
-    const apiEnvExample = resolve('deploy/ops/env/api.env.example');
     writeFileSync(files.callLog, '');
     const fromExample = run(files, [], { OPS_API_ENV_FILE: apiEnvExample, OPS_SMOKE_BLOCKED_STATUS: '204' });
     expect(fromExample.status, fromExample.stderr).toBe(0);
@@ -185,7 +192,17 @@ describe('Ops VPS ingress smoke', () => {
     expect(envFileCalls).not.toContain('OPTIONS /api/v1/ingest/browser https://man.thienuy.edu.vn');
 
     writeFileSync(files.callLog, '');
-    const fromCli = run(files, ['--allowed-origins', 'https://vps.thienuy.edu.vn'], {
+    const fromCliEnvFile = run(files, ['--api-env-file', apiEnvExample], {
+      OPS_API_ENV_FILE: apiEnv,
+      OPS_BROWSER_CORS_ORIGINS: 'https://esp.thienuy.edu.vn',
+    });
+    expect(fromCliEnvFile.status, fromCliEnvFile.stderr).toBe(0);
+    const cliEnvFileCalls = readFileSync(files.callLog, 'utf8');
+    expect(cliEnvFileCalls).toContain('OPTIONS /api/v1/ingest/browser https://man.thienuy.edu.vn');
+    expect(cliEnvFileCalls).toContain('OPTIONS /api/v1/ingest/browser https://thienuy.edu.vn');
+
+    writeFileSync(files.callLog, '');
+    const fromCli = run(files, ['--allowed-origins', 'https://vps.thienuy.edu.vn', '--api-env-file', apiEnvExample], {
       OPS_API_ENV_FILE: apiEnv,
       OPS_BROWSER_CORS_ORIGINS: 'https://esp.thienuy.edu.vn',
     });
@@ -195,21 +212,36 @@ describe('Ops VPS ingress smoke', () => {
     expect(cliCalls).not.toContain('OPTIONS /api/v1/ingest/browser https://esp.thienuy.edu.vn');
   });
 
-  it('fails when any neighboring status changes, ingest falls through to Platform, JSON is wrong, or CORS fails', () => {
+  it('fails when any neighboring status changes, ingest falls through to Platform, JSON is wrong, allowlist is missing, or CORS fails', () => {
     const files = fixture();
     expect(run(files, ['--record-baseline']).status).toBe(0);
-    expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/' }).status).not.toBe(0);
-    expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/payments/payos/status' }).status).not.toBe(0);
-    expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/auth/session' }).status).not.toBe(0);
-    expect(run(files, [], { OPS_SMOKE_PLATFORM_404: '1' }).status).not.toBe(0);
-    expect(run(files, [], { OPS_SMOKE_BAD_SHAPE: '1' }).status).not.toBe(0);
-    expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/ingest/browser' }).status).not.toBe(0);
-    expect(run(files, [], { OPS_SMOKE_ALLOW_TRACUU: '1' }).status).not.toBe(0);
+    expect(run(files).status).not.toBe(0);
+    expect(run(files, [], { OPS_API_ENV_FILE: apiEnvExample, OPS_SMOKE_FAIL_ROUTE: '/' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_API_ENV_FILE: apiEnvExample, OPS_SMOKE_FAIL_ROUTE: '/api/v1/payments/payos/status' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_API_ENV_FILE: apiEnvExample, OPS_SMOKE_FAIL_ROUTE: '/api/v1/auth/session' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_API_ENV_FILE: apiEnvExample, OPS_SMOKE_PLATFORM_404: '1' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_API_ENV_FILE: apiEnvExample, OPS_SMOKE_BAD_SHAPE: '1' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_API_ENV_FILE: apiEnvExample, OPS_SMOKE_FAIL_ROUTE: '/api/v1/ingest/browser' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_API_ENV_FILE: apiEnvExample, OPS_SMOKE_ALLOW_TRACUU: '1' }).status).not.toBe(0);
+    expect(
+      run(files, [], {
+        OPS_API_ENV_FILE: apiEnvExample,
+        OPS_SMOKE_CORS_ALLOWLIST: 'https://vps.thienuy.edu.vn,https://esp.thienuy.edu.vn,https://thienuy.edu.vn',
+      }).status
+    ).not.toBe(0);
+    expect(
+      run(files, [], {
+        OPS_API_ENV_FILE: apiEnvExample,
+        OPS_SMOKE_CORS_ALLOWLIST: 'https://man.thienuy.edu.vn,https://vps.thienuy.edu.vn,https://esp.thienuy.edu.vn',
+      }).status
+    ).not.toBe(0);
     expect(run(files, ['--allowed-origins', 'https://tracuu.thienuy.edu.vn']).status).not.toBe(0);
     expect(run(files, ['--allowed-origins', '']).status).not.toBe(0);
+    expect(run(files, ['--api-env-file', ''], { OPS_API_ENV_FILE: apiEnvExample }).status).not.toBe(0);
+    expect(run(files, ['--api-env-file', join(files.root, 'missing.env')]).status).not.toBe(0);
     expect(run(files, [], { OPS_API_ENV_FILE: join(files.root, 'missing.env') }).status).not.toBe(0);
-    expect(run(files, [], { OPS_SMOKE_BLOCKED_STATUS: '403', OPS_SMOKE_BLOCKED_ACAO: '1' }).status).not.toBe(0);
-    expect(run(files, [], { OPS_SMOKE_BLOCKED_STATUS: '204', OPS_SMOKE_BLOCKED_ACAO: '1' }).status).not.toBe(0);
-    expect(run(files, [], { OPS_SMOKE_BLOCKED_STATUS: '404' }).status).not.toBe(0);
-  }, 20_000);
+    expect(run(files, [], { OPS_API_ENV_FILE: apiEnvExample, OPS_SMOKE_BLOCKED_STATUS: '403', OPS_SMOKE_BLOCKED_ACAO: '1' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_API_ENV_FILE: apiEnvExample, OPS_SMOKE_BLOCKED_STATUS: '204', OPS_SMOKE_BLOCKED_ACAO: '1' }).status).not.toBe(0);
+    expect(run(files, [], { OPS_API_ENV_FILE: apiEnvExample, OPS_SMOKE_BLOCKED_STATUS: '404' }).status).not.toBe(0);
+  }, 25_000);
 });

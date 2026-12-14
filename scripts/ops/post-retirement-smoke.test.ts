@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 const temporaryDirectories: string[] = [];
 const smokeScript = resolve('scripts/ops/post-retirement-smoke.sh');
 const ingressSmokeScript = resolve('scripts/ops/ops-ingress-smoke.sh');
+const apiEnvExample = resolve('deploy/ops/env/api.env.example');
 
 const DEFAULT_NGINX_T = `# configuration file /etc/nginx/nginx.conf:
 events {}
@@ -181,7 +182,16 @@ else if (parsed.pathname === '/api/v1/ingest/server') {
   body = '{"accepted":false,"code":"INVALID_SIGNATURE"}';
   responseHeaders = 'HTTP/1.1 401 Unauthorized\\r\\nContent-Type: application/json\\r\\n';
 } else if (parsed.pathname === '/api/v1/ingest/browser') {
-  if (origin === 'https://vps.thienuy.edu.vn' || origin === 'https://esp.thienuy.edu.vn') {
+  const allowlist = new Set(
+    (
+      process.env.OPS_SMOKE_CORS_ALLOWLIST ||
+      'https://man.thienuy.edu.vn,https://vps.thienuy.edu.vn,https://esp.thienuy.edu.vn,https://thienuy.edu.vn'
+    )
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+  );
+  if (origin && allowlist.has(origin)) {
     responseHeaders += 'Access-Control-Allow-Origin: ' + origin + '\\r\\n';
   } else {
     status = 403;
@@ -399,14 +409,18 @@ function run(
   env: Record<string, string> = {},
   scriptPath = smokeScript
 ) {
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.OPS_BROWSER_CORS_ORIGINS;
+  delete cleanEnv.OPS_API_ENV_FILE;
   return spawnSync('bash', [scriptPath, '--baseline', files.baseline, ...args], {
     encoding: 'utf8',
     env: {
-      ...process.env,
+      ...cleanEnv,
       PATH: `${files.bin}:${process.env.PATH ?? ''}`,
       OPS_SMOKE_CURL_LOG: files.curlLog,
       OPS_SMOKE_DIG_LOG: files.digLog,
       OPS_SMOKE_NGINX_T_FILE: files.nginxConfigFile,
+      OPS_API_ENV_FILE: apiEnvExample,
       ...env
     },
     timeout: 20_000
@@ -786,7 +800,7 @@ describe('Ops post-retirement smoke (OM-55)', () => {
     expect(invalidCycle.stderr).toContain('invalid notifier cycle_ms');
   }, 30_000);
 
-  it('invokes sibling ops-ingress-smoke.sh with default production baseline path when --baseline is omitted', () => {
+  it('invokes sibling ops-ingress-smoke.sh with default production baseline and authoritative api.env when omitted, and forwards explicit allowlist overrides', () => {
     const files = fixture();
     const copyDir = join(files.root, 'ops-scripts');
     mkdirSync(copyDir, { recursive: true });
@@ -798,21 +812,109 @@ describe('Ops post-retirement smoke (OM-55)', () => {
       `#!/usr/bin/env bash\nprintf '%s\\n' "$*" > "${ingressLog}"\n`
     );
 
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.OPS_BROWSER_CORS_ORIGINS;
+    delete cleanEnv.OPS_API_ENV_FILE;
+    const baseEnv = {
+      ...cleanEnv,
+      PATH: `${files.bin}:${process.env.PATH ?? ''}`,
+      OPS_SMOKE_CURL_LOG: files.curlLog,
+      OPS_SMOKE_DIG_LOG: files.digLog,
+      OPS_SMOKE_NGINX_T_FILE: files.nginxConfigFile
+    };
+
     const result = spawnSync('bash', [copiedSmoke, '--phase', 'vhost-off', '--expect-freeze', 'off'], {
       encoding: 'utf8',
-      env: {
-        ...process.env,
-        PATH: `${files.bin}:${process.env.PATH ?? ''}`,
-        OPS_SMOKE_CURL_LOG: files.curlLog,
-        OPS_SMOKE_DIG_LOG: files.digLog,
-        OPS_SMOKE_NGINX_T_FILE: files.nginxConfigFile
-      },
+      env: baseEnv,
       timeout: 20_000
     });
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(ingressLog, 'utf8').trim()).toBe(
-      '--host vps.thienuy.edu.vn --baseline /var/lib/edutrack-ops/smoke/ingress-baseline.json'
+      '--host vps.thienuy.edu.vn --baseline /var/lib/edutrack-ops/smoke/ingress-baseline.json --api-env-file /etc/edutrack-ops/api.env'
+    );
+
+    const envOverride = spawnSync('bash', [copiedSmoke, '--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, OPS_API_ENV_FILE: apiEnvExample },
+      timeout: 20_000
+    });
+    expect(envOverride.status, envOverride.stderr).toBe(0);
+    expect(readFileSync(ingressLog, 'utf8').trim()).toBe(
+      `--host vps.thienuy.edu.vn --baseline /var/lib/edutrack-ops/smoke/ingress-baseline.json --api-env-file ${apiEnvExample}`
+    );
+
+    const cliOverride = spawnSync(
+      'bash',
+      [
+        copiedSmoke,
+        '--phase',
+        'vhost-off',
+        '--expect-freeze',
+        'off',
+        '--allowed-origins',
+        'https://vps.thienuy.edu.vn,https://thienuy.edu.vn'
+      ],
+      {
+        encoding: 'utf8',
+        env: { ...baseEnv, OPS_API_ENV_FILE: apiEnvExample },
+        timeout: 20_000
+      }
+    );
+    expect(cliOverride.status, cliOverride.stderr).toBe(0);
+    expect(readFileSync(ingressLog, 'utf8').trim()).toBe(
+      '--host vps.thienuy.edu.vn --baseline /var/lib/edutrack-ops/smoke/ingress-baseline.json --allowed-origins https://vps.thienuy.edu.vn,https://thienuy.edu.vn'
     );
     expect(ingressSmokeScript).toBeTruthy();
   });
+
+  it('probes full Ops CORS allowlist from api.env.example and fails if man or thienuy CORS breaks or allowlist is missing', () => {
+    const files = fixture();
+    const okResult = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off']);
+    expect(okResult.status, okResult.stderr).toBe(0);
+
+    const calls = readFileSync(files.curlLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { method: string; pathname: string; origin: string });
+    for (const allowedOrigin of [
+      'https://man.thienuy.edu.vn',
+      'https://vps.thienuy.edu.vn',
+      'https://esp.thienuy.edu.vn',
+      'https://thienuy.edu.vn'
+    ]) {
+      expect(
+        calls.some(
+          (call) =>
+            call.method === 'OPTIONS' &&
+            call.pathname === '/api/v1/ingest/browser' &&
+            call.origin === allowedOrigin
+        )
+      ).toBe(true);
+    }
+
+    const brokenMan = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_CORS_ALLOWLIST: 'https://vps.thienuy.edu.vn,https://esp.thienuy.edu.vn,https://thienuy.edu.vn'
+    });
+    expect(brokenMan.status).not.toBe(0);
+
+    const brokenThienuy = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_CORS_ALLOWLIST: 'https://man.thienuy.edu.vn,https://vps.thienuy.edu.vn,https://esp.thienuy.edu.vn'
+    });
+    expect(brokenThienuy.status).not.toBe(0);
+
+    const missingEnv = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_API_ENV_FILE: join(files.root, 'missing.env')
+    });
+    expect(missingEnv.status).not.toBe(0);
+
+    const emptyCli = run(files, [
+      '--phase',
+      'vhost-off',
+      '--expect-freeze',
+      'off',
+      '--allowed-origins',
+      ''
+    ]);
+    expect(emptyCli.status).not.toBe(0);
+  }, 30_000);
 });
