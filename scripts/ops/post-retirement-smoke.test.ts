@@ -356,6 +356,26 @@ if (args[0] === 'status' && args.length === 1) {
   process.stdout.write('overview observed ' + observed + '\\n');
   process.stdout.write('monitor collector: healthy\\n');
   process.stdout.write('monitor host_services: healthy\\n');
+  if (process.env.OPS_SMOKE_NOTIFIER_DISPATCH !== 'omit') {
+    const dispatched = process.env.OPS_SMOKE_NOTIFIER_DISPATCH || new Date().toISOString();
+    const cycleMs = process.env.OPS_SMOKE_NOTIFIER_CYCLE_MS || '1000';
+    const checked = process.env.OPS_SMOKE_NOTIFIER_CHECKED || new Date().toISOString();
+    const owner = process.env.OPS_SMOKE_NOTIFIER_OWNER || 'ops_notifier';
+    const sender = process.env.OPS_SMOKE_NOTIFIER_SENDER || 'on';
+    process.stdout.write(
+      'notifier dispatch ' +
+        dispatched +
+        ' cycle_ms ' +
+        cycleMs +
+        ' checked ' +
+        checked +
+        ' owner ' +
+        owner +
+        ' sender ' +
+        sender +
+        '\\n'
+    );
+  }
   process.stdout.write('recent issues: 0\\n');
   if (process.env.OPS_SMOKE_STATUS_DEGRADED) {
     process.stdout.write('degraded: ' + process.env.OPS_SMOKE_STATUS_DEGRADED + '\\n');
@@ -673,6 +693,73 @@ describe('Ops post-retirement smoke (OM-55)', () => {
     });
     expect(hookRes.status).not.toBe(0);
     expect(hookRes.stderr).toContain('/ops-hooks/zalo-bot returned 200');
+  }, 30_000);
+
+  it('checks notifier dispatch freshness from edutrack-ops status (fresh passes; missing, disabled, unexpected owner, or stale fails)', () => {
+    const files = fixture();
+    const baseMs = Date.now();
+    const checkedIso = new Date(baseMs).toISOString();
+
+    const jitterFresh = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_NOTIFIER_DISPATCH: new Date(baseMs - 1_200).toISOString(),
+      OPS_SMOKE_NOTIFIER_CYCLE_MS: '1000',
+      OPS_SMOKE_NOTIFIER_CHECKED: checkedIso
+    });
+    expect(jitterFresh.status, jitterFresh.stderr).toBe(0);
+
+    const omitted = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_NOTIFIER_DISPATCH: 'omit'
+    });
+    expect(omitted.status).not.toBe(0);
+    expect(omitted.stderr).toContain('missing notifier dispatch');
+
+    const missingDispatch = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_NOTIFIER_DISPATCH: 'none'
+    });
+    expect(missingDispatch.status).not.toBe(0);
+    expect(missingDispatch.stderr).toContain('notifier dispatch missing');
+
+    const staleWithinMinutes = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_NOTIFIER_DISPATCH: new Date(baseMs - 2_500).toISOString(),
+      OPS_SMOKE_NOTIFIER_CYCLE_MS: '1000',
+      OPS_SMOKE_NOTIFIER_CHECKED: checkedIso
+    });
+    expect(staleWithinMinutes.status).not.toBe(0);
+    expect(staleWithinMinutes.stderr).toContain('notifier dispatch stale');
+
+    const staleAncient = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_NOTIFIER_DISPATCH: '2020-01-01T00:00:00.000Z',
+      OPS_SMOKE_NOTIFIER_CYCLE_MS: '1000',
+      OPS_SMOKE_NOTIFIER_CHECKED: checkedIso
+    });
+    expect(staleAncient.status).not.toBe(0);
+    expect(staleAncient.stderr).toContain('notifier dispatch stale');
+
+    const futureDispatch = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_NOTIFIER_DISPATCH: new Date(baseMs + 120_000).toISOString(),
+      OPS_SMOKE_NOTIFIER_CYCLE_MS: '1000',
+      OPS_SMOKE_NOTIFIER_CHECKED: checkedIso
+    });
+    expect(futureDispatch.status).not.toBe(0);
+    expect(futureDispatch.stderr).toContain('notifier dispatch stale');
+
+    const senderOff = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_NOTIFIER_SENDER: 'off'
+    });
+    expect(senderOff.status).not.toBe(0);
+    expect(senderOff.stderr).toContain('alert sender is disabled');
+
+    const wrongOwner = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_NOTIFIER_OWNER: 'legacy'
+    });
+    expect(wrongOwner.status).not.toBe(0);
+    expect(wrongOwner.stderr).toContain('unexpected notifier owner');
+
+    const invalidCycle = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_NOTIFIER_CYCLE_MS: '0'
+    });
+    expect(invalidCycle.status).not.toBe(0);
+    expect(invalidCycle.stderr).toContain('invalid notifier cycle_ms');
   }, 30_000);
 
   it('invokes sibling ops-ingress-smoke.sh with default production baseline path when --baseline is omitted', () => {

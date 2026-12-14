@@ -138,6 +138,101 @@ describe('readOpsStatus', () => {
     expect(sql).toMatch(/LIMIT 10/u);
     expect(sql).not.toMatch(/message|stack|context|metadata/iu);
   });
+
+  it('projects notifier dispatch freshness from alert_sender_lease and configured poll interval', async () => {
+    const dispatchedAt = '2026-11-20T02:59:59.500Z';
+    const checkedAt = NOW;
+    const database = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('alert_sender_lease')) {
+          return {
+            rows: [
+              {
+                checked_at: new Date(checkedAt),
+                sender_enabled: true,
+                owner: 'ops_notifier',
+                last_dispatched_at: new Date(dispatchedAt)
+              }
+            ]
+          } as never;
+        }
+        return { rows: [] } as never;
+      }),
+      transaction: vi.fn()
+    } as unknown as Parameters<typeof readOpsStatus>[0]['database'];
+    const c = io();
+    const code = await runStatusCommand([], c.io, {
+      build: async () => ({
+        database,
+        monitorHmac: 'monitor-hmac-fixture',
+        monitorOrigin: 'http://127.0.0.1:3101',
+        fetchImpl: fakeFetch(() => json(overviewBody)),
+        environment: { OPS_NOTIFIER_POLL_MS: '1500' },
+        close: vi.fn(async () => undefined)
+      }),
+      deadlineMs: 5_000
+    });
+    expect(code).toBe(0);
+    expect(c.text()).toContain(
+      `notifier dispatch ${dispatchedAt} cycle_ms 1500 checked ${checkedAt} owner ops_notifier sender on`
+    );
+  });
+
+  it('sanitizes unsafe lease owner strings and reports missing dispatch without leaking secrets', async () => {
+    const database = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('alert_sender_lease')) {
+          return {
+            rows: [
+              {
+                checked_at: new Date(NOW),
+                sender_enabled: false,
+                owner: DB_URL,
+                last_dispatched_at: new Date(NOW)
+              }
+            ]
+          } as never;
+        }
+        return { rows: [] } as never;
+      }),
+      transaction: vi.fn()
+    } as unknown as Parameters<typeof readOpsStatus>[0]['database'];
+    const c = io();
+    const code = await runStatusCommand([], c.io, {
+      build: async () => ({
+        database,
+        monitorHmac: 'monitor-hmac-fixture',
+        monitorOrigin: 'http://127.0.0.1:3101',
+        fetchImpl: fakeFetch(() => json(overviewBody)),
+        environment: {},
+        close: vi.fn(async () => undefined)
+      }),
+      deadlineMs: 5_000
+    });
+    expect(code).toBe(0);
+    expect(c.text()).toContain(
+      `notifier dispatch none cycle_ms 1000 checked ${NOW} owner unknown sender off`
+    );
+    expect(c.text()).not.toContain(SECRET);
+  });
+
+  it('exits 2 with degraded notifier_config_invalid when OPS_NOTIFIER_POLL_MS is out of bounds', async () => {
+    const c = io();
+    const code = await runStatusCommand([], c.io, {
+      build: async () => ({
+        database: fakeDatabase([]),
+        monitorHmac: 'monitor-hmac-fixture',
+        monitorOrigin: 'http://127.0.0.1:3101',
+        fetchImpl: fakeFetch(() => json(overviewBody)),
+        environment: { OPS_NOTIFIER_POLL_MS: '999999' },
+        close: vi.fn(async () => undefined)
+      }),
+      deadlineMs: 5_000
+    });
+    expect(code).toBe(2);
+    expect(c.text()).toContain('degraded: notifier_config_invalid');
+    expect(c.text()).not.toContain('999999');
+  });
 });
 
 describe('edutrack-ops status', () => {

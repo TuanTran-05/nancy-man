@@ -443,6 +443,60 @@ if (ageMs > maxAgeMs || ageMs < -60_000) {
   console.error(`post-retirement-smoke: edutrack-ops status overview timestamp stale (${Math.round(ageMs / 1000)}s)`);
   process.exit(1);
 }
+const notifierLine = lines.find((line) => line.startsWith('notifier dispatch '));
+if (!notifierLine) {
+  console.error('post-retirement-smoke: edutrack-ops status missing notifier dispatch line');
+  process.exit(1);
+}
+const notifierMatch =
+  /^notifier dispatch (\S+) cycle_ms (\S+) checked (\S+) owner (\S+) sender (\S+)$/.exec(notifierLine);
+if (!notifierMatch) {
+  console.error('post-retirement-smoke: edutrack-ops status notifier dispatch line malformed');
+  process.exit(1);
+}
+const [, dispatchRaw, cycleRaw, checkedRaw, owner, sender] = notifierMatch;
+if (sender === 'off') {
+  console.error('post-retirement-smoke: edutrack-ops status alert sender is disabled');
+  process.exit(1);
+}
+if (owner !== 'ops_notifier') {
+  console.error(`post-retirement-smoke: edutrack-ops status unexpected notifier owner (${owner})`);
+  process.exit(1);
+}
+if (!/^[1-9][0-9]*$/.test(cycleRaw)) {
+  console.error(`post-retirement-smoke: edutrack-ops status invalid notifier cycle_ms (${cycleRaw})`);
+  process.exit(1);
+}
+const cycleMs = Number(cycleRaw);
+if (dispatchRaw === 'none') {
+  console.error('post-retirement-smoke: edutrack-ops status notifier dispatch missing');
+  process.exit(1);
+}
+const dispatchedAt = Date.parse(dispatchRaw);
+if (!Number.isFinite(dispatchedAt)) {
+  console.error('post-retirement-smoke: edutrack-ops status notifier dispatch timestamp invalid');
+  process.exit(1);
+}
+const checkedAt = Date.parse(checkedRaw);
+if (!Number.isFinite(checkedAt)) {
+  console.error('post-retirement-smoke: edutrack-ops status notifier checked timestamp invalid');
+  process.exit(1);
+}
+const checkedAgeMs = Date.now() - checkedAt;
+if (checkedAgeMs > maxAgeMs || checkedAgeMs < -60_000) {
+  console.error(`post-retirement-smoke: edutrack-ops status notifier checked timestamp stale (${Math.round(checkedAgeMs / 1000)}s)`);
+  process.exit(1);
+}
+// Notifier waits OPS_NOTIFIER_POLL_MS *after* dispatchPending completes, so one full pass spans
+// poll_ms + DB loop work; allow 2 * poll_ms (min poll_ms + 1000ms) for poll sleep jitter.
+const allowedDispatchAgeMs = Math.max(cycleMs * 2, cycleMs + 1000);
+const dispatchAgeMs = checkedAt - dispatchedAt;
+if (dispatchAgeMs > allowedDispatchAgeMs || dispatchAgeMs < -60_000) {
+  console.error(
+    `post-retirement-smoke: edutrack-ops status notifier dispatch stale (${dispatchAgeMs}ms > ${allowedDispatchAgeMs}ms)`
+  );
+  process.exit(1);
+}
 NODE
 
 actual_freeze=$(edutrack-ops freeze status --live) || fail 'edutrack-ops freeze status --live failed'

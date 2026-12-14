@@ -256,6 +256,7 @@ export async function buildDefaultStatusRuntime(): Promise<StatusRuntime> {
     database,
     monitorHmac,
     monitorOrigin: process.env.OPS_MONITOR_ORIGIN?.trim() || 'http://127.0.0.1:3101',
+    environment: process.env,
     close: () => pool.end()
   };
 }
