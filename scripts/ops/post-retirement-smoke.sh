@@ -6,6 +6,11 @@ EXPECT_FREEZE=''
 BASELINE='/var/lib/edutrack-ops/smoke/ingress-baseline.json'
 VPS_IP=''
 MAX_OVERVIEW_AGE=300
+ALLOWED_ORIGINS=''
+ALLOWED_ORIGINS_SET=false
+API_ENV_FILE=''
+API_ENV_FILE_SET=false
+DEFAULT_API_ENV_FILE='/etc/edutrack-ops/api.env'
 
 while (($#)); do
   case $1 in
@@ -32,6 +37,18 @@ while (($#)); do
     --max-overview-age)
       (($# >= 2)) || { echo '--max-overview-age requires a value' >&2; exit 2; }
       MAX_OVERVIEW_AGE=$2
+      shift 2
+      ;;
+    --allowed-origins)
+      (($# >= 2)) || { echo '--allowed-origins requires a value' >&2; exit 2; }
+      ALLOWED_ORIGINS=$2
+      ALLOWED_ORIGINS_SET=true
+      shift 2
+      ;;
+    --api-env-file)
+      (($# >= 2)) || { echo '--api-env-file requires a value' >&2; exit 2; }
+      API_ENV_FILE=$2
+      API_ENV_FILE_SET=true
       shift 2
       ;;
     *)
@@ -386,7 +403,21 @@ probe_totp POST /ops-auth/v1/totp/rotate \
   --data-binary '{"code":"000000"}'
 
 # 6. Sibling OM-52 VPS ingress smoke + webhook route check
-"${INGRESS_SMOKE}" --host vps.thienuy.edu.vn --baseline "${BASELINE}"
+INGRESS_SMOKE_ARGS=(--host vps.thienuy.edu.vn --baseline "${BASELINE}")
+trimmed_cors_env=${OPS_BROWSER_CORS_ORIGINS:-}
+trimmed_api_env=${OPS_API_ENV_FILE:-}
+if [[ ${ALLOWED_ORIGINS_SET} == true ]]; then
+  INGRESS_SMOKE_ARGS+=(--allowed-origins "${ALLOWED_ORIGINS}")
+elif [[ ${API_ENV_FILE_SET} == true ]]; then
+  INGRESS_SMOKE_ARGS+=(--api-env-file "${API_ENV_FILE}")
+elif [[ -n ${trimmed_cors_env//[[:space:]]/} ]]; then
+  INGRESS_SMOKE_ARGS+=(--allowed-origins "${OPS_BROWSER_CORS_ORIGINS}")
+elif [[ -n ${trimmed_api_env//[[:space:]]/} ]]; then
+  INGRESS_SMOKE_ARGS+=(--api-env-file "${OPS_API_ENV_FILE}")
+else
+  INGRESS_SMOKE_ARGS+=(--api-env-file "${DEFAULT_API_ENV_FILE}")
+fi
+"${INGRESS_SMOKE}" "${INGRESS_SMOKE_ARGS[@]}"
 
 request POST /ops-hooks/zalo-bot \
   --header 'Content-Type: application/json' --data-binary '{}'

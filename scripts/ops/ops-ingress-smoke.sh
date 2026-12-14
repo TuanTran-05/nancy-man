@@ -4,6 +4,10 @@ set -Eeuo pipefail
 HOST=''
 BASELINE=''
 RECORD_BASELINE=false
+ALLOWED_ORIGINS=''
+ALLOWED_ORIGINS_SET=false
+API_ENV_FILE=''
+API_ENV_FILE_SET=false
 while (($#)); do
   case $1 in
     --host)
@@ -14,6 +18,18 @@ while (($#)); do
     --baseline)
       (($# >= 2)) || { echo '--baseline requires a value' >&2; exit 2; }
       BASELINE=$2
+      shift 2
+      ;;
+    --allowed-origins)
+      (($# >= 2)) || { echo '--allowed-origins requires a value' >&2; exit 2; }
+      ALLOWED_ORIGINS=$2
+      ALLOWED_ORIGINS_SET=true
+      shift 2
+      ;;
+    --api-env-file)
+      (($# >= 2)) || { echo '--api-env-file requires a value' >&2; exit 2; }
+      API_ENV_FILE=$2
+      API_ENV_FILE_SET=true
       shift 2
       ;;
     --record-baseline)
@@ -146,15 +162,129 @@ NODE
 
 # Staff and result portals share https://vps.thienuy.edu.vn; https://tracuu.thienuy.edu.vn was
 # retired on 2026-12-14 11:37 (SEC-02b-ops, user decisions D1/D1b) and must not receive ACAO.
-for origin in \
-  https://vps.thienuy.edu.vn \
-  https://esp.thienuy.edu.vn \
-  https://vps.thienuy.edu.vn; do
+RESOLVED_ORIGINS=$(
+  node - \
+    "${ALLOWED_ORIGINS_SET}" \
+    "${ALLOWED_ORIGINS}" \
+    "${API_ENV_FILE_SET}" \
+    "${API_ENV_FILE}" \
+    "${OPS_BROWSER_CORS_ORIGINS:-}" \
+    "${OPS_API_ENV_FILE:-}" <<'NODE'
+const fs = require('node:fs');
+
+const [
+  cliOriginsSet,
+  cliOriginsValue,
+  cliEnvFileSet,
+  cliEnvFileValue,
+  envOriginsValue,
+  envFileValue,
+] = process.argv.slice(2);
+
+function readCorsOriginsFromEnvFile(filePath) {
+  let content;
+  try {
+    content = fs.readFileSync(filePath, 'utf8');
+  } catch (error) {
+    console.error(`ops-ingress-smoke: unable to read ${filePath}: ${error.message}`);
+    process.exit(2);
+  }
+  let found = null;
+  for (const rawLine of content.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = line.match(/^(?:export\s+)?OPS_BROWSER_CORS_ORIGINS\s*=\s*(.*)$/u);
+    if (!match) continue;
+    let value = match[1].trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1);
+    } else {
+      const commentIndex = value.search(/\s+#/u);
+      if (commentIndex >= 0) value = value.slice(0, commentIndex).trim();
+    }
+    found = value;
+  }
+  if (!found || !found.trim()) {
+    console.error(`ops-ingress-smoke: OPS_BROWSER_CORS_ORIGINS missing in ${filePath}`);
+    process.exit(2);
+  }
+  return found.trim();
+}
+
+let rawOrigins = null;
+if (cliOriginsSet === 'true') {
+  rawOrigins = cliOriginsValue;
+} else if (cliEnvFileSet === 'true') {
+  if (!cliEnvFileValue.trim()) {
+    console.error('ops-ingress-smoke: --api-env-file must not be empty');
+    process.exit(2);
+  }
+  rawOrigins = readCorsOriginsFromEnvFile(cliEnvFileValue.trim());
+} else if (envOriginsValue.trim()) {
+  rawOrigins = envOriginsValue.trim();
+} else if (envFileValue.trim()) {
+  rawOrigins = readCorsOriginsFromEnvFile(envFileValue.trim());
+} else {
+  console.error(
+    'ops-ingress-smoke: missing CORS allowlist; pass --allowed-origins, --api-env-file, OPS_BROWSER_CORS_ORIGINS, or OPS_API_ENV_FILE'
+  );
+  process.exit(2);
+}
+
+if (!rawOrigins || !rawOrigins.trim()) {
+  console.error('ops-ingress-smoke: unable to resolve OPS_BROWSER_CORS_ORIGINS');
+  process.exit(2);
+}
+
+const origins = rawOrigins.split(',').map((origin) => origin.trim());
+if (origins.length === 0 || origins.some((origin) => !origin)) {
+  console.error('ops-ingress-smoke: OPS_BROWSER_CORS_ORIGINS must contain one or more origins');
+  process.exit(2);
+}
+
+const retiredOrigins = new Set(['https://tracuu.thienuy.edu.vn']);
+const uniqueOrigins = new Set();
+for (const origin of origins) {
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    console.error(`ops-ingress-smoke: invalid CORS origin ${origin}`);
+    process.exit(2);
+  }
+  if (parsed.protocol !== 'https:' || parsed.origin !== origin || uniqueOrigins.has(origin)) {
+    console.error(`ops-ingress-smoke: CORS origins must be unique HTTPS origins (${origin})`);
+    process.exit(2);
+  }
+  if (retiredOrigins.has(origin)) {
+    console.error(`ops-ingress-smoke: retired origin ${origin} must not be in OPS_BROWSER_CORS_ORIGINS`);
+    process.exit(2);
+  }
+  uniqueOrigins.add(origin);
+}
+
+for (const origin of uniqueOrigins) {
+  console.log(origin);
+}
+NODE
+) || fail 'failed to resolve allowed browser CORS origins'
+
+ALLOWED_ORIGINS_LIST=()
+while IFS= read -r origin; do
+  [[ -n ${origin} ]] && ALLOWED_ORIGINS_LIST+=("${origin}")
+done <<< "${RESOLVED_ORIGINS}"
+
+((${#ALLOWED_ORIGINS_LIST[@]} > 0)) || fail 'no allowed browser CORS origins resolved'
+
+for origin in "${ALLOWED_ORIGINS_LIST[@]}"; do
   request OPTIONS /api/v1/ingest/browser \
     --header "Origin: ${origin}" \
     --header 'Access-Control-Request-Method: POST' \
     --header 'Access-Control-Request-Headers: content-type,x-ops-key-id,x-ops-timestamp,x-ops-nonce,x-ops-signature'
-  status_is_2xx "${LAST_STATUS}" || fail "browser preflight failed for ${origin}"
+  status_is_2xx "${LAST_STATUS}" || fail "browser preflight failed for ${origin} (status ${LAST_STATUS})"
   allowed_origin=$(awk 'tolower($1) == "access-control-allow-origin:" { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/[[:space:]\r]/, ""); print }' "${HEADERS_FILE}")
   [[ ${allowed_origin} == "${origin}" ]] || fail "browser preflight ACAO mismatch for ${origin}"
 done
