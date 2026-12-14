@@ -455,8 +455,12 @@ if (!notifierMatch) {
   process.exit(1);
 }
 const [, dispatchRaw, cycleRaw, checkedRaw, owner, sender] = notifierMatch;
-if (sender === 'off') {
-  console.error('post-retirement-smoke: edutrack-ops status alert sender is disabled');
+if (sender !== 'on') {
+  console.error(
+    sender === 'off'
+      ? 'post-retirement-smoke: edutrack-ops status alert sender is disabled'
+      : `post-retirement-smoke: edutrack-ops status alert sender is not enabled (${sender})`
+  );
   process.exit(1);
 }
 if (owner !== 'ops_notifier') {

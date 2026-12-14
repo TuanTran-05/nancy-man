@@ -749,6 +749,26 @@ describe('Ops post-retirement smoke (OM-55)', () => {
     expect(senderOff.status).not.toBe(0);
     expect(senderOff.stderr).toContain('alert sender is disabled');
 
+    const senderUnknown = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_NOTIFIER_DISPATCH: checkedIso,
+      OPS_SMOKE_NOTIFIER_CYCLE_MS: '1000',
+      OPS_SMOKE_NOTIFIER_CHECKED: checkedIso,
+      OPS_SMOKE_NOTIFIER_OWNER: 'ops_notifier',
+      OPS_SMOKE_NOTIFIER_SENDER: 'unknown'
+    });
+    expect(senderUnknown.status).not.toBe(0);
+    expect(senderUnknown.stderr).toContain('alert sender is not enabled (unknown)');
+
+    const senderOther = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
+      OPS_SMOKE_NOTIFIER_DISPATCH: checkedIso,
+      OPS_SMOKE_NOTIFIER_CYCLE_MS: '1000',
+      OPS_SMOKE_NOTIFIER_CHECKED: checkedIso,
+      OPS_SMOKE_NOTIFIER_OWNER: 'ops_notifier',
+      OPS_SMOKE_NOTIFIER_SENDER: 'degraded'
+    });
+    expect(senderOther.status).not.toBe(0);
+    expect(senderOther.stderr).toContain('alert sender is not enabled (degraded)');
+
     const wrongOwner = run(files, ['--phase', 'vhost-off', '--expect-freeze', 'off'], {
       OPS_SMOKE_NOTIFIER_OWNER: 'legacy'
     });
