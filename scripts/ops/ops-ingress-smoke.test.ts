@@ -54,8 +54,13 @@ if (parsed.pathname === '/api/v1/ingest/server') {
   body = process.env.OPS_SMOKE_PLATFORM_404 === '1' ? '<!doctype html>' : '{"accepted":false,"code":"INVALID_SIGNATURE"}';
   responseHeaders = 'HTTP/1.1 ' + status + ' Test\\r\\nContent-Type: application/json\\r\\n';
 }
-if (parsed.pathname === '/api/v1/ingest/browser' && origin && origin !== 'https://evil.example') {
-  responseHeaders += 'Access-Control-Allow-Origin: ' + origin + '\\r\\n';
+if (parsed.pathname === '/api/v1/ingest/browser') {
+  const allowedByServer = origin === 'https://vps.thienuy.edu.vn' || origin === 'https://esp.thienuy.edu.vn' || (origin === 'https://tracuu.thienuy.edu.vn' && process.env.OPS_SMOKE_ALLOW_TRACUU === '1');
+  if (allowedByServer) {
+    responseHeaders += 'Access-Control-Allow-Origin: ' + origin + '\\r\\n';
+  } else {
+    status = 403;
+  }
 }
 if (parsed.pathname === '/api/v1/releases') {
   status = dataFile && fs.statSync(dataFile).size > 25 * 1024 * 1024 ? 413 : 201;
@@ -115,10 +120,13 @@ describe('Ops VPS ingress smoke', () => {
       'OPTIONS /api/v1/ingest/browser https://vps.thienuy.edu.vn',
       'OPTIONS /api/v1/ingest/browser https://esp.thienuy.edu.vn',
       'OPTIONS /api/v1/ingest/browser https://tracuu.thienuy.edu.vn',
-      'OPTIONS /api/v1/ingest/browser https://vps.thienuy.edu.vn',
       'OPTIONS /api/v1/ingest/browser https://evil.example',
       'POST /api/v1/releases',
     ]) expect(calls).toContain(expected);
+    const vpsPreflights = invocations.filter(
+      (invocation) => invocation.key === 'OPTIONS /api/v1/ingest/browser https://vps.thienuy.edu.vn'
+    );
+    expect(vpsPreflights.length).toBeGreaterThanOrEqual(1);
     expect(JSON.parse(readFileSync(files.baseline, 'utf8'))).toMatchObject({
       schemaVersion: 2,
       host: 'vps.thienuy.edu.vn',
@@ -140,5 +148,6 @@ describe('Ops VPS ingress smoke', () => {
     expect(run(files, [], { OPS_SMOKE_PLATFORM_404: '1' }).status).not.toBe(0);
     expect(run(files, [], { OPS_SMOKE_BAD_SHAPE: '1' }).status).not.toBe(0);
     expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/ingest/browser' }).status).not.toBe(0);
-  });
+    expect(run(files, [], { OPS_SMOKE_ALLOW_TRACUU: '1' }).status).not.toBe(0);
+  }, 20_000);
 });

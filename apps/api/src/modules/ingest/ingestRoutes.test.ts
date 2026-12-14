@@ -294,4 +294,57 @@ describe('ingest routes', () => {
       }
     );
   });
+
+  it('rejects retired origin https://tracuu.thienuy.edu.vn from ACAO even if present in browserCorsOrigins, while keeping vps and esp', async () => {
+    await withServer(
+      async (baseUrl) => {
+        const retiredPreflight = await fetch(`${baseUrl}/api/v1/ingest/browser`, {
+          method: 'OPTIONS',
+          headers: {
+            Origin: 'https://tracuu.thienuy.edu.vn',
+            'Access-Control-Request-Method': 'POST'
+          }
+        });
+        expect(retiredPreflight.status).toBe(403);
+        expect(retiredPreflight.headers.get('access-control-allow-origin')).toBeNull();
+
+        const retiredPost = await fetch(`${baseUrl}/api/v1/ingest/browser`, {
+          method: 'POST',
+          headers: {
+            Origin: 'https://tracuu.thienuy.edu.vn',
+            'Content-Type': 'application/json'
+          },
+          body: '{}'
+        });
+        expect(retiredPost.status).toBe(403);
+        expect(retiredPost.headers.get('access-control-allow-origin')).toBeNull();
+
+        for (const activeOrigin of ['https://vps.thienuy.edu.vn', 'https://esp.thienuy.edu.vn']) {
+          const allowedPreflight = await fetch(`${baseUrl}/api/v1/ingest/browser`, {
+            method: 'OPTIONS',
+            headers: {
+              Origin: activeOrigin,
+              'Access-Control-Request-Method': 'POST'
+            }
+          });
+          expect(allowedPreflight.status).toBe(204);
+          expect(allowedPreflight.headers.get('access-control-allow-origin')).toBe(activeOrigin);
+        }
+      },
+      {
+        browser: {
+          ingest: async () => ({ status: 403, accepted: false, code: 'ORIGIN_NOT_ALLOWED' })
+        },
+        server: {
+          ingest: async () => ({ status: 401, accepted: false, code: 'UNUSED' }),
+          ingestBatch: async () => ({ status: 401, accepted: false, code: 'UNUSED' })
+        },
+        browserCorsOrigins: [
+          'https://vps.thienuy.edu.vn',
+          'https://esp.thienuy.edu.vn',
+          'https://tracuu.thienuy.edu.vn'
+        ]
+      }
+    );
+  });
 });

@@ -1,4 +1,5 @@
 import express, { type NextFunction, type Request, type Response, type Router } from 'express';
+import { RETIRED_BROWSER_ORIGINS } from './browserIngest.js';
 import {
   recordIngestProvenanceBestEffort,
   recordIngestRequestBestEffort,
@@ -160,7 +161,9 @@ export function createIngestRouter(input: {
   const router = express.Router();
   const browserBody = express.raw({ type: 'application/json', limit: '64kb' });
   const serverBody = express.raw({ type: 'application/json', limit: '5mb' });
-  const browserOrigins = new Set(input.browserCorsOrigins);
+  const browserOrigins = new Set(
+    input.browserCorsOrigins.filter((origin) => !RETIRED_BROWSER_ORIGINS.has(origin))
+  );
   const now = input.provenance?.now ?? (() => new Date());
   const resolveIngress = input.ingress ?? resolveIngestIngress;
   const ingressFor = (request: Request) =>

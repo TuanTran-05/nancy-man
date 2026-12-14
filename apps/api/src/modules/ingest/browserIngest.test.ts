@@ -413,4 +413,37 @@ describe('browser ingestion service', () => {
     expect(rateLimitInputs[0]?.fingerprint).not.toBe(rateLimitInputs[1]?.fingerprint);
     expect(store.inserted).toHaveLength(2);
   });
+
+  it('rejects retired origin https://tracuu.thienuy.edu.vn even when listed in client allowedOrigins', async () => {
+    const store = createStore();
+    store.findBrowserClient = async () => ({
+      id: '8d771951-51be-451a-9c34-c77e32a7303d',
+      clientKind: 'browser',
+      status: 'active',
+      allowedOrigins: [
+        'https://vps.thienuy.edu.vn',
+        'https://esp.thienuy.edu.vn',
+        'https://tracuu.thienuy.edu.vn'
+      ]
+    });
+    const service = createBrowserIngestService({
+      store,
+      sessionPepper: 'telemetry-pepper',
+      rateLimiter: { allow: async () => true }
+    });
+
+    await expect(
+      service.ingest({
+        origin: 'https://tracuu.thienuy.edu.vn',
+        projectKey: 'public-browser-key',
+        clientIp: '203.0.113.10',
+        rawBody: JSON.stringify(validBrowserEnvelope)
+      })
+    ).resolves.toEqual({
+      status: 403,
+      accepted: false,
+      code: 'ORIGIN_NOT_ALLOWED'
+    });
+    expect(store.inserted).toHaveLength(0);
+  });
 });
