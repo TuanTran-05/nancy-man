@@ -22,6 +22,14 @@ describe('loadCatalogAndManifest', () => {
       'sha256:1783d0cf20b045679dd584fad52b8995a2bd40cfa8f5e179fd99f4977d4c1bf6'
     );
     expect(loaded.catalogDigest).toBe(canonicalCatalogDigest(loaded.catalog));
+    expect(loaded.manifest.checks.find((check) => check.id === 'http.smoke_public')).toEqual({
+      id: 'http.smoke_public',
+      description: 'Verify the fixed public HTTPS smoke endpoint.',
+      host: 'vps.thienuy.edu.vn',
+      port: 443,
+      path: 'api/v1/health',
+      timeoutMs: 10000
+    });
   });
 
   test('rejects a manifest digest drift without exposing file contents', () => {

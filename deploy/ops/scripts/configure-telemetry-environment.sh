@@ -3,13 +3,66 @@ set -euo pipefail
 umask 077
 
 readonly CONFIG_DIRECTORY="${EDUTRACK_OPS_CONFIG_DIRECTORY:-/etc/edutrack-ops}"
-readonly RELEASE="${1:-}"
-readonly INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/server
+readonly DEFAULT_SERVER_INGEST_URL='https://man.thienuy.edu.vn/api/v1/ingest/server'
+readonly DEFAULT_BROWSER_INGEST_URL='https://man.thienuy.edu.vn/api/v1/ingest/browser'
 readonly KEY_ID=edutrack-ops-runtime
 readonly SECRET_REFERENCE=ops-telemetry-hmac
 readonly SPOOL_ROOT=/var/lib/edutrack-ops/telemetry
 
 fail() { printf '%s\n' "$1" >&2; exit 1; }
+
+SERVER_INGEST_URL="${EDUTRACK_OPS_SERVER_INGEST_URL:-$DEFAULT_SERVER_INGEST_URL}"
+BROWSER_INGEST_URL="${EDUTRACK_OPS_BROWSER_INGEST_URL:-$DEFAULT_BROWSER_INGEST_URL}"
+DRY_RUN=false
+if [[ "${EDUTRACK_OPS_TELEMETRY_DRY_RUN:-}" == 1 ]]; then
+  DRY_RUN=true
+fi
+RELEASE=''
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --server-ingest-url)
+      [[ $# -ge 2 && -n "${2:-}" ]] || fail OPS_TELEMETRY_USAGE_INVALID
+      SERVER_INGEST_URL="$2"
+      shift 2
+      ;;
+    --browser-ingest-url)
+      [[ $# -ge 2 && -n "${2:-}" ]] || fail OPS_TELEMETRY_USAGE_INVALID
+      BROWSER_INGEST_URL="$2"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        [[ -z "$RELEASE" ]] || fail OPS_TELEMETRY_USAGE_INVALID
+        RELEASE="$1"
+        shift
+      done
+      ;;
+    -*)
+      fail OPS_TELEMETRY_USAGE_INVALID
+      ;;
+    *)
+      [[ -z "$RELEASE" ]] || fail OPS_TELEMETRY_USAGE_INVALID
+      RELEASE="$1"
+      shift
+      ;;
+  esac
+done
+
+case "$SERVER_INGEST_URL" in
+  'https://man.thienuy.edu.vn/api/v1/ingest/server'|'https://vps.thienuy.edu.vn/api/v1/ingest/server') ;;
+  *) fail OPS_TELEMETRY_SERVER_INGEST_URL_INVALID ;;
+esac
+
+case "$BROWSER_INGEST_URL" in
+  'https://man.thienuy.edu.vn/api/v1/ingest/browser'|'https://vps.thienuy.edu.vn/api/v1/ingest/browser') ;;
+  *) fail OPS_TELEMETRY_BROWSER_INGEST_URL_INVALID ;;
+esac
 
 if [[ "${EDUTRACK_OPS_TELEMETRY_TEST_MODE:-}" == 1 ]]; then
   test_root="${EDUTRACK_OPS_TELEMETRY_TEST_ROOT:-}"
@@ -57,34 +110,82 @@ set_value() {
   fi
 }
 
+key_diff_status() {
+  local file="$1" key="$2" value="$3"
+  awk -v key="$key" -v val="$value" '
+    BEGIN { found = 0; match_val = 0 }
+    index($0, key "=") == 1 {
+      found = 1
+      match_val = (substr($0, length(key) + 2) == val)
+    }
+    END {
+      if (!found) exit 2
+      if (!match_val) exit 1
+      exit 0
+    }
+  ' "$file"
+}
+
+apply_entry() {
+  local file_name="$1" path="$2" key="$3" value="$4" rc=0
+  if [[ "$DRY_RUN" == true ]]; then
+    key_diff_status "$path" "$key" "$value" || rc=$?
+    case "$rc" in
+      0) ;;
+      1) printf 'DRY_RUN_DIFF file=%s action=update key=%s\n' "$file_name" "$key"; FILE_CHANGED=true ;;
+      2) printf 'DRY_RUN_DIFF file=%s action=add key=%s\n' "$file_name" "$key"; FILE_CHANGED=true ;;
+      *) fail OPS_TELEMETRY_DIFF_FAILED ;;
+    esac
+  else
+    set_value "$key" "$value"
+  fi
+}
+
 configure_environment() {
   local name="$1" hmac_file="${2:-}" path
   path="$CONFIG_DIRECTORY/$name"
   [[ -f "$path" && ! -L "$path" ]] || fail OPS_TELEMETRY_ENV_ABSENT
-  temporary="${path}.tmp.$$"
-  cp -p -- "$path" "$temporary"
+  FILE_CHANGED=false
 
-  set_value OPS_TELEMETRY_ENABLED true
-  set_value OPS_TELEMETRY_INGEST_URL "$INGEST_URL"
-  set_value OPS_TELEMETRY_KEY_ID "$KEY_ID"
-  set_value OPS_TELEMETRY_HMAC_SECRET_REFERENCE "$SECRET_REFERENCE"
-  if [[ -n "$hmac_file" ]]; then set_value OPS_TELEMETRY_HMAC_FILE "$hmac_file"; fi
-  set_value OPS_TELEMETRY_RELEASE "$RELEASE_SHA"
-  set_value OPS_TELEMETRY_SPOOL_ROOT "$SPOOL_ROOT"
-  set_value OPS_TELEMETRY_SPOOL_DIRECTORY "$SPOOL_ROOT"
+  if [[ "$DRY_RUN" != true ]]; then
+    temporary="${path}.tmp.$$"
+    cp -p -- "$path" "$temporary"
+  fi
+
+  apply_entry "$name" "$path" OPS_TELEMETRY_ENABLED true
+  apply_entry "$name" "$path" OPS_TELEMETRY_INGEST_URL "$SERVER_INGEST_URL"
+  apply_entry "$name" "$path" OPS_TELEMETRY_KEY_ID "$KEY_ID"
+  apply_entry "$name" "$path" OPS_TELEMETRY_HMAC_SECRET_REFERENCE "$SECRET_REFERENCE"
+  if [[ -n "$hmac_file" ]]; then
+    apply_entry "$name" "$path" OPS_TELEMETRY_HMAC_FILE "$hmac_file"
+  fi
+  apply_entry "$name" "$path" OPS_TELEMETRY_RELEASE "$RELEASE_SHA"
+  apply_entry "$name" "$path" OPS_TELEMETRY_SPOOL_ROOT "$SPOOL_ROOT"
+  apply_entry "$name" "$path" OPS_TELEMETRY_SPOOL_DIRECTORY "$SPOOL_ROOT"
   if [[ "$name" == collector.env ]]; then
-    set_value OPS_PM2_ERROR_LOG_PATH /srv/edutrack/shared/logs/app-error.log
+    apply_entry "$name" "$path" OPS_PM2_ERROR_LOG_PATH /srv/edutrack/shared/logs/app-error.log
   fi
   if [[ "$name" == web.env ]]; then
-    set_value VITE_OPS_BROWSER_TELEMETRY_ENABLED true
-    set_value VITE_OPS_BROWSER_INGEST_URL https://man.thienuy.edu.vn/api/v1/ingest/browser
-    set_value VITE_OPS_BROWSER_PROJECT_KEY ops-web-public-key
-    set_value VITE_APP_RELEASE_SHA "$RELEASE_SHA"
+    apply_entry "$name" "$path" VITE_OPS_BROWSER_TELEMETRY_ENABLED true
+    apply_entry "$name" "$path" VITE_OPS_BROWSER_INGEST_URL "$BROWSER_INGEST_URL"
+    apply_entry "$name" "$path" VITE_OPS_BROWSER_PROJECT_KEY ops-web-public-key
+    apply_entry "$name" "$path" VITE_APP_RELEASE_SHA "$RELEASE_SHA"
   fi
 
-  mv -T -- "$temporary" "$path"
-  temporary=''
+  if [[ "$DRY_RUN" == true ]]; then
+    if [[ "$FILE_CHANGED" == false ]]; then
+      printf 'DRY_RUN_DIFF file=%s action=unchanged\n' "$name"
+    fi
+  else
+    mv -T -- "$temporary" "$path"
+    temporary=''
+  fi
 }
+
+if [[ "$DRY_RUN" == true ]]; then
+  printf 'DRY_RUN_PLAN release=%s server_ingest_url=%s browser_ingest_url=%s\n' \
+    "$RELEASE_SHA" "$SERVER_INGEST_URL" "$BROWSER_INGEST_URL"
+fi
 
 configure_environment api.env
 configure_environment web.env /run/credentials/edutrack-ops-web.service/ops-telemetry-hmac
@@ -92,4 +193,8 @@ configure_environment collector.env /run/credentials/edutrack-ops-collector.serv
 configure_environment config-agent.env /run/credentials/ops-config-agent.service/ops-telemetry-hmac
 configure_environment sql-worker.env /run/credentials/edutrack-ops-sql-worker.service/ops-telemetry-hmac
 
-printf 'OPS_TELEMETRY_ENV_CONFIGURED release=%s\n' "$RELEASE_SHA"
+if [[ "$DRY_RUN" == true ]]; then
+  printf 'OPS_TELEMETRY_ENV_DRY_RUN release=%s\n' "$RELEASE_SHA"
+else
+  printf 'OPS_TELEMETRY_ENV_CONFIGURED release=%s\n' "$RELEASE_SHA"
+fi

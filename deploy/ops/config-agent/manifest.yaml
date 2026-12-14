@@ -330,9 +330,9 @@ checks:
     timeoutMs: 5000
   - id: http.smoke_public
     description: Verify the fixed public HTTPS smoke endpoint.
-    host: man.thienuy.edu.vn
+    host: vps.thienuy.edu.vn
     port: 443
-    path: healthz
+    path: api/v1/health
     timeoutMs: 10000
   - id: process.active
     description: Verify the manifest-pinned service process is active and stable.
