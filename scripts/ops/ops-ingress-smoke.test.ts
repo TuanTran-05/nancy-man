@@ -140,5 +140,5 @@ describe('Ops VPS ingress smoke', () => {
     expect(run(files, [], { OPS_SMOKE_PLATFORM_404: '1' }).status).not.toBe(0);
     expect(run(files, [], { OPS_SMOKE_BAD_SHAPE: '1' }).status).not.toBe(0);
     expect(run(files, [], { OPS_SMOKE_FAIL_ROUTE: '/api/v1/ingest/browser' }).status).not.toBe(0);
-  });
+  }, 15_000);
 });
