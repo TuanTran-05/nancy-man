@@ -17,9 +17,17 @@ export type OpsStatusOverview = {
   monitors: readonly { name: string; state: string }[];
 };
 export type OpsStatusIssue = { id: string; code: string; severity: string; lastSeenAt: IsoUtc };
+export type OpsStatusNotifier = {
+  lastDispatchedAt: IsoUtc | null;
+  checkedAt: IsoUtc;
+  cycleMs: number | null;
+  owner: string | null;
+  senderState: 'on' | 'off' | 'unknown';
+};
 export type OpsStatusResult = {
   overview: OpsStatusOverview | null;
   recentIssues: readonly OpsStatusIssue[];
+  notifier: OpsStatusNotifier | null;
   degraded: readonly string[];
 };
 
@@ -37,6 +45,21 @@ const ISSUE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 const SAFE_CODE = /^[A-Za-z0-9_.:-]{1,64}$/u;
 const ROUTE = /^\/[A-Za-z0-9_./-]{0,200}$/u;
 const DAY = /^\d{4}-\d{2}-\d{2}$/u;
+const NOTIFIER_POLL_MS = /^[0-9]{1,4}$/u;
+const NOTIFIER_POLL_DEFAULT_MS = 1_000;
+const NOTIFIER_POLL_MIN_MS = 250;
+const NOTIFIER_POLL_MAX_MS = 5_000;
+
+export function readNotifierCycleMs(
+  environment: Readonly<Record<string, string | undefined>> = process.env
+): number | null {
+  const configured = environment.OPS_NOTIFIER_POLL_MS;
+  if (configured === undefined) return NOTIFIER_POLL_DEFAULT_MS;
+  if (!NOTIFIER_POLL_MS.test(configured)) return null;
+  const pollIntervalMs = Number(configured);
+  if (pollIntervalMs < NOTIFIER_POLL_MIN_MS || pollIntervalMs > NOTIFIER_POLL_MAX_MS) return null;
+  return pollIntervalMs;
+}
 
 const USAGE = [
   'usage: edutrack-ops status [--protocol]',
@@ -113,6 +136,24 @@ function projectIssues(rows: readonly Record<string, unknown>[]): OpsStatusIssue
   return issues;
 }
 
+function projectNotifier(
+  row: Record<string, unknown> | undefined,
+  cycleMs: number | null
+): OpsStatusNotifier {
+  const checkedAt = toIso(row?.checked_at) ?? new Date().toISOString();
+  const senderState: OpsStatusNotifier['senderState'] =
+    row?.sender_enabled === true ? 'on' : row?.sender_enabled === false ? 'off' : 'unknown';
+  const rawOwner = row?.owner;
+  const owner =
+    typeof rawOwner === 'string' && rawOwner.length > 0
+      ? SAFE_CODE.test(rawOwner)
+        ? rawOwner
+        : 'unknown'
+      : null;
+  const lastDispatchedAt = owner === 'ops_notifier' ? toIso(row?.last_dispatched_at) : null;
+  return { lastDispatchedAt, checkedAt, cycleMs, owner, senderState };
+}
+
 type MonitorAccess = {
   monitorOrigin: string;
   monitorHmac: string | null;
@@ -129,7 +170,11 @@ function monitoringClient(access: MonitorAccess): MonitoringClientV2 | null {
 }
 
 export async function readOpsStatus(
-  input: MonitorAccess & { database: StatusDatabase; signal: AbortSignal }
+  input: MonitorAccess & {
+    database: StatusDatabase;
+    signal: AbortSignal;
+    environment?: Readonly<Record<string, string | undefined>>;
+  }
 ): Promise<OpsStatusResult> {
   const degraded: string[] = [];
   const note = (code: string) => {
@@ -137,6 +182,8 @@ export async function readOpsStatus(
   };
   const fail = (error: unknown, code: string) =>
     note(error instanceof DeadlineError ? 'deadline_exceeded' : code);
+  const cycleMs = readNotifierCycleMs(input.environment ?? process.env);
+  if (cycleMs === null) note('notifier_config_invalid');
 
   const issuesPart = raceAbort(
     input.database.query<Record<string, unknown>>(
@@ -152,6 +199,23 @@ export async function readOpsStatus(
     (error: unknown) => {
       fail(error, 'database_unavailable');
       return [] as OpsStatusIssue[];
+    }
+  );
+
+  const notifierPart = raceAbort(
+    input.database.query<Record<string, unknown>>(
+      `SELECT
+         now() AS checked_at,
+         (SELECT enabled FROM ops_feature_flags WHERE key = 'alert_sender_pg') AS sender_enabled,
+         (SELECT owner FROM alert_sender_lease WHERE singleton = true) AS owner,
+         (SELECT changed_at FROM alert_sender_lease WHERE singleton = true) AS last_dispatched_at`
+    ),
+    input.signal
+  ).then(
+    (result) => projectNotifier(result.rows[0], cycleMs),
+    (error: unknown) => {
+      fail(error, 'database_unavailable');
+      return null;
     }
   );
 
@@ -171,8 +235,12 @@ export async function readOpsStatus(
     return null;
   });
 
-  const [recentIssues, overview] = await Promise.all([issuesPart, overviewPart]);
-  return { overview, recentIssues, degraded };
+  const [recentIssues, overview, notifier] = await Promise.all([
+    issuesPart,
+    overviewPart,
+    notifierPart
+  ]);
+  return { overview, recentIssues, notifier, degraded };
 }
 
 type ProtocolRow = { day: string; route: string; version: 1 | 2; count: number };
@@ -230,6 +298,7 @@ export async function readProtocolStats(
 
 export type StatusRuntime = MonitorAccess & {
   database: StatusDatabase;
+  environment?: Readonly<Record<string, string | undefined>>;
   close(): Promise<void>;
 };
 export type StatusDeps = {
@@ -311,6 +380,11 @@ export async function runStatusCommand(
       io.stdout(`overview observed ${status.overview.observedAt}`);
       for (const monitor of status.overview.monitors)
         io.stdout(`monitor ${monitor.name}: ${monitor.state}`);
+    }
+    if (status.notifier) {
+      io.stdout(
+        `notifier dispatch ${status.notifier.lastDispatchedAt ?? 'none'} cycle_ms ${status.notifier.cycleMs ?? 'invalid'} checked ${status.notifier.checkedAt} owner ${status.notifier.owner ?? 'none'} sender ${status.notifier.senderState}`
+      );
     }
     io.stdout(`recent issues: ${status.recentIssues.length}`);
     for (const issue of status.recentIssues)

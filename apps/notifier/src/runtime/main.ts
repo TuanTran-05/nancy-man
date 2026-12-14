@@ -156,7 +156,7 @@ export async function startOpsNotifier(
             store: deliveryStore,
             verifier: alertRuntime.verifier,
             send: dispatchDependencies.send ?? alertRuntime.send,
-            now,
+            now: new Date(),
             signal: senderAbort.signal,
             owner: 'ops_notifier'
           });
