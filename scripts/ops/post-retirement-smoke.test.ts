@@ -180,8 +180,12 @@ else if (parsed.pathname === '/api/v1/ingest/server') {
   status = 401;
   body = '{"accepted":false,"code":"INVALID_SIGNATURE"}';
   responseHeaders = 'HTTP/1.1 401 Unauthorized\\r\\nContent-Type: application/json\\r\\n';
-} else if (parsed.pathname === '/api/v1/ingest/browser' && origin && origin !== 'https://evil.example') {
-  responseHeaders += 'Access-Control-Allow-Origin: ' + origin + '\\r\\n';
+} else if (parsed.pathname === '/api/v1/ingest/browser') {
+  if (origin === 'https://vps.thienuy.edu.vn' || origin === 'https://esp.thienuy.edu.vn') {
+    responseHeaders += 'Access-Control-Allow-Origin: ' + origin + '\\r\\n';
+  } else {
+    status = 403;
+  }
 } else if (parsed.pathname === '/api/v1/releases') {
   status = dataFile && fs.statSync(dataFile).size > 25 * 1024 * 1024 ? 413 : 201;
 } else if (parsed.pathname === '/ops-hooks/zalo-bot') {
