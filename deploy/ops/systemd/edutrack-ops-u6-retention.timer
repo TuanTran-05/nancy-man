@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily U6 privileged audit retention (manual enable required)
+
+[Timer]
+OnCalendar=*-*-* 05:00:00
+Persistent=true
+Unit=edutrack-ops-u6-retention.service
+
+# Timer activation is intentionally left to explicit host provisioning.

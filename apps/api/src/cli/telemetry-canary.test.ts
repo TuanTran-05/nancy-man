@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   createTelemetryCanaryEnvelope,
+  parseTelemetryCanaryArguments,
   runTelemetryCanary,
   type TelemetryCanaryEnvelope
 } from './telemetry-canary.js';
@@ -12,6 +13,42 @@ const accepted = async (envelope: TelemetryCanaryEnvelope) => ({
 });
 
 describe('telemetry canary', () => {
+  it('accepts canonical server and browser endpoints on either host', () => {
+    expect(
+      parseTelemetryCanaryArguments([
+        '--server',
+        'edutrack-api',
+        '--endpoint',
+        'https://vps.thienuy.edu.vn/api/v1/ingest/server'
+      ])
+    ).toEqual({
+      kind: 'server',
+      service: 'edutrack-api',
+      endpoint: 'https://vps.thienuy.edu.vn/api/v1/ingest/server'
+    });
+    expect(
+      parseTelemetryCanaryArguments([
+        '--browser',
+        'browser-key',
+        'https://vps.thienuy.edu.vn',
+        'edutrack-web',
+        '--endpoint',
+        'https://vps.thienuy.edu.vn/api/v1/ingest/browser'
+      ])
+    ).toMatchObject({ kind: 'browser', endpoint: 'https://vps.thienuy.edu.vn/api/v1/ingest/browser' });
+  });
+
+  it('rejects a canary endpoint outside the canonical host and path set', () => {
+    expect(() =>
+      parseTelemetryCanaryArguments([
+        '--server',
+        'edutrack-api',
+        '--endpoint',
+        'https://vps.thienuy.edu.vn.evil/api/v1/ingest/server'
+      ])
+    ).toThrow('TELEMETRY_CANARY_ENDPOINT_INVALID');
+  });
+
   it('fails if man does not persist the emitted canary event', async () => {
     await expect(
       runTelemetryCanary({ ingest: accepted, findOccurrence: async () => null, timeoutMs: 10 })

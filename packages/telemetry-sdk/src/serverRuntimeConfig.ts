@@ -4,7 +4,7 @@ export type ServerTelemetryRuntimeConfig =
   | { enabled: false }
   | {
       enabled: true;
-      endpoint: 'https://man.thienuy.edu.vn/api/v1/ingest/server';
+      endpoint: (typeof CANONICAL_SERVER_INGEST_ENDPOINTS)[number];
       keyId: string;
       hmacSecretReference: string;
       release: string;
@@ -16,7 +16,11 @@ type Environment = Readonly<Record<string, string | undefined>>;
 
 const credentialReference = /^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$/;
 const releaseSha = /^[a-f0-9]{40}$/iu;
-const canonicalEndpoint = 'https://man.thienuy.edu.vn/api/v1/ingest/server' as const;
+export const CANONICAL_SERVER_INGEST_ENDPOINTS = [
+  'https://man.thienuy.edu.vn/api/v1/ingest/server',
+  'https://vps.thienuy.edu.vn/api/v1/ingest/server'
+] as const;
+const canonicalEndpoints = new Set<string>(CANONICAL_SERVER_INGEST_ENDPOINTS);
 
 function required(environment: Environment, name: string): string {
   const value = environment[name]?.trim();
@@ -59,7 +63,7 @@ export function readServerTelemetryRuntimeConfig(
   }
 
   const endpoint = required(environment, 'OPS_TELEMETRY_INGEST_URL');
-  if (endpoint !== canonicalEndpoint) {
+  if (!canonicalEndpoints.has(endpoint)) {
     throw new Error('OPS_TELEMETRY_INGEST_URL must target the canonical server ingest endpoint');
   }
   const release = required(environment, 'OPS_TELEMETRY_RELEASE');
@@ -75,7 +79,7 @@ export function readServerTelemetryRuntimeConfig(
 
   return {
     enabled: true,
-    endpoint: canonicalEndpoint,
+    endpoint: endpoint as (typeof CANONICAL_SERVER_INGEST_ENDPOINTS)[number],
     keyId: requiredCredentialReference(environment, 'OPS_TELEMETRY_KEY_ID'),
     hmacSecretReference: requiredCredentialReference(
       environment,

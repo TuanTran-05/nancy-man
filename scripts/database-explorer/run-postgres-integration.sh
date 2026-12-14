@@ -12,6 +12,9 @@ readonly PG_USER='deploy'
 readonly PG_ADMIN_DATABASE='postgres'
 readonly WORKER_TEST='apps/sql-worker/src/security/databaseExplorerPostgres.integration.test.ts'
 readonly API_TEST='apps/api/src/modules/database/databaseExplorerPostgres.integration.test.ts'
+readonly INGEST_PROVENANCE_TEST='apps/api/src/modules/ingest/ingestProvenancePostgres.integration.test.ts'
+OM51_DATABASE_NAME=''
+OM51_RETENTION_ROLE_CREATED=false
 
 if [ "$#" -eq 0 ]; then
   set -- "$WORKER_TEST" "$API_TEST"
@@ -19,7 +22,7 @@ fi
 if [ "$#" -gt 1 ]; then
   for test_file in "$@"; do
     case "$test_file" in
-      "$WORKER_TEST"|"$API_TEST") ;;
+      "$WORKER_TEST"|"$API_TEST"|"$INGEST_PROVENANCE_TEST") ;;
       *) printf 'database-explorer-postgres: unsupported test file: %s\n' "$test_file" >&2; exit 2 ;;
     esac
   done
@@ -29,7 +32,7 @@ if [ "$#" -gt 1 ]; then
   exit 0
 fi
 case "$1" in
-  "$WORKER_TEST"|"$API_TEST") ;;
+  "$WORKER_TEST"|"$API_TEST"|"$INGEST_PROVENANCE_TEST") ;;
   *) printf 'database-explorer-postgres: unsupported test file: %s\n' "$1" >&2; exit 2 ;;
 esac
 
@@ -104,6 +107,49 @@ cleanup() {
   exit "$status"
 }
 
+run_ingest_provenance_test() {
+  local suffix database_name database_url
+  require_command openssl
+  require_command node
+  require_command psql
+  [ -x "${REPOSITORY_ROOT}/node_modules/.bin/vitest" ] || fail 'repo dependencies are not installed: node_modules/.bin/vitest is missing'
+
+  suffix="$(openssl rand -hex 6)"
+  database_name="orch_om51_${suffix}"
+  OM51_DATABASE_NAME="$database_name"
+  cleanup_ingest_provenance() {
+    local status=$?
+    trap - EXIT INT TERM
+    psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+      --command="SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${OM51_DATABASE_NAME}' AND pid <> pg_backend_pid()" \
+      >/dev/null 2>&1 || true
+    psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+      --command="DROP DATABASE IF EXISTS \"${OM51_DATABASE_NAME}\"" >/dev/null 2>&1 || true
+    if [ "$OM51_RETENTION_ROLE_CREATED" = true ]; then
+      psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+        --command='DROP ROLE IF EXISTS ops_retention_job' >/dev/null 2>&1 || true
+    fi
+    exit "$status"
+  }
+  trap cleanup_ingest_provenance EXIT INT TERM
+  local retention_role_state
+  retention_role_state="$(psql_test_cluster --dbname="$PG_ADMIN_DATABASE" --tuples-only --no-align \
+    --command="SELECT CASE WHEN rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls THEN 'unsafe' ELSE 'safe' END FROM pg_roles WHERE rolname = 'ops_retention_job'")"
+  if [ -z "$retention_role_state" ]; then
+    psql_test_cluster --dbname="$PG_ADMIN_DATABASE" \
+      --command='CREATE ROLE ops_retention_job NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'
+    OM51_RETENTION_ROLE_CREATED=true
+  elif [ "$retention_role_state" != safe ]; then
+    fail 'shared ops_retention_job role is unsafe; no shared role was changed'
+  fi
+  psql_test_cluster --dbname="$PG_ADMIN_DATABASE" --command="CREATE DATABASE \"${database_name}\""
+  database_url="postgres://${PG_USER}@${PG_HOST}:${PG_PORT}/${database_name}"
+  cd -- "$REPOSITORY_ROOT"
+  OM51_INGEST_PROVENANCE_TEST_DATABASE_URL="$database_url" \
+    node_modules/.bin/vitest run --config vitest.database-explorer.integration.config.ts \
+      "$INGEST_PROVENANCE_TEST"
+}
+
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -112,6 +158,11 @@ require_command openssl
 require_command node
 require_command psql
 [ -x "${REPOSITORY_ROOT}/node_modules/.bin/vitest" ] || fail 'repo dependencies are not installed: node_modules/.bin/vitest is missing'
+
+if [ "$1" = "$INGEST_PROVENANCE_TEST" ]; then
+  run_ingest_provenance_test
+  exit 0
+fi
 
 TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/edx-database-explorer-om34.XXXXXX")"
 chmod 0700 "$TEMP_ROOT"

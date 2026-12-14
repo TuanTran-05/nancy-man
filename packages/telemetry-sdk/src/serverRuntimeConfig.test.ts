@@ -47,4 +47,23 @@ describe('server telemetry runtime configuration', () => {
       })
     ).toThrow('OPS_TELEMETRY_SPOOL_DIRECTORY must be inside OPS_TELEMETRY_SPOOL_ROOT');
   });
+
+  it('accepts the canonical vps server ingest endpoint without changing the envelope contract', () => {
+    expect(
+      readServerTelemetryRuntimeConfig({
+        ...production,
+        OPS_TELEMETRY_INGEST_URL: 'https://vps.thienuy.edu.vn/api/v1/ingest/server'
+      })
+    ).toMatchObject({
+      enabled: true,
+      endpoint: 'https://vps.thienuy.edu.vn/api/v1/ingest/server'
+    });
+
+    expect(() =>
+      readServerTelemetryRuntimeConfig({
+        ...production,
+        OPS_TELEMETRY_INGEST_URL: 'https://vps.thienuy.edu.vn.evil/api/v1/ingest/server'
+      })
+    ).toThrow('OPS_TELEMETRY_INGEST_URL must target the canonical server ingest endpoint');
+  });
 });

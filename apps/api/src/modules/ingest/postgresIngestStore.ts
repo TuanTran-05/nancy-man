@@ -5,6 +5,10 @@ import {
 } from './realtimeMetricsSqlFields.js';
 import type { MetricsSummaryIngestRecord } from './browserIngest.js';
 import { withCurrentOpsAdmission } from '../../../../../packages/db/src/opsSchemaAdmission.js';
+import {
+  recordIngestProvenance,
+  type IngestProvenanceIdentity
+} from './ingestProvenance.js';
 
 type QueryDatabase = {
   query: <T>(sql: string, parameters?: readonly unknown[]) => Promise<{ rows: T[] }>;
@@ -26,6 +30,7 @@ type PersistedRawIngestRecord = {
   payload: object;
   payloadHash: string;
   redacted: boolean;
+  provenance?: IngestProvenanceIdentity;
 };
 
 type ExistingIdempotency = { eventId: string; payloadHash: string };
@@ -206,6 +211,13 @@ export class PostgresIngestStore {
           ) {
             throw new IngestIdempotencyConflictError();
           }
+          if (record.provenance) {
+            await recordIngestProvenance(database, {
+              ...record.provenance,
+              outcome: 'duplicate',
+              at: record.receivedAt
+            });
+          }
           return { duplicate: true };
         }
 
@@ -264,6 +276,13 @@ export class PostgresIngestStore {
            ) VALUES ($1, $2, $3)`,
             [record.id, record.receivedAt, record.receivedAt]
           );
+        }
+        if (record.provenance) {
+          await recordIngestProvenance(database, {
+            ...record.provenance,
+            outcome: 'accepted',
+            at: record.receivedAt
+          });
         }
         return { duplicate: false };
       }
@@ -381,6 +400,13 @@ export class PostgresIngestStore {
           if (existing.rows[0]?.payloadHash !== record.payloadHash) {
             throw new IngestIdempotencyConflictError();
           }
+          if (record.provenance) {
+            await recordIngestProvenance(database, {
+              ...record.provenance,
+              outcome: 'duplicate',
+              at: record.receivedAt
+            });
+          }
           return { duplicate: true };
         }
 
@@ -394,6 +420,13 @@ export class PostgresIngestStore {
         `,
           values
         );
+        if (record.provenance) {
+          await recordIngestProvenance(database, {
+            ...record.provenance,
+            outcome: 'accepted',
+            at: record.receivedAt
+          });
+        }
         return { duplicate: false };
       }
     });

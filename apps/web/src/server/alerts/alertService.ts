@@ -263,14 +263,14 @@ export function formatAlertText(input: FormatAlertInput): string {
     lines.push(`Số lần: ${input.occurrenceCount}`);
   }
 
-  lines.push('https://man.thienuy.edu.vn');
+  lines.push('https://vps.thienuy.edu.vn');
   lines.push(opsAccessGuidance(input.consoleUrl));
   return lines.join('\n');
 }
 
 function collectorStoppedText(consoleUrl: string | undefined): string {
   return [
-    'CRITICAL: ops-collector stopped; open https://man.thienuy.edu.vn',
+    'CRITICAL: ops-collector stopped; open https://vps.thienuy.edu.vn',
     opsAccessGuidance(consoleUrl)
   ].join('\n');
 }

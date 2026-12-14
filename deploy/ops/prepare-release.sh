@@ -96,6 +96,8 @@ for required in \
   apps/notifier/dist/apps/notifier/src/runtime/main.js \
   apps/notifier/dist/apps/notifier/src/runtime/opsAlertVerifierMain.js \
   apps/processor/dist/apps/processor/src/runtime/main.js \
+  apps/processor/dist/apps/processor/src/jobs/privilegedAuditRetention.js \
+  apps/processor/dist/apps/processor/src/jobs/privilegedAuditCheckpointUpload.js \
   apps/sql-worker/dist/apps/sql-worker/src/index.js \
   apps/web/dist/server/web-entry.js \
   apps/web/dist/server/collector-entry.js \
@@ -136,6 +138,7 @@ readonly DEPLOY_ASSETS=(
   deploy/ops/release-topology.json
   deploy/ops/env/api.env.example
   deploy/ops/env/alert-verifier.env.example
+  deploy/ops/env/audit-checkpoint-upload.env.example
   deploy/ops/env/collector.env.example
   deploy/ops/env/config-agent.env.example
   deploy/ops/env/sql-worker.env.example
@@ -145,6 +148,7 @@ readonly DEPLOY_ASSETS=(
   deploy/ops/nginx/man.thienuy.edu.vn-api.conf
   deploy/ops/scripts/deploy-release.sh
   deploy/ops/scripts/configure-telemetry-environment.sh
+  scripts/ops/ops-ingress-smoke.sh
   deploy/ops/scripts/install-systemd-assets.sh
   deploy/ops/systemd/edutrack-ops-api.service
   deploy/ops/systemd/edutrack-ops-web.service
@@ -153,6 +157,12 @@ readonly DEPLOY_ASSETS=(
   deploy/ops/systemd/edutrack-ops-processor.service
   deploy/ops/systemd/edutrack-ops-retention.service
   deploy/ops/systemd/edutrack-ops-retention.timer
+  deploy/ops/systemd/edutrack-ops-u6-retention.service
+  deploy/ops/systemd/edutrack-ops-u6-retention.timer
+  deploy/ops/systemd/edutrack-ops-audit-checkpoint-upload.service
+  deploy/ops/systemd/edutrack-ops-audit-checkpoint-upload.path
+  deploy/ops/systemd/edutrack-ops-audit-checkpoint.sysusers.conf
+  deploy/ops/systemd/edutrack-ops-audit-checkpoint.tmpfiles.conf
   deploy/ops/systemd/edutrack-ops-notifier.service
   deploy/ops/systemd/optional/edutrack-ops-notifier.service.d/90-alert-sender.conf
   deploy/ops/systemd/edutrack-ops-alert-verifier.service

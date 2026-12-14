@@ -54,7 +54,7 @@ export type OpsRuntimeConfig = {
   /** Platform broker listener (default 3103). Opened only when `broker.enabled`. */
   brokerPort: number;
   broker: BrokerRuntimeConfig;
-  publicUrl: 'https://man.thienuy.edu.vn';
+  publicUrl: 'https://man.thienuy.edu.vn' | 'https://vps.thienuy.edu.vn';
   secretDirectory: string;
   databaseUrlReference: string;
   sessionPepperReference: string;
@@ -287,8 +287,8 @@ export function readOpsRuntimeConfig(environment: Environment): OpsRuntimeConfig
   }
 
   const publicUrl = required(environment, 'OPS_PUBLIC_URL');
-  if (publicUrl !== 'https://man.thienuy.edu.vn') {
-    throw new Error('OPS_PUBLIC_URL must be https://man.thienuy.edu.vn');
+  if (publicUrl !== 'https://man.thienuy.edu.vn' && publicUrl !== 'https://vps.thienuy.edu.vn') {
+    throw new Error('OPS_PUBLIC_URL must be a canonical Ops host');
   }
 
   return {

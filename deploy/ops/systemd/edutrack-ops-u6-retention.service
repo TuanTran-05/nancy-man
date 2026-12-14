@@ -1,0 +1,31 @@
+[Unit]
+Description=Apply U6 privileged audit retention with a signed external checkpoint
+Requires=edutrack-ops-backup.service
+After=network-online.target edutrack-ops-backup.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=edutrack-ops-retention
+Group=edutrack-ops-retention
+WorkingDirectory=/srv/edutrack-ops/current
+EnvironmentFile=/etc/edutrack-ops/api.env
+Environment=OPS_SECRET_DIRECTORY=%d
+Environment=OPS_DATABASE_URL_REFERENCE=ops-retention-database-url
+LoadCredential=ops-retention-database-url:/etc/edutrack-ops/credentials/ops-retention-database-url
+Environment=OPS_U6_CHECKPOINT_KEY_REFERENCE=ops-u6-checkpoint-signing-key
+Environment=OPS_U6_CHECKPOINT_KEY_ID=ops-u6-ed25519-v1
+LoadCredential=ops-u6-checkpoint-signing-key:/etc/edutrack-ops/credentials/ops-u6-checkpoint-signing-key
+Environment=OPS_U6_CHECKPOINT_SPOOL_DIRECTORY=/var/lib/edutrack-ops/audit-checkpoint/spool
+Environment=OPS_U6_CHECKPOINT_RECEIPT_DIRECTORY=/var/lib/edutrack-ops/audit-checkpoint/receipt
+ExecStart=/usr/bin/node /srv/edutrack-ops/current/apps/processor/dist/apps/processor/src/jobs/privilegedAuditRetention.js --apply
+TimeoutStartSec=10min
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+SupplementaryGroups=edutrack-ops-audit-checkpoint
+ReadWritePaths=/var/lib/edutrack-ops/audit-checkpoint/spool
+ReadOnlyPaths=/var/lib/edutrack-ops/audit-checkpoint/receipt
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

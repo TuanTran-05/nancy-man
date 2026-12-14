@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs';
+import express from 'express';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import request from 'supertest';
@@ -65,7 +66,7 @@ function fixture(extra: { linkCutoverAt?: string } = {}) {
           message_id: messageId
         }
       });
-  return { store, sent, link, webhook, hash };
+  return { store, sent, link, webhook, hash, app };
 }
 
 async function flush() {
@@ -84,6 +85,46 @@ function seedLegacy(f: ReturnType<typeof fixture>) {
 }
 
 describe('zalo webhook ownership handoff (OM-17)', () => {
+  it('deduplicates the same link update through the man URL and the VPS ingress alias', async () => {
+    const f = fixture();
+    f.link('QUEUEOM52', 'ops-user-1');
+
+    // Isolated nginx fixture: the Platform snippet forwards the VPS location URI to this
+    // unchanged Ops handler URI. The two requests share the provider update/message id.
+    const nginxFixture = express();
+    nginxFixture.post('/ops-hooks/zalo-bot', (request, response, next) => {
+      request.url = '/api/zalo-bot/webhook';
+      f.app(request, response, next);
+    });
+    nginxFixture.use(f.app);
+    const payload = {
+      event_name: 'message.text.received',
+      message: {
+        from: { id: 'u' },
+        chat: { id: 'chat-1', chat_type: 'PRIVATE' },
+        text: '/link QUEUEOM52',
+        message_id: 'om52-same-provider-update'
+      }
+    };
+
+    await request(f.app)
+      .post('/api/zalo-bot/webhook')
+      .set('x-bot-api-secret-token', config.webhookSecret)
+      .send(payload)
+      .expect(200, { success: true });
+    await request(nginxFixture)
+      .post('/ops-hooks/zalo-bot')
+      .set('x-bot-api-secret-token', config.webhookSecret)
+      .send(payload)
+      .expect(200, { success: true });
+    await flush();
+
+    const database = f.store.getDatabaseForBackup();
+    expect(database.prepare('SELECT COUNT(*) AS count FROM zalo_links').get()).toEqual({ count: 1 });
+    expect(database.prepare('SELECT COUNT(*) AS count FROM zalo_webhook_events').get()).toEqual({ count: 1 });
+    expect(f.sent).toHaveLength(1);
+  });
+
   it('transfers a legacy link to the mapped platform staff and confirms', async () => {
     const f = fixture();
     seedLegacy(f);

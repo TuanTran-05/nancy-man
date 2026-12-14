@@ -1,0 +1,30 @@
+[Unit]
+Description=Upload the signed U6 audit checkpoint and write its receipt
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=deploy
+Group=deploy
+SupplementaryGroups=edutrack-ops-audit-checkpoint
+WorkingDirectory=/srv/edutrack-ops/current
+EnvironmentFile=/etc/edutrack-ops/audit-checkpoint-upload.env
+Environment=OPS_U6_CHECKPOINT_SPOOL_DIRECTORY=/var/lib/edutrack-ops/audit-checkpoint/spool
+Environment=OPS_U6_CHECKPOINT_SPOOL_FILE=/var/lib/edutrack-ops/audit-checkpoint/spool/latest.json
+Environment=OPS_U6_CHECKPOINT_RECEIPT_DIRECTORY=/var/lib/edutrack-ops/audit-checkpoint/receipt
+Environment=RCLONE_CONFIG=%d/rclone.conf
+LoadCredential=rclone.conf:/home/deploy/.config/rclone/rclone.conf
+ExecStart=/usr/bin/node /srv/edutrack-ops/current/apps/processor/dist/apps/processor/src/jobs/privilegedAuditCheckpointUpload.js
+TimeoutStartSec=2min
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/edutrack-ops/audit-checkpoint/spool
+ReadWritePaths=/var/lib/edutrack-ops/audit-checkpoint/receipt
+InaccessiblePaths=/run/credentials/edutrack-ops-u6-retention.service
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true

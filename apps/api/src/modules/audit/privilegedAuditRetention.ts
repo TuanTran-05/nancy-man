@@ -42,6 +42,10 @@ type AnchorRow = BoundaryRow & {
   signature: string;
 };
 
+type SignedCheckpoint = NonNullable<
+  Awaited<ReturnType<PrivilegedAuditRetentionPorts['readLatestCheckpoint']>>
+>;
+
 type ChainRow = {
   auditSequence: string;
   eventId: string;
@@ -64,6 +68,10 @@ type ChainRow = {
 };
 
 const AUDIT_LOCK_ID = 3_700_037;
+const CHECKPOINT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const CHECKPOINT_DIGEST = /^[a-f0-9]{64}$/u;
+const CHECKPOINT_KEY_ID = /^[A-Za-z0-9._:-]{1,128}$/u;
+const CHECKPOINT_SIGNATURE = /^[A-Za-z0-9_+/=-]{16,2048}$/u;
 
 function checkpointIdFor(boundary: BoundaryRow): string {
   const digest = createHash('sha256')
@@ -73,6 +81,63 @@ function checkpointIdFor(boundary: BoundaryRow): string {
     )
     .digest('hex');
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-5${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
+}
+
+function checkpointForBoundary(boundary: BoundaryRow): PrivilegedAuditBoundaryCheckpoint {
+  const occurredAt = new Date(boundary.occurredAt);
+  if (!Number.isFinite(occurredAt.getTime()) || !CHECKPOINT_DIGEST.test(boundary.entryHash)) {
+    throw new Error('PRIVILEGED_AUDIT_BOUNDARY_INVALID');
+  }
+  return {
+    version: 1,
+    checkpointId: checkpointIdFor(boundary),
+    chain: 'ops_privileged_audit',
+    auditSequence: String(boundary.auditSequence),
+    eventId: boundary.eventId,
+    occurredAt: occurredAt.toISOString(),
+    entryHash: boundary.entryHash
+  };
+}
+
+function sameCheckpoint(
+  left: PrivilegedAuditBoundaryCheckpoint,
+  right: PrivilegedAuditBoundaryCheckpoint
+): boolean {
+  return (
+    left.version === right.version &&
+    left.checkpointId === right.checkpointId &&
+    left.chain === right.chain &&
+    left.auditSequence === right.auditSequence &&
+    left.eventId === right.eventId &&
+    left.occurredAt === right.occurredAt &&
+    left.entryHash === right.entryHash
+  );
+}
+
+function assertSignedCheckpoint(value: SignedCheckpoint): void {
+  const checkpoint = value?.checkpoint;
+  if (
+    !checkpoint ||
+    checkpoint.version !== 1 ||
+    checkpoint.chain !== 'ops_privileged_audit' ||
+    typeof checkpoint.checkpointId !== 'string' ||
+    !CHECKPOINT_UUID.test(checkpoint.checkpointId) ||
+    typeof checkpoint.auditSequence !== 'string' ||
+    !/^[1-9][0-9]{0,19}$/u.test(checkpoint.auditSequence) ||
+    typeof checkpoint.eventId !== 'string' ||
+    !CHECKPOINT_UUID.test(checkpoint.eventId) ||
+    typeof checkpoint.occurredAt !== 'string' ||
+    !Number.isFinite(Date.parse(checkpoint.occurredAt)) ||
+    new Date(checkpoint.occurredAt).toISOString() !== checkpoint.occurredAt ||
+    typeof checkpoint.entryHash !== 'string' ||
+    !CHECKPOINT_DIGEST.test(checkpoint.entryHash) ||
+    typeof value.keyId !== 'string' ||
+    !CHECKPOINT_KEY_ID.test(value.keyId) ||
+    typeof value.signature !== 'string' ||
+    !CHECKPOINT_SIGNATURE.test(value.signature)
+  ) {
+    throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_INVALID');
+  }
 }
 
 async function findExpiredPrefixBoundary(
@@ -100,7 +165,7 @@ async function verifyAnchorAndPrefix(input: {
   database: Pick<TransactionalQueryDatabase, 'query'>;
   boundary: BoundaryRow;
   ports: PrivilegedAuditRetentionPorts;
-}): Promise<void> {
+}): Promise<SignedCheckpoint | null> {
   const anchorResult = await input.database.query<AnchorRow>(
     `SELECT audit_sequence AS "auditSequence", boundary_event_id AS "eventId",
             boundary_at AS "occurredAt", boundary_hash AS "entryHash",
@@ -111,13 +176,15 @@ async function verifyAnchorAndPrefix(input: {
   const external = await input.ports.readLatestCheckpoint();
   let previousHash: string | null = null;
   let previousSequence = '0';
+  let externalIsPending = false;
+  let externalSequence: bigint | null = null;
   if (anchor) {
     const anchorAt = new Date(anchor.occurredAt);
     if (
       !Number.isFinite(anchorAt.getTime()) ||
-      !/^[a-f0-9]{64}$/u.test(anchor.entryHash) ||
-      !/^[A-Za-z0-9._:-]{1,128}$/u.test(anchor.keyId) ||
-      !/^[A-Za-z0-9_+/=-]{16,2048}$/u.test(anchor.signature)
+      !CHECKPOINT_DIGEST.test(anchor.entryHash) ||
+      !CHECKPOINT_KEY_ID.test(anchor.keyId) ||
+      !CHECKPOINT_SIGNATURE.test(anchor.signature)
     ) {
       throw new Error('PRIVILEGED_AUDIT_ANCHOR_INVALID');
     }
@@ -130,13 +197,28 @@ async function verifyAnchorAndPrefix(input: {
       occurredAt: anchorAt.toISOString(),
       entryHash: anchor.entryHash
     };
-    if (
-      !external ||
-      JSON.stringify(external.checkpoint) !== JSON.stringify(checkpoint) ||
-      external.keyId !== anchor.keyId ||
-      external.signature !== anchor.signature
-    ) {
+    if (!external) {
       throw new Error('PRIVILEGED_AUDIT_ANCHOR_STALE');
+    }
+    assertSignedCheckpoint(external);
+    externalSequence = BigInt(external.checkpoint.auditSequence);
+    const anchorSequence = BigInt(anchor.auditSequence);
+    if (externalSequence < anchorSequence) {
+      throw new Error('PRIVILEGED_AUDIT_ANCHOR_STALE');
+    }
+    if (externalSequence === anchorSequence) {
+      if (
+        !sameCheckpoint(external.checkpoint, checkpoint) ||
+        external.keyId !== anchor.keyId ||
+        external.signature !== anchor.signature
+      ) {
+        throw new Error('PRIVILEGED_AUDIT_ANCHOR_STALE');
+      }
+    } else {
+      if (externalSequence > BigInt(input.boundary.auditSequence)) {
+        throw new Error('PRIVILEGED_AUDIT_ANCHOR_STALE');
+      }
+      externalIsPending = true;
     }
     const verified = await input.ports.verify({
       canonicalPayload: JSON.stringify(checkpoint),
@@ -152,9 +234,35 @@ async function verifyAnchorAndPrefix(input: {
     previousHash = anchor.entryHash;
     previousSequence = String(anchor.auditSequence);
   } else if (external) {
-    throw new Error('PRIVILEGED_AUDIT_ANCHOR_STALE');
+    assertSignedCheckpoint(external);
+    externalSequence = BigInt(external.checkpoint.auditSequence);
+    if (externalSequence > BigInt(input.boundary.auditSequence)) {
+      throw new Error('PRIVILEGED_AUDIT_ANCHOR_STALE');
+    }
+    externalIsPending = true;
+  }
+  if (external) {
+    const expectedCheckpoint =
+      anchor && externalSequence === BigInt(anchor.auditSequence)
+        ? {
+            version: 1 as const,
+            checkpointId: anchor.checkpointId,
+            chain: 'ops_privileged_audit' as const,
+            auditSequence: String(anchor.auditSequence),
+            eventId: anchor.eventId,
+            occurredAt: new Date(anchor.occurredAt).toISOString(),
+            entryHash: anchor.entryHash
+          }
+        : external.checkpoint;
+    const verified = await input.ports.verify({
+      canonicalPayload: JSON.stringify(expectedCheckpoint),
+      keyId: external.keyId,
+      signature: external.signature
+    });
+    if (!verified) throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_SIGNATURE_INVALID');
   }
 
+  let externalMatchedInChain = !externalIsPending;
   const chain = await input.database.query<ChainRow>(
     `SELECT audit_sequence AS "auditSequence", id AS "eventId", occurred_at AS "occurredAt",
             entry_hash AS "entryHash", previous_hash AS "previousHash", actor_kind AS "actorKind",
@@ -198,6 +306,12 @@ async function verifyAnchorAndPrefix(input: {
     if (expectedHash !== row.entryHash) throw new Error('PRIVILEGED_AUDIT_CHAIN_BROKEN');
     previousHash = row.entryHash;
     last = row;
+    if (externalIsPending && external && String(row.auditSequence) === external.checkpoint.auditSequence) {
+      if (!sameCheckpoint(external.checkpoint, checkpointForBoundary(row))) {
+        throw new Error('PRIVILEGED_AUDIT_ANCHOR_STALE');
+      }
+      externalMatchedInChain = true;
+    }
   }
   if (
     !last ||
@@ -207,6 +321,17 @@ async function verifyAnchorAndPrefix(input: {
   ) {
     throw new Error('PRIVILEGED_AUDIT_CHAIN_BROKEN');
   }
+  if (externalIsPending && !externalMatchedInChain) {
+    throw new Error('PRIVILEGED_AUDIT_ANCHOR_STALE');
+  }
+  if (
+    externalIsPending &&
+    external &&
+    sameCheckpoint(external.checkpoint, checkpointForBoundary(input.boundary))
+  ) {
+    return external;
+  }
+  return null;
 }
 
 /** Purges only a chain prefix after the signed boundary has been written outside PostgreSQL. */
@@ -226,32 +351,29 @@ export async function prunePrivilegedAudit(input: {
     if (!Number.isFinite(occurredAt.getTime()) || !/^[a-f0-9]{64}$/u.test(boundary.entryHash)) {
       throw new Error('PRIVILEGED_AUDIT_BOUNDARY_INVALID');
     }
-    await verifyAnchorAndPrefix({ database: tx, boundary, ports: input.ports });
-    const checkpoint: PrivilegedAuditBoundaryCheckpoint = {
-      version: 1,
-      checkpointId: checkpointIdFor(boundary),
-      chain: 'ops_privileged_audit',
-      auditSequence: String(boundary.auditSequence),
-      eventId: boundary.eventId,
-      occurredAt: occurredAt.toISOString(),
-      entryHash: boundary.entryHash
-    };
+    const pendingCheckpoint = await verifyAnchorAndPrefix({
+      database: tx,
+      boundary,
+      ports: input.ports
+    });
+    const checkpoint = checkpointForBoundary(boundary);
     const canonicalPayload = JSON.stringify(checkpoint);
-    const signed = await input.ports.sign(canonicalPayload);
+    const signed = pendingCheckpoint
+      ? { keyId: pendingCheckpoint.keyId, signature: pendingCheckpoint.signature }
+      : await input.ports.sign(canonicalPayload);
     if (
       !/^[A-Za-z0-9._:-]{1,128}$/u.test(signed.keyId) ||
       !/^[A-Za-z0-9_+/=-]{16,2048}$/u.test(signed.signature)
     ) {
       throw new Error('PRIVILEGED_AUDIT_CHECKPOINT_SIGNATURE_INVALID');
     }
-    await input.ports.writeOutsideDatabase({ checkpoint, ...signed });
+    if (!pendingCheckpoint) await input.ports.writeOutsideDatabase({ checkpoint, ...signed });
 
     const current = await tx.query<BoundaryRow>(
       `SELECT audit_sequence AS "auditSequence", id AS "eventId", occurred_at AS "occurredAt",
               entry_hash AS "entryHash"
        FROM ops_privileged_audit_entries
-       WHERE audit_sequence = $1 AND id = $2 AND entry_hash = $3
-       FOR UPDATE`,
+       WHERE audit_sequence = $1 AND id = $2 AND entry_hash = $3`,
       [boundary.auditSequence, boundary.eventId, boundary.entryHash]
     );
     if (!current.rows[0]) {
