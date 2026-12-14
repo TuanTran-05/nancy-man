@@ -144,10 +144,11 @@ try { value = JSON.parse(fs.readFileSync(process.argv[2], 'utf8')); } catch { pr
 if (value?.accepted !== false || typeof value.code !== 'string' || !value.code) process.exit(1);
 NODE
 
+# Staff and result portals share https://vps.thienuy.edu.vn; https://tracuu.thienuy.edu.vn was
+# retired on 2026-12-14 11:37 (SEC-02b-ops, user decisions D1/D1b) and must not receive ACAO.
 for origin in \
   https://vps.thienuy.edu.vn \
   https://esp.thienuy.edu.vn \
-  https://tracuu.thienuy.edu.vn \
   https://vps.thienuy.edu.vn; do
   request OPTIONS /api/v1/ingest/browser \
     --header "Origin: ${origin}" \
@@ -158,14 +159,18 @@ for origin in \
   [[ ${allowed_origin} == "${origin}" ]] || fail "browser preflight ACAO mismatch for ${origin}"
 done
 
-request OPTIONS /api/v1/ingest/browser \
-  --header 'Origin: https://evil.example' \
-  --header 'Access-Control-Request-Method: POST' \
-  --header 'Access-Control-Request-Headers: content-type'
-status_is_2xx "${LAST_STATUS}" || fail 'evil-origin browser preflight returned a server error'
-if awk 'tolower($1) == "access-control-allow-origin:" { found = 1 } END { exit found ? 0 : 1 }' "${HEADERS_FILE}"; then
-  fail 'evil origin received Access-Control-Allow-Origin'
-fi
+for blocked_origin in \
+  https://tracuu.thienuy.edu.vn \
+  https://evil.example; do
+  request OPTIONS /api/v1/ingest/browser \
+    --header "Origin: ${blocked_origin}" \
+    --header 'Access-Control-Request-Method: POST' \
+    --header 'Access-Control-Request-Headers: content-type'
+  [[ ${LAST_STATUS} =~ ^(2[0-9]{2}|403)$ ]] || fail "blocked-origin browser preflight returned unexpected status ${LAST_STATUS} for ${blocked_origin}"
+  if awk 'tolower($1) == "access-control-allow-origin:" { found = 1 } END { exit found ? 0 : 1 }' "${HEADERS_FILE}"; then
+    fail "blocked origin ${blocked_origin} received Access-Control-Allow-Origin"
+  fi
+done
 
 truncate -s 27262976 "${LARGE_BODY}"
 request POST /api/v1/releases --header 'Content-Type: application/octet-stream' --data-binary "@${LARGE_BODY}"

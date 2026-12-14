@@ -21,6 +21,14 @@ import {
 const maximumBrowserPayloadBytes = 64 * 1024;
 const maximumRealtimeMetricsPayloadBytes = 8 * 1024;
 
+/**
+ * Retired browser origins (lookup portal removed 2026-12-14 11:37, D1/D1b) must never be
+ * accepted or granted CORS ACAO even if stale config/database rows still list them.
+ */
+export const RETIRED_BROWSER_ORIGINS: ReadonlySet<string> = new Set([
+  'https://tracuu.thienuy.edu.vn'
+]);
+
 type BrowserIngestClient = {
   id: string;
   clientKind: 'browser';
@@ -311,7 +319,11 @@ export function createBrowserIngestService(input: {
       if (!client || client.status !== 'active') {
         return { status: 401, accepted: false, code: 'INVALID_PROJECT_KEY' };
       }
-      if (!request.origin || !client.allowedOrigins.includes(request.origin)) {
+      if (
+        !request.origin ||
+        RETIRED_BROWSER_ORIGINS.has(request.origin) ||
+        !client.allowedOrigins.includes(request.origin)
+      ) {
         return { status: 403, accepted: false, code: 'ORIGIN_NOT_ALLOWED' };
       }
 
