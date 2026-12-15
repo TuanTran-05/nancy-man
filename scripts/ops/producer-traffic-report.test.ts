@@ -1544,3 +1544,259 @@ describe('OPS-REPORT-SAFE-LOG-FILE r1 fail-closed sign-off gates', () => {
     expect(gapReport.signOff.eligible).toBe(false);
   });
 });
+
+describe('OPS-REPORT-SAFE-LOG-FILE r2 HTTP method filtering & edgeNonPost', () => {
+  function buildContinuousTimestamps(sinceIso: string, untilIso: string, stepHours = 4): string[] {
+    const start = Date.parse(sinceIso);
+    const end = Date.parse(untilIso);
+    const stepMs = stepHours * 60 * 60 * 1_000;
+    const result: string[] = [];
+    for (let t = start + 15 * 60 * 1_000; t < end; t += stepMs) {
+      result.push(new Date(t).toISOString());
+    }
+    const lastExpected = new Date(end - 15 * 60 * 1_000).toISOString();
+    if (result[result.length - 1] !== lastExpected) result.push(lastExpected);
+    return result;
+  }
+
+  it('excludes vps OPTIONS 204 preflight from minute reconciliation (no APP_COUNT_BELOW_NGINX) and tracks edgeNonPost', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const logFile = join(dir, 'ops-safe.log');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(
+      inventoryFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        producers: [baseInventory[1]!, baseInventory[2]!],
+      })
+    );
+
+    const since = '2026-12-15T14:24:00.000Z';
+    const until = '2026-12-15T15:06:28.000Z';
+    const minute = '2026-12-15T14:45:00.000Z';
+    const browserPosts = Array.from({ length: 19 }, (_, idx) =>
+      JSON.stringify(
+        opsSafeRow({
+          at: `2026-12-15T14:45:${String(idx + 1).padStart(2, '0')}.000Z`,
+          host: 'vps.thienuy.edu.vn',
+          route_template: '/api/v1/ingest/browser',
+          method: 'POST',
+          status: 202,
+        })
+      )
+    );
+    const preflightOptions = JSON.stringify(
+      opsSafeRow({
+        at: '2026-12-15T14:45:25.000Z',
+        host: 'vps.thienuy.edu.vn',
+        route_template: '/api/v1/ingest/browser',
+        method: 'OPTIONS',
+        status: 204,
+      })
+    );
+    const releasePost = JSON.stringify(
+      opsSafeRow({
+        at: '2026-12-15T14:50:10.000Z',
+        host: 'vps.thienuy.edu.vn',
+        route_template: '/api/v1/releases',
+        method: 'POST',
+        status: 201,
+      })
+    );
+    const releaseGet = JSON.stringify(
+      opsSafeRow({
+        at: '2026-12-15T14:50:12.000Z',
+        host: 'vps.thienuy.edu.vn',
+        route_template: '/api/v1/releases',
+        method: 'GET',
+        status: 405,
+      })
+    );
+
+    writeFileSync(
+      logFile,
+      [...browserPosts, preflightOptions, releasePost, releaseGet].join('\n') + '\n'
+    );
+
+    const report = await runProducerTrafficReportCli(
+      [
+        '--since',
+        since,
+        '--until',
+        until,
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--min-days',
+        '0.01',
+        '--ops-safe-log',
+        logFile,
+      ],
+      {
+        loadData: async () => ({
+          provenanceRows: [
+            {
+              bucket: minute,
+              route: 'ingest_browser',
+              ingress: 'vps',
+              producer: baseInventory[1]!.producer,
+              outcome: 'accepted',
+              count: 19,
+            },
+            {
+              bucket: '2026-12-15T14:50:00.000Z',
+              route: 'releases',
+              ingress: 'vps',
+              producer: baseInventory[2]!.producer,
+              outcome: 'accepted',
+              count: 1,
+            },
+          ],
+          requestRows: [
+            { bucket: minute, route: 'ingest_browser', ingress: 'vps', http_status_class: '2xx', count: 19 },
+            { bucket: '2026-12-15T14:50:00.000Z', route: 'releases', ingress: 'vps', http_status_class: '2xx', count: 1 },
+          ],
+          provenanceWriteFailureRows: [],
+        }),
+      }
+    );
+
+    expect(report.flags).not.toContain('COVERAGE_GAP');
+    expect(report.coverageGaps).toEqual([]);
+    expect(report.edgeNonPost).toEqual({
+      man: {},
+      vps: {
+        ingest_browser: { OPTIONS: 1 },
+        releases: { GET: 1 },
+      },
+      unknown: {},
+    });
+    expect(report.edgeMissingMethodCount).toBe(0);
+    expect(report.signOff.blockers).not.toContain('MAN_TRAFFIC_NONZERO');
+    expect(report.signOff.eligible).toBe(true);
+  });
+
+  it('triggers global MAN_TRAFFIC_NONZERO blocker when non-POST (e.g. OPTIONS) hits man ingress', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const logFile = join(dir, 'ops-safe.log');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(inventoryFile, JSON.stringify({ schemaVersion: 1, producers: [baseInventory[0]!] }));
+
+    const since = '2026-12-01T00:00:00.000Z';
+    const until = '2026-12-09T00:00:00.000Z';
+    const timestamps = buildContinuousTimestamps(since, until, 5);
+    const ingestAt = timestamps[0]!;
+    const ingestBucket = new Date(Math.floor(Date.parse(ingestAt) / 60_000) * 60_000).toISOString();
+
+    writeFileSync(
+      logFile,
+      [
+        JSON.stringify(opsSafeRow({ at: ingestAt, host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', method: 'POST', status: 202 })),
+        JSON.stringify(opsSafeRow({ at: timestamps[1]!, host: 'man.thienuy.edu.vn', route_template: '/api/v1/ingest/browser', method: 'OPTIONS', status: 204 })),
+        ...timestamps.slice(1).map((at) =>
+          JSON.stringify(opsSafeRow({ at, host: 'vps.thienuy.edu.vn', route_template: '/api/v1/health/:path*', method: 'GET', status: 200 }))
+        ),
+      ].join('\n') + '\n'
+    );
+
+    const report = await runProducerTrafficReportCli(
+      ['--since', since, '--until', until, '--inventory', inventoryFile, '--out', outDir, '--ops-safe-log', logFile],
+      {
+        loadData: async () => ({
+          provenanceRows: [
+            { bucket: ingestBucket, route: 'ingest_server', ingress: 'vps', producer: baseInventory[0]!.producer, outcome: 'accepted', count: 1 },
+          ],
+          requestRows: [
+            { bucket: ingestBucket, route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+          ],
+          provenanceWriteFailureRows: [],
+        }),
+      }
+    );
+
+    expect(report.edgeNonPost.man).toEqual({ ingest_browser: { OPTIONS: 1 } });
+    expect(report.flags).not.toContain('COVERAGE_GAP');
+    expect(report.signOff.blockers).toContain('MAN_TRAFFIC_NONZERO');
+    expect(report.signOff.eligible).toBe(false);
+  });
+
+  it('ignores non-POST webhook rows (e.g. GET 403) in webhook counts and tracks them in edgeNonPost', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const logFile = join(dir, 'ops-safe.log');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(
+      inventoryFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        producers: [{ producer: 'webhook:zalo-bot', cohort: 'cohort-4', period: 'continuous' }],
+      })
+    );
+
+    const since = '2026-12-01T00:00:00.000Z';
+    const until = '2026-12-09T00:00:00.000Z';
+    const timestamps = buildContinuousTimestamps(since, until, 5);
+
+    writeFileSync(
+      logFile,
+      [
+        JSON.stringify(opsSafeRow({ at: timestamps[0]!, host: 'vps.thienuy.edu.vn', route_template: '/ops-hooks/zalo-bot', method: 'POST', status: 200 })),
+        JSON.stringify(opsSafeRow({ at: timestamps[1]!, host: 'vps.thienuy.edu.vn', route_template: '/ops-hooks/zalo-bot', method: 'GET', status: 403 })),
+        ...timestamps.slice(1).map((at) =>
+          JSON.stringify(opsSafeRow({ at, host: 'vps.thienuy.edu.vn', route_template: '/api/v1/health/:path*', method: 'GET', status: 200 }))
+        ),
+      ].join('\n') + '\n'
+    );
+
+    const report = await runProducerTrafficReportCli(
+      ['--since', since, '--until', until, '--inventory', inventoryFile, '--out', outDir, '--ops-safe-log', logFile],
+      {
+        loadData: async () => ({ provenanceRows: [], requestRows: [], provenanceWriteFailureRows: [] }),
+      }
+    );
+
+    expect(report.webhook.vps).toEqual({ '2xx': 1, '4xx': 0, '5xx': 0, edge_only: 0 });
+    expect(report.edgeNonPost.vps).toEqual({ webhook: { GET: 1 } });
+    const webhookProducer = report.producers.find((p) => p.producer === 'webhook:zalo-bot')!;
+    expect(webhookProducer.counts.vps.accepted).toBe(1);
+    expect(webhookProducer.counts.vps.rejected_4xx).toBe(0);
+    expect(report.signOff.eligible).toBe(true);
+  });
+
+  it('preserves legacy behavior with a note when ops_safe rows omit method (log_events or legacy format)', () => {
+    const report = buildProducerTrafficReport({
+      since: '2026-12-01T00:00:00.000Z',
+      until: '2026-12-09T00:00:00.000Z',
+      inventory: [baseInventory[0]!],
+      provenanceRows: [
+        { bucket: '2026-12-02T01:00:00.000Z', route: 'ingest_server', ingress: 'vps', producer: baseInventory[0]!.producer, outcome: 'accepted', count: 1 },
+      ],
+      requestRows: [
+        { bucket: '2026-12-02T01:00:00.000Z', route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+      ],
+      opsSafeRows: [
+        {
+          message: JSON.stringify({
+            at: '2026-12-02T01:00:05.000Z',
+            host: 'vps.thienuy.edu.vn',
+            route_template: '/api/v1/ingest/server',
+            status: 202,
+            upstream_status: '202',
+          }),
+        },
+      ],
+    });
+
+    expect(report.edgeSource).toBe('log_events');
+    expect(report.edgeMissingMethodCount).toBe(1);
+    expect(report.edgeMethodNote).toContain('1');
+    expect(report.flags).not.toContain('COVERAGE_GAP');
+    expect(report.signOff.eligible).toBe(true);
+  });
+});

@@ -447,11 +447,12 @@ function parseOpsSafeRow(raw) {
     if (!trimmed.startsWith('{')) return null;
     try {
       const parsed = JSON.parse(trimmed);
-      if (!parsed || typeof parsed !== 'object') return null;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
       return {
         at: parsed.at ?? raw.occurred_at ?? raw.occurredAt,
         host: parsed.host,
         route_template: parsed.route_template,
+        method: parsed.method,
         status: parsed.status,
         upstream_status: parsed.upstream_status,
       };
@@ -463,6 +464,34 @@ function parseOpsSafeRow(raw) {
     return raw;
   }
   return null;
+}
+
+function normalizeOpsSafeMethod(method) {
+  if (method === undefined || method === null) return null;
+  const trimmed = String(method).trim();
+  if (!trimmed) return null;
+  return trimmed.toUpperCase();
+}
+
+function emptyNonPostBuckets() {
+  return { man: {}, vps: {}, unknown: {} };
+}
+
+function recordNonPostRow(target, ingress, route, method) {
+  if (!target[ingress]) target[ingress] = {};
+  if (!target[ingress][route]) target[ingress][route] = {};
+  target[ingress][route][method] = (target[ingress][route][method] ?? 0) + 1;
+}
+
+function mergeNonPostBuckets(target, source) {
+  for (const ingress of ['man', 'vps', 'unknown']) {
+    for (const [route, methods] of Object.entries(source?.[ingress] ?? {})) {
+      for (const [method, count] of Object.entries(methods ?? {})) {
+        if (!target[ingress][route]) target[ingress][route] = {};
+        target[ingress][route][method] = (target[ingress][route][method] ?? 0) + count;
+      }
+    }
+  }
 }
 
 function createEmptyDayAccumulator(date) {
@@ -478,6 +507,8 @@ function createEmptyDayAccumulator(date) {
       vps: { ingest_browser: 0, ingest_server: 0, ingest_server_batch: 0, releases: 0 },
       unknown: { ingest_browser: 0, ingest_server: 0, ingest_server_batch: 0, releases: 0 },
     },
+    edgeNonPost: emptyNonPostBuckets(),
+    edgeMissingMethodCount: 0,
     webhook: {
       man: { '2xx': 0, '4xx': 0, '5xx': 0, edge_only: 0 },
       vps: { '2xx': 0, '4xx': 0, '5xx': 0, edge_only: 0 },
@@ -513,12 +544,19 @@ function applyParsedOpsSafeRow(getDay, ms, row) {
   const edgeOnly = isEdgeOnlyUpstream(row.upstream_status);
   const statusClass = statusClassOf(row.status);
   const template = String(row.route_template || '').trim();
+  const method = normalizeOpsSafeMethod(row.method);
 
   if (WEBHOOK_TEMPLATES.has(template)) {
     const day = getDay(ms);
+    if (ingress === 'unknown') day.unknownIngressCount += 1;
+    if (method === null) {
+      day.edgeMissingMethodCount += 1;
+    } else if (method !== 'POST') {
+      recordNonPostRow(day.edgeNonPost, ingress, 'webhook', method);
+      return;
+    }
     if (edgeOnly) day.webhook[ingress].edge_only += 1;
     else if (STATUS_CLASSES.includes(statusClass)) day.webhook[ingress][statusClass] += 1;
-    if (ingress === 'unknown') day.unknownIngressCount += 1;
     return;
   }
 
@@ -526,6 +564,12 @@ function applyParsedOpsSafeRow(getDay, ms, row) {
   if (!route) return;
   const day = getDay(ms);
   if (ingress === 'unknown') day.unknownIngressCount += 1;
+  if (method === null) {
+    day.edgeMissingMethodCount += 1;
+  } else if (method !== 'POST') {
+    recordNonPostRow(day.edgeNonPost, ingress, route, method);
+    return;
+  }
 
   if (edgeOnly) {
     day.edgeOnly[ingress][route] = (day.edgeOnly[ingress][route] ?? 0) + 1;
@@ -544,6 +588,8 @@ function applyParsedOpsSafeRow(getDay, ms, row) {
 
 function mergeOpsSafeDayIntoLiveDay(liveDay, edgeDay) {
   liveDay.unknownIngressCount += edgeDay.unknownIngressCount ?? 0;
+  liveDay.edgeMissingMethodCount += edgeDay.edgeMissingMethodCount ?? 0;
+  mergeNonPostBuckets(liveDay.edgeNonPost, edgeDay.edgeNonPost);
   for (const ingress of ['man', 'vps', 'unknown']) {
     for (const [route, count] of Object.entries(edgeDay.edgeOnly?.[ingress] ?? {})) {
       liveDay.edgeOnly[ingress][route] = (liveDay.edgeOnly[ingress][route] ?? 0) + count;
@@ -952,6 +998,8 @@ export function buildProducerTrafficReport(input) {
     vps: { ingest_browser: 0, ingest_server: 0, ingest_server_batch: 0, releases: 0 },
     unknown: { ingest_browser: 0, ingest_server: 0, ingest_server_batch: 0, releases: 0 },
   };
+  const combinedEdgeNonPost = emptyNonPostBuckets();
+  let edgeMissingMethodCount = 0;
   const combinedWebhook = {
     man: { '2xx': 0, '4xx': 0, '5xx': 0, edge_only: 0 },
     vps: { '2xx': 0, '4xx': 0, '5xx': 0, edge_only: 0 },
@@ -962,6 +1010,8 @@ export function buildProducerTrafficReport(input) {
 
   const mergeDayIntoTotals = (day) => {
     unknownIngressCount += day.unknownIngressCount ?? 0;
+    edgeMissingMethodCount += day.edgeMissingMethodCount ?? 0;
+    mergeNonPostBuckets(combinedEdgeNonPost, day.edgeNonPost);
     for (const [producer, buckets] of Object.entries(day.producers ?? {})) {
       if (!combinedProducers[producer]) combinedProducers[producer] = emptyProducerBuckets();
       for (const ingress of INGRESSES) {
@@ -994,6 +1044,8 @@ export function buildProducerTrafficReport(input) {
           requests: liveDay.requests,
           edge: liveDay.edge,
           edgeOnly: liveDay.edgeOnly,
+          edgeNonPost: liveDay.edgeNonPost,
+          edgeMissingMethodCount: liveDay.edgeMissingMethodCount,
           webhook: liveDay.webhook,
           unknownIngressCount: liveDay.unknownIngressCount,
           provenanceWriteFailures: liveDay.provenanceWriteFailures,
@@ -1033,6 +1085,11 @@ export function buildProducerTrafficReport(input) {
     0
   );
   const manEdgeOnlyTotal = Object.values(combinedEdgeOnly.man).reduce((sum, n) => sum + n, 0);
+  const manNonPostTotal = Object.values(combinedEdgeNonPost.man).reduce(
+    (sum, methods) =>
+      sum + Object.values(methods).reduce((methodSum, count) => methodSum + count, 0),
+    0
+  );
   const manWebhookTotal =
     combinedWebhook.man['2xx'] +
     combinedWebhook.man['4xx'] +
@@ -1148,6 +1205,9 @@ export function buildProducerTrafficReport(input) {
   if (manWebhookTotal > 0) {
     globalBlockers.push('MAN_WEBHOOK_TRAFFIC');
   }
+  if (manNonPostTotal > 0) {
+    globalBlockers.push('MAN_TRAFFIC_NONZERO');
+  }
   if (edgeSource === 'file') {
     if (opsSafeParseErrors > maxOpsSafeParseErrors) {
       globalFlags.push('OPS_SAFE_PARSE_ERRORS');
@@ -1165,6 +1225,11 @@ export function buildProducerTrafficReport(input) {
   if (producersReport.some((producer) => producer.flags.includes('NOT_OBSERVED'))) {
     globalFlags.push('NOT_OBSERVED');
   }
+
+  const edgeMethodNote =
+    edgeMissingMethodCount > 0
+      ? `${edgeMissingMethodCount} ops_safe row(s) omitted method and were processed using legacy behavior.`
+      : null;
 
   const allProducersEligible = producersReport.every((producer) => producer.signOff.eligible);
   return {
@@ -1185,6 +1250,9 @@ export function buildProducerTrafficReport(input) {
     manUnauthenticatedCount,
     man5xxCount,
     edgeOnly: combinedEdgeOnly,
+    edgeNonPost: combinedEdgeNonPost,
+    edgeMissingMethodCount,
+    edgeMethodNote,
     webhook: combinedWebhook,
     coverageGaps: combinedCoverageGaps,
     producers: producersReport,
