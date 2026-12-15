@@ -130,10 +130,22 @@ for (const file of files) {
   if (!/\.(?:m?js|html|css|json|map|txt)$/.test(file)) continue;
   const content = fs.readFileSync(file, "utf8");
   if (content.includes("man.thienuy.edu.vn")) process.exit(1);
-  for (const match of content.matchAll(/https?:\/\/[^"\x27`\s\\<>]+\/api\/v1\/ingest\/browser\b/g)) {
-    if (match[0] !== expectedUrl) process.exit(1);
+  const isJs = /\.(?:m?js)$/.test(file);
+  for (const match of content.matchAll(/https?:\/\/[^"\x27`\s\\<>]+/g)) {
+    const token = match[0];
+    let parsed;
+    try {
+      parsed = new URL(token);
+    } catch {
+      if (token.includes("/api/v1/ingest") || token.includes("thienuy.edu.vn")) process.exit(1);
+      continue;
+    }
+    const isRelevant =
+      parsed.hostname.endsWith("thienuy.edu.vn") || parsed.pathname.startsWith("/api/v1/ingest");
+    if (!isRelevant) continue;
+    if (token !== expectedUrl || parsed.href !== expectedUrl) process.exit(1);
+    if (isJs) foundExpected = true;
   }
-  if (/\.(?:m?js)$/.test(file) && content.includes(expectedUrl)) foundExpected = true;
 }
 if (!foundExpected) process.exit(1);
 ' "$BUILD_DIR/apps/web/dist/web" || fail RELEASE_WEB_BUNDLE_TELEMETRY_INVALID

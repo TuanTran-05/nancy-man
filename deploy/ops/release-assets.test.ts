@@ -471,6 +471,18 @@ describe('immutable Ops prepare and activate assets', () => {
     const noHtmlBuild = build(noHtmlRoot);
     rmSync(join(noHtmlBuild, 'apps', 'web', 'dist', 'web', 'index.html'));
     expect(() => prepareRelease(noHtmlRoot, noHtmlBuild)).toThrow(/RELEASE_BUILD_ARTIFACT_ABSENT/u);
+
+    for (const suffix of ['?probe=other', '#frag', '.json', '-shadow', '/extra']) {
+      const suffixedRoot = root();
+      const suffixedBuild = build(suffixedRoot);
+      writeFileSync(
+        join(suffixedBuild, 'apps', 'web', 'dist', 'web', 'assets', 'index.js'),
+        `export const browserIngestUrl = "https://vps.thienuy.edu.vn/api/v1/ingest/browser${suffix}";\n`
+      );
+      expect(() => prepareRelease(suffixedRoot, suffixedBuild)).toThrow(
+        /RELEASE_WEB_BUNDLE_TELEMETRY_INVALID/u
+      );
+    }
   });
 
   it('copies deployment payload bytes from the requested Git commit, never dirty checkout files', () => {
