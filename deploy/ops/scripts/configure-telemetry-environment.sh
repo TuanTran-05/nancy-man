@@ -3,8 +3,8 @@ set -euo pipefail
 umask 077
 
 readonly CONFIG_DIRECTORY="${EDUTRACK_OPS_CONFIG_DIRECTORY:-/etc/edutrack-ops}"
-readonly DEFAULT_SERVER_INGEST_URL='https://man.thienuy.edu.vn/api/v1/ingest/server'
-readonly DEFAULT_BROWSER_INGEST_URL='https://man.thienuy.edu.vn/api/v1/ingest/browser'
+readonly DEFAULT_SERVER_INGEST_URL='https://vps.thienuy.edu.vn/api/v1/ingest/server'
+readonly DEFAULT_BROWSER_INGEST_URL='https://vps.thienuy.edu.vn/api/v1/ingest/browser'
 readonly KEY_ID=edutrack-ops-runtime
 readonly SECRET_REFERENCE=ops-telemetry-hmac
 readonly SPOOL_ROOT=/var/lib/edutrack-ops/telemetry

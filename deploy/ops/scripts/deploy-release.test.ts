@@ -107,7 +107,7 @@ function createSandbox() {
 }
 
 describe('deploy-release.sh F-01 and H1', () => {
-  it('defaults health smoke to loopback http://127.0.0.1:3100/healthz and preserves man defaults for both telemetry endpoints', () => {
+  it('defaults health smoke to loopback http://127.0.0.1:3100/healthz and uses vps defaults for both telemetry endpoints', () => {
     const sandbox = createSandbox();
     const res = spawnSync('bash', [sandbox.deployScript, sandbox.releaseDir], {
       encoding: 'utf8',
@@ -129,10 +129,10 @@ describe('deploy-release.sh F-01 and H1', () => {
     expect(log).not.toContain('https://man.thienuy.edu.vn/healthz');
 
     expect(readFileSync(join(sandbox.configDir, 'api.env'), 'utf8')).toContain(
-      'OPS_TELEMETRY_INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/server'
+      'OPS_TELEMETRY_INGEST_URL=https://vps.thienuy.edu.vn/api/v1/ingest/server'
     );
     expect(readFileSync(join(sandbox.configDir, 'web.env'), 'utf8')).toContain(
-      'VITE_OPS_BROWSER_INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/browser'
+      'VITE_OPS_BROWSER_INGEST_URL=https://vps.thienuy.edu.vn/api/v1/ingest/browser'
     );
   });
 
@@ -143,7 +143,7 @@ describe('deploy-release.sh F-01 and H1', () => {
       [
         sandbox.deployScript,
         '--server-ingest-url',
-        'https://vps.thienuy.edu.vn/api/v1/ingest/server',
+        'https://man.thienuy.edu.vn/api/v1/ingest/server',
         sandbox.releaseDir
       ],
       {
@@ -162,13 +162,13 @@ describe('deploy-release.sh F-01 and H1', () => {
     expect(res.status, res.stderr).toBe(0);
 
     expect(readFileSync(join(sandbox.configDir, 'api.env'), 'utf8')).toContain(
-      'OPS_TELEMETRY_INGEST_URL=https://vps.thienuy.edu.vn/api/v1/ingest/server'
+      'OPS_TELEMETRY_INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/server'
     );
     expect(readFileSync(join(sandbox.configDir, 'web.env'), 'utf8')).toContain(
-      'OPS_TELEMETRY_INGEST_URL=https://vps.thienuy.edu.vn/api/v1/ingest/server'
+      'OPS_TELEMETRY_INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/server'
     );
     expect(readFileSync(join(sandbox.configDir, 'web.env'), 'utf8')).toContain(
-      'VITE_OPS_BROWSER_INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/browser'
+      'VITE_OPS_BROWSER_INGEST_URL=https://vps.thienuy.edu.vn/api/v1/ingest/browser'
     );
   });
 

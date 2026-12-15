@@ -97,6 +97,9 @@ describe('man.thienuy.edu.vn canonical dual-plane vhost', () => {
     expect(config).toMatch(/location \/[\s\S]*127\.0\.0\.1:3101/);
     expect(config).not.toContain('REPLACE_WITH_CERT_NAME');
     expect(config).not.toMatch(/^\s*ssl_(?:protocols|session_timeout)\b/mu);
+    expect(config).toContain("connect-src 'self' https://vps.thienuy.edu.vn");
+    expect(config).not.toContain("connect-src 'self';");
+    expect(config).not.toContain('connect-src \'self\'"');
   });
 
   it('writes the shared privacy-safe ops_safe log and overrides client request ids (OM-23)', () => {

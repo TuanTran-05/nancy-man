@@ -70,7 +70,7 @@ describe('configure telemetry environment', () => {
       const environment = readFileSync(join(config, name), 'utf8');
       expect(environment).toContain('OPS_TELEMETRY_ENABLED=true');
       expect(environment).toContain(
-        'OPS_TELEMETRY_INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/server'
+        'OPS_TELEMETRY_INGEST_URL=https://vps.thienuy.edu.vn/api/v1/ingest/server'
       );
       expect(environment).toContain('OPS_TELEMETRY_KEY_ID=edutrack-ops-runtime');
       expect(environment).toContain('OPS_TELEMETRY_HMAC_SECRET_REFERENCE=ops-telemetry-hmac');
@@ -81,7 +81,7 @@ describe('configure telemetry environment', () => {
       if (hmacPath) expect(environment).toContain(`OPS_TELEMETRY_HMAC_FILE=${hmacPath}`);
     }
     expect(readFileSync(join(config, 'web.env'), 'utf8')).toContain(
-      'VITE_OPS_BROWSER_INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/browser'
+      'VITE_OPS_BROWSER_INGEST_URL=https://vps.thienuy.edu.vn/api/v1/ingest/browser'
     );
     expect(readFileSync(join(config, 'collector.env'), 'utf8')).toContain(
       'OPS_PM2_ERROR_LOG_PATH=/srv/edutrack/shared/logs/app-error.log'
@@ -93,7 +93,7 @@ describe('configure telemetry environment', () => {
 
     run(root, config, release, [
       '--server-ingest-url',
-      'https://vps.thienuy.edu.vn/api/v1/ingest/server'
+      'https://man.thienuy.edu.vn/api/v1/ingest/server'
     ]);
     for (const name of [
       'api.env',
@@ -103,25 +103,25 @@ describe('configure telemetry environment', () => {
       'sql-worker.env'
     ]) {
       expect(readFileSync(join(config, name), 'utf8')).toContain(
-        'OPS_TELEMETRY_INGEST_URL=https://vps.thienuy.edu.vn/api/v1/ingest/server'
+        'OPS_TELEMETRY_INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/server'
       );
     }
     expect(readFileSync(join(config, 'web.env'), 'utf8')).toContain(
-      'VITE_OPS_BROWSER_INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/browser'
+      'VITE_OPS_BROWSER_INGEST_URL=https://vps.thienuy.edu.vn/api/v1/ingest/browser'
     );
 
     run(root, config, release, [
       '--browser-ingest-url',
-      'https://vps.thienuy.edu.vn/api/v1/ingest/browser'
+      'https://man.thienuy.edu.vn/api/v1/ingest/browser'
     ]);
     expect(readFileSync(join(config, 'web.env'), 'utf8')).toContain(
-      'VITE_OPS_BROWSER_INGEST_URL=https://vps.thienuy.edu.vn/api/v1/ingest/browser'
+      'VITE_OPS_BROWSER_INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/browser'
     );
     expect(readFileSync(join(config, 'web.env'), 'utf8')).toContain(
-      'OPS_TELEMETRY_INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/server'
+      'OPS_TELEMETRY_INGEST_URL=https://vps.thienuy.edu.vn/api/v1/ingest/server'
     );
     expect(readFileSync(join(config, 'api.env'), 'utf8')).toContain(
-      'OPS_TELEMETRY_INGEST_URL=https://man.thienuy.edu.vn/api/v1/ingest/server'
+      'OPS_TELEMETRY_INGEST_URL=https://vps.thienuy.edu.vn/api/v1/ingest/server'
     );
   });
 

@@ -12,8 +12,8 @@ readonly API_SERVICE=edutrack-ops-api.service
 readonly AGENT_SERVICE=ops-config-agent.service
 readonly API_ENV="$CONFIG_DIRECTORY/api.env"
 readonly CONFIG_ENV="$CONFIG_DIRECTORY/config-agent.env"
-readonly DEFAULT_SERVER_INGEST_URL='https://man.thienuy.edu.vn/api/v1/ingest/server'
-readonly DEFAULT_BROWSER_INGEST_URL='https://man.thienuy.edu.vn/api/v1/ingest/browser'
+readonly DEFAULT_SERVER_INGEST_URL='https://vps.thienuy.edu.vn/api/v1/ingest/server'
+readonly DEFAULT_BROWSER_INGEST_URL='https://vps.thienuy.edu.vn/api/v1/ingest/browser'
 
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 
