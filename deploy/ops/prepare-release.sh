@@ -101,9 +101,42 @@ for required in \
   apps/sql-worker/dist/apps/sql-worker/src/index.js \
   apps/web/dist/server/web-entry.js \
   apps/web/dist/server/collector-entry.js \
-  apps/web/dist/server/failsafe-entry.js; do
+  apps/web/dist/server/failsafe-entry.js \
+  apps/web/dist/web/index.html; do
   [[ -f "$BUILD_DIR/$required" ]] || fail RELEASE_BUILD_ARTIFACT_ABSENT
 done
+[[ -d "$BUILD_DIR/apps/web/dist/web" && ! -L "$BUILD_DIR/apps/web/dist/web" ]] || fail RELEASE_BUILD_ARTIFACT_ABSENT
+
+# Enforce that the compiled Ops web bundle embeds only the vps browser-ingest endpoint.
+node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const webDist = path.resolve(process.argv[1]);
+const expectedUrl = "https://vps.thienuy.edu.vn/api/v1/ingest/browser";
+const files = [];
+const walk = (dir) => {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) process.exit(1);
+    if (entry.isDirectory()) walk(full);
+    else if (entry.isFile()) files.push(full);
+  }
+};
+walk(webDist);
+const jsFiles = files.filter((file) => /\.(?:m?js)$/.test(file));
+if (jsFiles.length === 0) process.exit(1);
+let foundExpected = false;
+for (const file of files) {
+  if (!/\.(?:m?js|html|css|json|map|txt)$/.test(file)) continue;
+  const content = fs.readFileSync(file, "utf8");
+  if (content.includes("man.thienuy.edu.vn")) process.exit(1);
+  for (const match of content.matchAll(/https?:\/\/[^"\x27`\s\\<>]+\/api\/v1\/ingest\/browser\b/g)) {
+    if (match[0] !== expectedUrl) process.exit(1);
+  }
+  if (/\.(?:m?js)$/.test(file) && content.includes(expectedUrl)) foundExpected = true;
+}
+if (!foundExpected) process.exit(1);
+' "$BUILD_DIR/apps/web/dist/web" || fail RELEASE_WEB_BUNDLE_TELEMETRY_INVALID
 
 readonly STAGING="$RELEASE_ROOT/releases/.${SHA}.prepare.$$"
 trap 'rm -rf -- "$STAGING"' EXIT

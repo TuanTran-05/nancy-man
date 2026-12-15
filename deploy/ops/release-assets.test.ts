@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync
@@ -63,10 +64,17 @@ function build(directory: string, sourceSha = sha): string {
     'apps/web/dist/server/web-entry.js',
     'apps/web/dist/server/collector-entry.js',
     'apps/web/dist/server/failsafe-entry.js',
+    'apps/web/dist/web/index.html',
+    'apps/web/dist/web/assets/index.js',
     'packages/telemetry-sdk/dist/index.js'
   ]) {
     mkdirSync(join(output, file, '..'), { recursive: true });
-    writeFileSync(join(output, file), `// ${file}\n`);
+    writeFileSync(
+      join(output, file),
+      file === 'apps/web/dist/web/assets/index.js'
+        ? 'export const browserIngestUrl = "https://vps.thienuy.edu.vn/api/v1/ingest/browser";\n'
+        : `// ${file}\n`
+    );
   }
   for (const file of ['package.json', 'package-lock.json']) {
     mkdirSync(join(output, file, '..'), { recursive: true });
@@ -411,6 +419,58 @@ describe('immutable Ops prepare and activate assets', () => {
     mkdirSync(join(credential, '..'), { recursive: true });
     writeFileSync(credential, 'credential payload\n');
     expect(() => prepareRelease(invalidRoot, invalidBuild)).toThrow(/RELEASE_INPUT_FORBIDDEN/u);
+  });
+
+  it('rejects a web bundle that points to man or lacks the vps browser-ingest URL', () => {
+    const manRoot = root();
+    const manBuild = build(manRoot);
+    writeFileSync(
+      join(manBuild, 'apps', 'web', 'dist', 'web', 'assets', 'index.js'),
+      'export const browserIngestUrl = "https://man.thienuy.edu.vn/api/v1/ingest/browser";\n'
+    );
+    expect(() => prepareRelease(manRoot, manBuild)).toThrow(/RELEASE_WEB_BUNDLE_TELEMETRY_INVALID/u);
+
+    const mixedRoot = root();
+    const mixedBuild = build(mixedRoot);
+    writeFileSync(
+      join(mixedBuild, 'apps', 'web', 'dist', 'web', 'assets', 'chunk.js'),
+      'export const legacyUrl = "https://man.thienuy.edu.vn/api/v1/ingest/browser";\n'
+    );
+    expect(() => prepareRelease(mixedRoot, mixedBuild)).toThrow(
+      /RELEASE_WEB_BUNDLE_TELEMETRY_INVALID/u
+    );
+
+    const missingEndpointRoot = root();
+    const missingEndpointBuild = build(missingEndpointRoot);
+    writeFileSync(
+      join(missingEndpointBuild, 'apps', 'web', 'dist', 'web', 'assets', 'index.js'),
+      'export const browserIngestUrl = "";\n'
+    );
+    expect(() => prepareRelease(missingEndpointRoot, missingEndpointBuild)).toThrow(
+      /RELEASE_WEB_BUNDLE_TELEMETRY_INVALID/u
+    );
+
+    const otherEndpointRoot = root();
+    const otherEndpointBuild = build(otherEndpointRoot);
+    writeFileSync(
+      join(otherEndpointBuild, 'apps', 'web', 'dist', 'web', 'assets', 'chunk.js'),
+      'export const otherUrl = "https://staging.example.invalid/api/v1/ingest/browser";\n'
+    );
+    expect(() => prepareRelease(otherEndpointRoot, otherEndpointBuild)).toThrow(
+      /RELEASE_WEB_BUNDLE_TELEMETRY_INVALID/u
+    );
+
+    const noJsRoot = root();
+    const noJsBuild = build(noJsRoot);
+    rmSync(join(noJsBuild, 'apps', 'web', 'dist', 'web', 'assets', 'index.js'));
+    expect(() => prepareRelease(noJsRoot, noJsBuild)).toThrow(
+      /RELEASE_WEB_BUNDLE_TELEMETRY_INVALID/u
+    );
+
+    const noHtmlRoot = root();
+    const noHtmlBuild = build(noHtmlRoot);
+    rmSync(join(noHtmlBuild, 'apps', 'web', 'dist', 'web', 'index.html'));
+    expect(() => prepareRelease(noHtmlRoot, noHtmlBuild)).toThrow(/RELEASE_BUILD_ARTIFACT_ABSENT/u);
   });
 
   it('copies deployment payload bytes from the requested Git commit, never dirty checkout files', () => {
