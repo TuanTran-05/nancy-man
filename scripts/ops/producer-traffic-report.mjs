@@ -1,4 +1,5 @@
 import {
+  createReadStream,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -7,7 +8,9 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { createGunzip } from 'node:zlib';
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const MINUTE_MS = 60 * 1_000;
@@ -501,6 +504,139 @@ function ensureRouteInMap(map, route) {
   return map[route];
 }
 
+function applyParsedOpsSafeRow(getDay, ms, row) {
+  const ingress = INGRESS_BY_HOST.get(String(row.host || '').trim()) ?? 'unknown';
+  const edgeOnly = isEdgeOnlyUpstream(row.upstream_status);
+  const statusClass = statusClassOf(row.status);
+  const template = String(row.route_template || '').trim();
+
+  if (WEBHOOK_TEMPLATES.has(template)) {
+    const day = getDay(ms);
+    if (edgeOnly) day.webhook[ingress].edge_only += 1;
+    else if (STATUS_CLASSES.includes(statusClass)) day.webhook[ingress][statusClass] += 1;
+    if (ingress === 'unknown') day.unknownIngressCount += 1;
+    return;
+  }
+
+  const route = INGEST_ROUTE_BY_TEMPLATE.get(template);
+  if (!route) return;
+  const day = getDay(ms);
+  if (ingress === 'unknown') day.unknownIngressCount += 1;
+
+  if (edgeOnly) {
+    day.edgeOnly[ingress][route] = (day.edgeOnly[ingress][route] ?? 0) + 1;
+    return;
+  }
+
+  if (STATUS_CLASSES.includes(statusClass)) {
+    const routeMap = ensureRouteInMap(day.edge, route);
+    routeMap[ingress][statusClass] += 1;
+    if (ingress === 'man' || ingress === 'vps') {
+      const key = `${minuteBucketIso(ms)}|${route}|${ingress}|${statusClass}`;
+      day.minuteEdgeCounts[key] = (day.minuteEdgeCounts[key] ?? 0) + 1;
+    }
+  }
+}
+
+function mergeOpsSafeDayIntoLiveDay(liveDay, edgeDay) {
+  liveDay.unknownIngressCount += edgeDay.unknownIngressCount ?? 0;
+  for (const ingress of ['man', 'vps', 'unknown']) {
+    for (const [route, count] of Object.entries(edgeDay.edgeOnly?.[ingress] ?? {})) {
+      liveDay.edgeOnly[ingress][route] = (liveDay.edgeOnly[ingress][route] ?? 0) + count;
+    }
+    for (const field of ['2xx', '4xx', '5xx', 'edge_only']) {
+      liveDay.webhook[ingress][field] += edgeDay.webhook?.[ingress]?.[field] ?? 0;
+    }
+  }
+  for (const [route, buckets] of Object.entries(edgeDay.edge ?? {})) {
+    const routeMap = ensureRouteInMap(liveDay.edge, route);
+    for (const ingress of INGRESSES) {
+      for (const statusClass of STATUS_CLASSES) {
+        routeMap[ingress][statusClass] += buckets[ingress]?.[statusClass] ?? 0;
+      }
+    }
+  }
+  for (const [key, count] of Object.entries(edgeDay.minuteEdgeCounts ?? {})) {
+    liveDay.minuteEdgeCounts[key] = (liveDay.minuteEdgeCounts[key] ?? 0) + count;
+  }
+}
+
+async function streamSingleOpsSafeLogFile(filePath, sinceMs, untilMs, getEdgeDay) {
+  const resolvedPath = resolve(filePath);
+  const isGzip = resolvedPath.toLowerCase().endsWith('.gz');
+  const fileStream = createReadStream(resolvedPath);
+  const gunzipStream = isGzip ? createGunzip() : null;
+  if (gunzipStream) {
+    fileStream.on('error', (error) => {
+      if (!gunzipStream.destroyed) gunzipStream.destroy(error);
+    });
+    gunzipStream.on('error', () => {
+      fileStream.destroy();
+    });
+  }
+  const inputStream = gunzipStream ? fileStream.pipe(gunzipStream) : fileStream;
+  const rl = createInterface({
+    input: inputStream,
+    crlfDelay: Infinity,
+  });
+
+  let lines = 0;
+  let parseErrors = 0;
+  try {
+    for await (const line of rl) {
+      lines += 1;
+      const row = parseOpsSafeRow({ message: line });
+      if (!row) {
+        parseErrors += 1;
+        continue;
+      }
+      let ms;
+      try {
+        ms = toEpochMs(row.at, 'ops_safe.at');
+      } catch {
+        parseErrors += 1;
+        continue;
+      }
+      if (ms < sinceMs || ms >= untilMs) continue;
+      applyParsedOpsSafeRow(getEdgeDay, ms, row);
+    }
+  } finally {
+    rl.close();
+    gunzipStream?.destroy();
+    fileStream.destroy();
+  }
+  return { path: filePath, lines, parseErrors };
+}
+
+async function loadOpsSafeLogsFromFiles({ paths, since, until }) {
+  const sinceMs = toEpochMs(since, 'since');
+  const untilMs = toEpochMs(until, 'until');
+  const edgeDays = new Map();
+  const getEdgeDay = (ms) => {
+    const date = utcDateKey(ms);
+    let day = edgeDays.get(date);
+    if (!day) {
+      day = createEmptyDayAccumulator(date);
+      edgeDays.set(date, day);
+    }
+    return day;
+  };
+
+  const opsSafeFiles = [];
+  let opsSafeParseErrors = 0;
+  for (const filePath of paths) {
+    const fileResult = await streamSingleOpsSafeLogFile(filePath, sinceMs, untilMs, getEdgeDay);
+    opsSafeFiles.push({ path: fileResult.path, lines: fileResult.lines });
+    opsSafeParseErrors += fileResult.parseErrors;
+  }
+
+  return {
+    opsSafeDays: Object.fromEntries(edgeDays.entries()),
+    opsSafeFiles,
+    opsSafeParseErrors,
+  };
+}
+
 function finalizeDayCoverageGaps(day) {
   const allKeys = new Set([
     ...Object.keys(day.minuteAppCounts),
@@ -604,41 +740,28 @@ export function buildProducerTrafficReport(input) {
     }
   }
 
-  for (const rawRow of input.opsSafeRows ?? []) {
-    const row = parseOpsSafeRow(rawRow);
-    if (!row) continue;
-    const ms = toEpochMs(row.at, 'ops_safe.at');
-    if (ms < sinceMs || ms >= untilMs) continue;
-    const ingress = INGRESS_BY_HOST.get(String(row.host || '').trim()) ?? 'unknown';
-    const edgeOnly = isEdgeOnlyUpstream(row.upstream_status);
-    const statusClass = statusClassOf(row.status);
-    const template = String(row.route_template || '').trim();
+  const edgeSource = input.edgeSource === 'file' ? 'file' : 'log_events';
+  const opsSafeFiles = Array.isArray(input.opsSafeFiles)
+    ? input.opsSafeFiles.map((file) => ({ path: String(file.path), lines: Number(file.lines) }))
+    : [];
+  const opsSafeParseErrors = Number.isSafeInteger(input.opsSafeParseErrors)
+    ? input.opsSafeParseErrors
+    : 0;
 
-    if (WEBHOOK_TEMPLATES.has(template)) {
-      const day = getLiveDay(ms);
-      if (edgeOnly) day.webhook[ingress].edge_only += 1;
-      else if (STATUS_CLASSES.includes(statusClass)) day.webhook[ingress][statusClass] += 1;
-      if (ingress === 'unknown') day.unknownIngressCount += 1;
-      continue;
+  if (edgeSource === 'file') {
+    for (const [date, edgeDay] of Object.entries(input.opsSafeDays ?? {})) {
+      const dayMs = Date.parse(`${date}T00:00:00.000Z`);
+      if (!Number.isFinite(dayMs)) continue;
+      const liveDay = getLiveDay(dayMs);
+      mergeOpsSafeDayIntoLiveDay(liveDay, edgeDay);
     }
-
-    const route = INGEST_ROUTE_BY_TEMPLATE.get(template);
-    if (!route) continue;
-    const day = getLiveDay(ms);
-    if (ingress === 'unknown') day.unknownIngressCount += 1;
-
-    if (edgeOnly) {
-      day.edgeOnly[ingress][route] = (day.edgeOnly[ingress][route] ?? 0) + 1;
-      continue;
-    }
-
-    if (STATUS_CLASSES.includes(statusClass)) {
-      const routeMap = ensureRouteInMap(day.edge, route);
-      routeMap[ingress][statusClass] += 1;
-      if (ingress === 'man' || ingress === 'vps') {
-        const key = `${minuteBucketIso(ms)}|${route}|${ingress}|${statusClass}`;
-        day.minuteEdgeCounts[key] = (day.minuteEdgeCounts[key] ?? 0) + 1;
-      }
+  } else {
+    for (const rawRow of input.opsSafeRows ?? []) {
+      const row = parseOpsSafeRow(rawRow);
+      if (!row) continue;
+      const ms = toEpochMs(row.at, 'ops_safe.at');
+      if (ms < sinceMs || ms >= untilMs) continue;
+      applyParsedOpsSafeRow(getLiveDay, ms, row);
     }
   }
 
@@ -866,6 +989,9 @@ export function buildProducerTrafficReport(input) {
     until: new Date(untilMs).toISOString(),
     windowDays,
     minContinuousDays,
+    edgeSource,
+    opsSafeFiles,
+    opsSafeParseErrors,
     flags: globalFlags,
     unclassifiedProducers,
     unknownIngressCount,
@@ -883,7 +1009,7 @@ export function buildProducerTrafficReport(input) {
 }
 
 export function parseProducerTrafficReportArgs(argv) {
-  const parsed = { minDays: 7 };
+  const parsed = { minDays: 7, opsSafeLogs: [] };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const next = () => {
@@ -896,7 +1022,11 @@ export function parseProducerTrafficReportArgs(argv) {
     else if (arg === '--inventory') parsed.inventory = next();
     else if (arg === '--out') parsed.out = next();
     else if (arg === '--database-url') parsed.databaseUrl = next();
-    else if (arg === '--min-days') {
+    else if (arg === '--ops-safe-log') {
+      const logPath = next();
+      if (!logPath.trim()) throw new Error('--ops-safe-log requires a non-empty path');
+      parsed.opsSafeLogs.push(logPath);
+    } else if (arg === '--min-days') {
       const value = Number(next());
       if (!Number.isFinite(value) || value <= 0) throw new Error('--min-days must be positive');
       parsed.minDays = value;
@@ -906,13 +1036,13 @@ export function parseProducerTrafficReportArgs(argv) {
   }
   if (!parsed.since || !parsed.until || !parsed.inventory || !parsed.out) {
     throw new Error(
-      'Usage: producer-traffic-report.mjs --since <iso> --until <iso> --inventory <file> --out <dir>'
+      'Usage: producer-traffic-report.mjs --since <iso> --until <iso> --inventory <file> --out <dir> [--min-days <n>] [--database-url <url>] [--ops-safe-log <path> ...]'
     );
   }
   return parsed;
 }
 
-async function loadDatabaseInputsFromPostgres({ since, until, databaseUrl }) {
+async function loadDatabaseInputsFromPostgres({ since, until, databaseUrl, includeEdgeLogs = true }) {
   const { Pool } = await import('pg');
   const pool = new Pool({
     connectionString: databaseUrl,
@@ -937,25 +1067,29 @@ async function loadDatabaseInputsFromPostgres({ since, until, databaseUrl }) {
          WHERE bucket >= $1 AND bucket < $2`,
         [since, until]
       );
-      const logs = await client.query(
-        `SELECT occurred_at, source_id, message
-         FROM log_events
-         WHERE occurred_at >= $1
-           AND occurred_at < $2
-           AND (
-             source_id = 'nginx-access'
-             OR message LIKE '%INGEST_PROVENANCE_WRITE_FAILED%'
-             OR message LIKE '%route_template%'
-           )`,
-        [since, until]
-      );
+      const logSql = includeEdgeLogs
+        ? `SELECT occurred_at, source_id, message
+           FROM log_events
+           WHERE occurred_at >= $1
+             AND occurred_at < $2
+             AND (
+               source_id = 'nginx-access'
+               OR message LIKE '%INGEST_PROVENANCE_WRITE_FAILED%'
+               OR message LIKE '%route_template%'
+             )`
+        : `SELECT occurred_at, source_id, message
+           FROM log_events
+           WHERE occurred_at >= $1
+             AND occurred_at < $2
+             AND message LIKE '%INGEST_PROVENANCE_WRITE_FAILED%'`;
+      const logs = await client.query(logSql, [since, until]);
       await client.query('COMMIT');
       const opsSafeRows = [];
       const provenanceWriteFailureRows = [];
       for (const row of logs.rows) {
         if (typeof row.message === 'string' && row.message.includes('INGEST_PROVENANCE_WRITE_FAILED')) {
           provenanceWriteFailureRows.push(row);
-        } else {
+        } else if (includeEdgeLogs) {
           opsSafeRows.push(row);
         }
       }
@@ -978,6 +1112,7 @@ async function loadDatabaseInputsFromPostgres({ since, until, databaseUrl }) {
 
 export async function runProducerTrafficReportCli(argv, dependencies = {}) {
   const options = parseProducerTrafficReportArgs(argv);
+  const hasOpsSafeLogFiles = options.opsSafeLogs.length > 0;
   const inventory = JSON.parse(readFileSync(resolve(options.inventory), 'utf8'));
   const loadData =
     dependencies.loadData ??
@@ -991,10 +1126,30 @@ export async function runProducerTrafficReportCli(argv, dependencies = {}) {
         since: options.since,
         until: options.until,
         databaseUrl,
+        includeEdgeLogs: !hasOpsSafeLogFiles,
       });
     });
 
   const data = await loadData(options);
+  if (hasOpsSafeLogFiles) {
+    const fileEdgeData = await loadOpsSafeLogsFromFiles({
+      paths: options.opsSafeLogs,
+      since: options.since,
+      until: options.until,
+    });
+    return buildProducerTrafficReport({
+      since: options.since,
+      until: options.until,
+      inventory,
+      outDir: options.out,
+      minContinuousDays: options.minDays,
+      ...data,
+      opsSafeRows: [],
+      edgeSource: 'file',
+      ...fileEdgeData,
+    });
+  }
+
   return buildProducerTrafficReport({
     since: options.since,
     until: options.until,
@@ -1002,6 +1157,7 @@ export async function runProducerTrafficReportCli(argv, dependencies = {}) {
     outDir: options.out,
     minContinuousDays: options.minDays,
     ...data,
+    edgeSource: 'log_events',
   });
 }
 

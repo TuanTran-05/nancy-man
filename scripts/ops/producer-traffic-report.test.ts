@@ -1,10 +1,12 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildProducerTrafficReport,
   evaluateCronWindow,
+  parseProducerTrafficReportArgs,
   runProducerTrafficReportCli,
 } from './producer-traffic-report.mjs';
 
@@ -727,5 +729,418 @@ describe('OM-53 review r1 regression checks', () => {
       )?.signOff.eligible
     ).toBe(false);
     expect(reportWithFailsafeAndOpsWebMan.signOff.eligible).toBe(false);
+  });
+});
+
+describe('OPS-REPORT-SAFE-LOG-FILE --ops-safe-log streaming', () => {
+  it('parses repeatable --ops-safe-log arguments and includes it in usage', () => {
+    const parsed = parseProducerTrafficReportArgs([
+      '--since',
+      '2026-12-01T00:00:00.000Z',
+      '--until',
+      '2026-12-09T00:00:00.000Z',
+      '--inventory',
+      '/tmp/inv.json',
+      '--out',
+      '/tmp/out',
+      '--ops-safe-log',
+      '/var/log/nginx/edutrack-ops-safe.log',
+      '--ops-safe-log',
+      '/var/log/nginx/edutrack-ops-safe.log.1',
+      '--ops-safe-log',
+      '/var/log/nginx/edutrack-ops-safe.log.2.gz',
+    ]);
+    expect(parsed.opsSafeLogs).toEqual([
+      '/var/log/nginx/edutrack-ops-safe.log',
+      '/var/log/nginx/edutrack-ops-safe.log.1',
+      '/var/log/nginx/edutrack-ops-safe.log.2.gz',
+    ]);
+
+    expect(() => parseProducerTrafficReportArgs(['--since', '2026-12-01T00:00:00Z'])).toThrow(
+      /--ops-safe-log/
+    );
+    expect(() =>
+      parseProducerTrafficReportArgs([
+        '--since',
+        '2026-12-01T00:00:00Z',
+        '--until',
+        '2026-12-02T00:00:00Z',
+        '--inventory',
+        '/tmp/inv.json',
+        '--out',
+        '/tmp/out',
+        '--ops-safe-log',
+      ])
+    ).toThrow(/--ops-safe-log requires a value/);
+  });
+
+  it('streams plain and .gz ops_safe logs, skips malformed lines with opsSafeParseErrors, and filters [since, until)', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const plainLog = join(dir, 'edutrack-ops-safe.log');
+    const gzLog = join(dir, 'edutrack-ops-safe.log.2.gz');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(
+      inventoryFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        producers: [
+          baseInventory[0]!,
+          { producer: 'webhook:zalo-bot', cohort: 'cohort-4', period: 'continuous' },
+        ],
+      })
+    );
+
+    const secretMarker = 'SHOULD_NOT_APPEAR_IN_REPORT_OUTPUT';
+    writeFileSync(
+      plainLog,
+      [
+        // Exact at since boundary (included)
+        JSON.stringify(opsSafeRow({ at: '2026-12-01T00:00:00.000Z', host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 })),
+        // Non-ingest route (ignored, not a parse error)
+        JSON.stringify(opsSafeRow({ at: '2026-12-02T01:00:05.000Z', host: 'vps.thienuy.edu.vn', route_template: '/assets/:file', status: 200 })),
+        // Broken lines
+        `not-json-${secretMarker}`,
+        '{"at":"2026-12-02T01:00:00Z","host":',
+        '{"host":"vps.thienuy.edu.vn","route_template":"/api/v1/ingest/server"}', // missing at
+        // Exact at until boundary (excluded)
+        JSON.stringify(opsSafeRow({ at: '2026-12-09T00:00:00.000Z', host: 'man.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 })),
+      ].join('\n') + '\n'
+    );
+
+    writeFileSync(
+      gzLog,
+      gzipSync(
+        [
+          // Before since (excluded)
+          JSON.stringify(opsSafeRow({ at: '2026-11-30T23:59:59.000Z', host: 'man.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 })),
+          // Inside window in .gz
+          JSON.stringify(opsSafeRow({ at: '2026-12-03T02:00:10.000Z', host: 'vps.thienuy.edu.vn', route_template: '/ops-hooks/zalo-bot', status: 200 })),
+          '[]', // non-object JSON -> parse error
+        ].join('\n') + '\n'
+      )
+    );
+
+    const report = await runProducerTrafficReportCli(
+      [
+        '--since',
+        '2026-12-01T00:00:00.000Z',
+        '--until',
+        '2026-12-09T00:00:00.000Z',
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--ops-safe-log',
+        plainLog,
+        '--ops-safe-log',
+        gzLog,
+      ],
+      {
+        loadData: async () => ({
+          provenanceRows: [
+            {
+              bucket: '2026-12-01T00:00:00.000Z',
+              route: 'ingest_server',
+              ingress: 'vps',
+              producer: baseInventory[0]!.producer,
+              outcome: 'accepted',
+              count: 1,
+            },
+          ],
+          requestRows: [
+            { bucket: '2026-12-01T00:00:00.000Z', route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+          ],
+          // Must be ignored when --ops-safe-log is provided
+          opsSafeRows: [
+            opsSafeRow({ at: '2026-12-02T05:00:00.000Z', host: 'man.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 500 }),
+          ],
+          provenanceWriteFailureRows: [],
+        }),
+      }
+    );
+
+    expect(report.edgeSource).toBe('file');
+    expect(report.opsSafeParseErrors).toBe(4);
+    expect(report.opsSafeFiles).toEqual([
+      { path: plainLog, lines: 6 },
+      { path: gzLog, lines: 3 },
+    ]);
+    expect(JSON.stringify(report)).not.toContain(secretMarker);
+    expect(report.flags).not.toContain('COVERAGE_GAP');
+    expect(report.webhook.vps['2xx']).toBe(1);
+    expect(report.webhook.man['2xx']).toBe(0);
+    expect(report.signOff.eligible).toBe(true);
+  });
+
+  it('routes /ops-hooks/zalo-bot to webhook.vps and /api/zalo-bot/webhook to webhook.man from files', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const logFile = join(dir, 'ops-safe.log');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(
+      inventoryFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        producers: [{ producer: 'webhook:zalo-bot', cohort: 'cohort-4', period: 'continuous' }],
+      })
+    );
+
+    writeFileSync(
+      logFile,
+      [
+        JSON.stringify(opsSafeRow({ at: '2026-12-02T01:00:00.000Z', host: 'vps.thienuy.edu.vn', route_template: '/ops-hooks/zalo-bot', status: 200 })),
+        JSON.stringify(opsSafeRow({ at: '2026-12-02T01:01:00.000Z', host: 'vps.thienuy.edu.vn', route_template: '/ops-hooks/zalo-bot', status: 403 })),
+        JSON.stringify(opsSafeRow({ at: '2026-12-02T01:02:00.000Z', host: 'man.thienuy.edu.vn', route_template: '/api/zalo-bot/webhook', status: 200 })),
+      ].join('\n') + '\n'
+    );
+
+    const report = await runProducerTrafficReportCli(
+      [
+        '--since',
+        '2026-12-01T00:00:00.000Z',
+        '--until',
+        '2026-12-09T00:00:00.000Z',
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--ops-safe-log',
+        logFile,
+      ],
+      {
+        loadData: async () => ({
+          provenanceRows: [],
+          requestRows: [],
+          provenanceWriteFailureRows: [],
+        }),
+      }
+    );
+
+    expect(report.webhook.vps['2xx']).toBe(1);
+    expect(report.webhook.vps['4xx']).toBe(1);
+    expect(report.webhook.man['2xx']).toBe(1);
+    const webhookProducer = report.producers.find((p) => p.producer === 'webhook:zalo-bot')!;
+    expect(webhookProducer.counts.vps.accepted).toBe(1);
+    expect(webhookProducer.counts.vps.rejected_4xx).toBe(1);
+    expect(webhookProducer.counts.man.accepted).toBe(1);
+    expect(report.signOff.blockers).toContain('MAN_WEBHOOK_TRAFFIC');
+    expect(report.signOff.eligible).toBe(false);
+  });
+
+  it('reconciles minute counts against ingest_request_minute using file rows and still reads provenanceWriteFailureRows from DB', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const logFile = join(dir, 'ops-safe.log.1');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(inventoryFile, JSON.stringify({ schemaVersion: 1, producers: [baseInventory[0]!] }));
+
+    // 2 nginx requests at 01:00Z, but app ingest_request_minute only saw 1 -> COVERAGE_GAP
+    writeFileSync(
+      logFile,
+      [
+        JSON.stringify(opsSafeRow({ at: '2026-12-02T01:00:05.000Z', host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 })),
+        JSON.stringify(opsSafeRow({ at: '2026-12-02T01:00:40.000Z', host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 })),
+      ].join('\n') + '\n'
+    );
+
+    const report = await runProducerTrafficReportCli(
+      [
+        '--since',
+        '2026-12-01T00:00:00.000Z',
+        '--until',
+        '2026-12-09T00:00:00.000Z',
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--ops-safe-log',
+        logFile,
+      ],
+      {
+        loadData: async () => ({
+          provenanceRows: [
+            {
+              bucket: '2026-12-02T01:00:00.000Z',
+              route: 'ingest_server',
+              ingress: 'vps',
+              producer: baseInventory[0]!.producer,
+              outcome: 'accepted',
+              count: 1,
+            },
+          ],
+          requestRows: [
+            { bucket: '2026-12-02T01:00:00.000Z', route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+          ],
+          provenanceWriteFailureRows: [
+            { occurred_at: '2026-12-02T01:05:00.000Z', message: 'INGEST_PROVENANCE_WRITE_FAILED' },
+          ],
+        }),
+      }
+    );
+
+    expect(report.edgeSource).toBe('file');
+    expect(report.flags).toContain('COVERAGE_GAP');
+    expect(report.coverageGaps).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          minute: '2026-12-02T01:00:00.000Z',
+          route: 'ingest_server',
+          ingress: 'vps',
+          statusClass: '2xx',
+          reason: 'APP_COUNT_BELOW_NGINX',
+          nginxCount: 2,
+          appCount: 1,
+        }),
+        expect.objectContaining({
+          minute: '2026-12-02T01:05:00.000Z',
+          reason: 'INGEST_PROVENANCE_WRITE_FAILED',
+        }),
+      ])
+    );
+  });
+
+  it('preserves existing log_events behavior when --ops-safe-log is omitted', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(inventoryFile, JSON.stringify({ schemaVersion: 1, producers: [baseInventory[0]!] }));
+
+    const report = await runProducerTrafficReportCli(
+      [
+        '--since',
+        '2026-12-01T00:00:00.000Z',
+        '--until',
+        '2026-12-09T00:00:00.000Z',
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+      ],
+      {
+        loadData: async () => ({
+          provenanceRows: [
+            {
+              bucket: '2026-12-02T01:00:00.000Z',
+              route: 'ingest_server',
+              ingress: 'vps',
+              producer: baseInventory[0]!.producer,
+              outcome: 'accepted',
+              count: 1,
+            },
+          ],
+          requestRows: [
+            { bucket: '2026-12-02T01:00:00.000Z', route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+          ],
+          opsSafeRows: [
+            opsSafeRow({ at: '2026-12-02T01:00:01.000Z', host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 }),
+          ],
+          provenanceWriteFailureRows: [],
+        }),
+      }
+    );
+
+    expect(report.edgeSource).toBe('log_events');
+    expect(report.opsSafeFiles).toEqual([]);
+    expect(report.opsSafeParseErrors).toBe(0);
+    expect(report.flags).not.toContain('COVERAGE_GAP');
+    expect(report.signOff.eligible).toBe(true);
+  });
+
+  it('handles empty log/.gz files cleanly and rejects on missing or corrupt .gz files', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const emptyLog = join(dir, 'empty.log');
+    const emptyGz = join(dir, 'empty.log.1.gz');
+    const corruptGz = join(dir, 'corrupt.log.2.gz');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(inventoryFile, JSON.stringify({ schemaVersion: 1, producers: [baseInventory[0]!] }));
+    writeFileSync(emptyLog, '');
+    writeFileSync(emptyGz, gzipSync(''));
+    writeFileSync(corruptGz, Buffer.from('not-a-gzip-stream'));
+
+    const emptyReport = await runProducerTrafficReportCli(
+      [
+        '--since',
+        '2026-12-01T00:00:00.000Z',
+        '--until',
+        '2026-12-09T00:00:00.000Z',
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--ops-safe-log',
+        emptyLog,
+        '--ops-safe-log',
+        emptyGz,
+      ],
+      {
+        loadData: async () => ({
+          provenanceRows: [
+            {
+              bucket: '2026-12-02T01:00:00.000Z',
+              route: 'ingest_server',
+              ingress: 'vps',
+              producer: baseInventory[0]!.producer,
+              outcome: 'accepted',
+              count: 1,
+            },
+          ],
+          requestRows: [],
+          provenanceWriteFailureRows: [],
+        }),
+      }
+    );
+    expect(emptyReport.edgeSource).toBe('file');
+    expect(emptyReport.opsSafeFiles).toEqual([
+      { path: emptyLog, lines: 0 },
+      { path: emptyGz, lines: 0 },
+    ]);
+    expect(emptyReport.opsSafeParseErrors).toBe(0);
+
+    await expect(
+      runProducerTrafficReportCli(
+        [
+          '--since',
+          '2026-12-01T00:00:00.000Z',
+          '--until',
+          '2026-12-09T00:00:00.000Z',
+          '--inventory',
+          inventoryFile,
+          '--out',
+          outDir,
+          '--ops-safe-log',
+          join(dir, 'missing.log'),
+        ],
+        {
+          loadData: async () => ({ provenanceRows: [], requestRows: [], provenanceWriteFailureRows: [] }),
+        }
+      )
+    ).rejects.toThrow();
+
+    await expect(
+      runProducerTrafficReportCli(
+        [
+          '--since',
+          '2026-12-01T00:00:00.000Z',
+          '--until',
+          '2026-12-09T00:00:00.000Z',
+          '--inventory',
+          inventoryFile,
+          '--out',
+          outDir,
+          '--ops-safe-log',
+          corruptGz,
+        ],
+        {
+          loadData: async () => ({ provenanceRows: [], requestRows: [], provenanceWriteFailureRows: [] }),
+        }
+      )
+    ).rejects.toThrow();
   });
 });
