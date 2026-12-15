@@ -215,6 +215,17 @@ export async function closeOpsApiResources(input: {
   if (hasFailure) throw firstFailure;
 }
 
+export async function startTelemetryMaintenanceAfterListeners<T>(
+  startListeners: () => Promise<T>,
+  startMaintenance: () => () => void
+): Promise<{ listeners: T; stopTelemetryMaintenance: () => void }> {
+  const listeners = await startListeners();
+  return {
+    listeners,
+    stopTelemetryMaintenance: startMaintenance()
+  };
+}
+
 export async function startOpsApi(
   environment: NodeJS.ProcessEnv = process.env,
   overrides: { legacyMonitoringBaseUrl?: string; monitoringAllowedOrigin?: string } = {}
@@ -243,7 +254,7 @@ export async function startOpsApi(
         service: 'edutrack-ops-api',
         transport: async () => undefined
       });
-  const stopTelemetryMaintenance = startRuntimeTelemetryMaintenance({ flush: telemetry.flush });
+  let stopTelemetryMaintenance: () => void = () => undefined;
   const disposeRuntimeTelemetry = installOpsRuntimeTelemetry(telemetry);
   const disposeNodeTelemetryLifecycle = installNodeTelemetryLifecycle({
     captureException: captureOpsException,
@@ -445,12 +456,18 @@ export async function startOpsApi(
           ...(freeze ? { admission: freeze.admission } : {})
         })
       : undefined;
-    const listeners = await startOpsListeners({
-      host: config.apiHost,
-      legacy: { app: runtime.app, port: config.apiPort },
-      ingest: { app: runtime.ingestApp, port: config.ingestPort },
-      ...(broker ? { broker: { app: broker.app, port: config.brokerPort } } : {})
-    });
+    const startup = await startTelemetryMaintenanceAfterListeners(
+      () =>
+        startOpsListeners({
+          host: config.apiHost,
+          legacy: { app: runtime.app, port: config.apiPort },
+          ingest: { app: runtime.ingestApp, port: config.ingestPort },
+          ...(broker ? { broker: { app: broker.app, port: config.brokerPort } } : {})
+        }),
+      () => startRuntimeTelemetryMaintenance({ flush: telemetry.flush })
+    );
+    const listeners = startup.listeners;
+    stopTelemetryMaintenance = startup.stopTelemetryMaintenance;
     const runningBroker = broker;
     let closing: Promise<void> | undefined;
     return {

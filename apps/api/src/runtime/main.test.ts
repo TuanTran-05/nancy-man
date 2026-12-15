@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { closeOpsApiResources, resolveRuntimeCredentials } from './main.js';
+import {
+  closeOpsApiResources,
+  resolveRuntimeCredentials,
+  startTelemetryMaintenanceAfterListeners
+} from './main.js';
 import { installOpsRuntimeTelemetry } from '../telemetry/runtimeTelemetry.js';
 
 const config = {
@@ -136,6 +140,39 @@ describe('resolveRuntimeCredentials', () => {
         protocolHmacKey: 'value-for-ops-config-agent-hmac'
       }
     });
+  });
+});
+
+describe('startTelemetryMaintenanceAfterListeners', () => {
+  it('waits for listeners to become ready before starting immediate telemetry flushes', async () => {
+    const order: string[] = [];
+    let releaseListeners!: () => void;
+    const listenersReady = new Promise<void>((resolve) => {
+      releaseListeners = resolve;
+    });
+
+    const started = startTelemetryMaintenanceAfterListeners(
+      async () => {
+        order.push('listeners-starting');
+        await listenersReady;
+        order.push('listeners-ready');
+        return 'listeners';
+      },
+      () => {
+        order.push('telemetry-maintenance-started');
+        return () => order.push('telemetry-maintenance-stopped');
+      }
+    );
+
+    await Promise.resolve();
+    expect(order).toEqual(['listeners-starting']);
+
+    releaseListeners();
+    await expect(started).resolves.toEqual({
+      listeners: 'listeners',
+      stopTelemetryMaintenance: expect.any(Function)
+    });
+    expect(order).toEqual(['listeners-starting', 'listeners-ready', 'telemetry-maintenance-started']);
   });
 });
 
