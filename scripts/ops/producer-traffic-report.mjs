@@ -6,6 +6,7 @@ import {
   renameSync,
   writeFileSync,
 } from 'node:fs';
+import { realpath, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
@@ -14,6 +15,9 @@ import { createGunzip } from 'node:zlib';
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const MINUTE_MS = 60 * 1_000;
+export const OPS_SAFE_EDGE_TOLERANCE_MS = 60 * 60 * 1_000;
+export const OPS_SAFE_MAX_GAP_MS = 6 * 60 * 60 * 1_000;
+export const DEFAULT_MAX_OPS_SAFE_PARSE_ERRORS = 0;
 
 const INGEST_ROUTE_BY_TEMPLATE = new Map([
   ['/api/v1/ingest/browser', 'ingest_browser'],
@@ -561,7 +565,31 @@ function mergeOpsSafeDayIntoLiveDay(liveDay, edgeDay) {
   }
 }
 
-async function streamSingleOpsSafeLogFile(filePath, sinceMs, untilMs, getEdgeDay) {
+function opsSafeRangesOverlap(a, b) {
+  if (
+    a.firstAtMs === null ||
+    a.lastAtMs === null ||
+    b.firstAtMs === null ||
+    b.lastAtMs === null
+  ) {
+    return false;
+  }
+  if (a.firstAtMs < b.lastAtMs && b.firstAtMs < a.lastAtMs) {
+    return true;
+  }
+  if (a.firstAtMs === a.lastAtMs && b.firstAtMs === b.lastAtMs) {
+    return a.firstAtMs === b.firstAtMs;
+  }
+  if (a.firstAtMs === a.lastAtMs) {
+    return a.firstAtMs > b.firstAtMs && a.firstAtMs < b.lastAtMs;
+  }
+  if (b.firstAtMs === b.lastAtMs) {
+    return b.firstAtMs > a.firstAtMs && b.firstAtMs < a.lastAtMs;
+  }
+  return false;
+}
+
+async function streamSingleOpsSafeLogFile(filePath, sinceMs, untilMs, getEdgeDay, minuteTimeline) {
   const resolvedPath = resolve(filePath);
   const isGzip = resolvedPath.toLowerCase().endsWith('.gz');
   const fileStream = createReadStream(resolvedPath);
@@ -581,10 +609,18 @@ async function streamSingleOpsSafeLogFile(filePath, sinceMs, untilMs, getEdgeDay
   });
 
   let lines = 0;
+  let inWindowRows = 0;
   let parseErrors = 0;
+  let blankLines = 0;
+  let firstAtMs = null;
+  let lastAtMs = null;
   try {
     for await (const line of rl) {
       lines += 1;
+      if (line.trim() === '') {
+        blankLines += 1;
+        continue;
+      }
       const row = parseOpsSafeRow({ message: line });
       if (!row) {
         parseErrors += 1;
@@ -598,6 +634,17 @@ async function streamSingleOpsSafeLogFile(filePath, sinceMs, untilMs, getEdgeDay
         continue;
       }
       if (ms < sinceMs || ms >= untilMs) continue;
+      inWindowRows += 1;
+      if (firstAtMs === null || ms < firstAtMs) firstAtMs = ms;
+      if (lastAtMs === null || ms > lastAtMs) lastAtMs = ms;
+      const minuteKey = Math.floor(ms / MINUTE_MS);
+      const bucket = minuteTimeline.get(minuteKey);
+      if (!bucket) {
+        minuteTimeline.set(minuteKey, { min: ms, max: ms });
+      } else {
+        if (ms < bucket.min) bucket.min = ms;
+        if (ms > bucket.max) bucket.max = ms;
+      }
       applyParsedOpsSafeRow(getEdgeDay, ms, row);
     }
   } finally {
@@ -605,7 +652,17 @@ async function streamSingleOpsSafeLogFile(filePath, sinceMs, untilMs, getEdgeDay
     gunzipStream?.destroy();
     fileStream.destroy();
   }
-  return { path: filePath, lines, parseErrors };
+  return {
+    path: filePath,
+    lines,
+    inWindowRows,
+    parseErrors,
+    blankLines,
+    firstAtMs,
+    lastAtMs,
+    firstAt: firstAtMs !== null ? new Date(firstAtMs).toISOString() : null,
+    lastAt: lastAtMs !== null ? new Date(lastAtMs).toISOString() : null,
+  };
 }
 
 async function loadOpsSafeLogsFromFiles({ paths, since, until }) {
@@ -622,18 +679,117 @@ async function loadOpsSafeLogsFromFiles({ paths, since, until }) {
     return day;
   };
 
-  const opsSafeFiles = [];
+  const minuteTimeline = new Map();
+  const seenRealPaths = new Set();
+  const seenInodes = new Set();
+  const fileResults = [];
   let opsSafeParseErrors = 0;
+
   for (const filePath of paths) {
-    const fileResult = await streamSingleOpsSafeLogFile(filePath, sinceMs, untilMs, getEdgeDay);
-    opsSafeFiles.push({ path: fileResult.path, lines: fileResult.lines });
+    const resolvedPath = resolve(filePath);
+    const realPath = await realpath(resolvedPath);
+    const st = await stat(realPath);
+    const inodeKey = `${st.dev}:${st.ino}`;
+    if (seenRealPaths.has(realPath) || seenInodes.has(inodeKey)) {
+      continue;
+    }
+    seenRealPaths.add(realPath);
+    seenInodes.add(inodeKey);
+
+    const fileResult = await streamSingleOpsSafeLogFile(
+      filePath,
+      sinceMs,
+      untilMs,
+      getEdgeDay,
+      minuteTimeline
+    );
+    fileResults.push(fileResult);
     opsSafeParseErrors += fileResult.parseErrors;
   }
+
+  const opsSafeOverlaps = [];
+  for (let i = 0; i < fileResults.length; i += 1) {
+    for (let j = i + 1; j < fileResults.length; j += 1) {
+      const a = fileResults[i];
+      const b = fileResults[j];
+      if (opsSafeRangesOverlap(a, b)) {
+        const overlapStartMs = Math.max(a.firstAtMs, b.firstAtMs);
+        const overlapEndMs = Math.min(a.lastAtMs, b.lastAtMs);
+        opsSafeOverlaps.push({
+          fileA: a.path,
+          fileB: b.path,
+          overlapStart: new Date(overlapStartMs).toISOString(),
+          overlapEnd: new Date(overlapEndMs).toISOString(),
+        });
+      }
+    }
+  }
+
+  let globalMinAtMs = null;
+  let globalMaxAtMs = null;
+  let totalInWindowRows = 0;
+  for (const file of fileResults) {
+    totalInWindowRows += file.inWindowRows;
+    if (file.firstAtMs !== null && (globalMinAtMs === null || file.firstAtMs < globalMinAtMs)) {
+      globalMinAtMs = file.firstAtMs;
+    }
+    if (file.lastAtMs !== null && (globalMaxAtMs === null || file.lastAtMs > globalMaxAtMs)) {
+      globalMaxAtMs = file.lastAtMs;
+    }
+  }
+
+  const sortedMinutes = [...minuteTimeline.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, span]) => span);
+  let maxObservedGapMs = null;
+  if (sortedMinutes.length === 1) {
+    maxObservedGapMs = sortedMinutes[0].max - sortedMinutes[0].min;
+  } else if (sortedMinutes.length > 1) {
+    maxObservedGapMs = 0;
+    for (let i = 1; i < sortedMinutes.length; i += 1) {
+      maxObservedGapMs = Math.max(maxObservedGapMs, sortedMinutes[i].min - sortedMinutes[i - 1].max);
+    }
+  }
+
+  const coverageReasons = [];
+  if (totalInWindowRows === 0 || globalMinAtMs === null || globalMaxAtMs === null) {
+    coverageReasons.push('NO_IN_WINDOW_ROWS');
+  } else {
+    if (globalMinAtMs > sinceMs + OPS_SAFE_EDGE_TOLERANCE_MS) {
+      coverageReasons.push('START_GAP_EXCEEDS_TOLERANCE');
+    }
+    if (globalMaxAtMs < untilMs - OPS_SAFE_EDGE_TOLERANCE_MS) {
+      coverageReasons.push('END_GAP_EXCEEDS_TOLERANCE');
+    }
+    if (maxObservedGapMs !== null && maxObservedGapMs > OPS_SAFE_MAX_GAP_MS) {
+      coverageReasons.push('INTERNAL_GAP_EXCEEDS_MAX');
+    }
+  }
+
+  const opsSafeFiles = fileResults.map((file) => ({
+    path: file.path,
+    lines: file.lines,
+    inWindowRows: file.inWindowRows,
+    parseErrors: file.parseErrors,
+    blankLines: file.blankLines,
+    firstAt: file.firstAt,
+    lastAt: file.lastAt,
+  }));
 
   return {
     opsSafeDays: Object.fromEntries(edgeDays.entries()),
     opsSafeFiles,
     opsSafeParseErrors,
+    opsSafeOverlaps,
+    opsSafeCoverage: {
+      firstAt: globalMinAtMs !== null ? new Date(globalMinAtMs).toISOString() : null,
+      lastAt: globalMaxAtMs !== null ? new Date(globalMaxAtMs).toISOString() : null,
+      inWindowRows: totalInWindowRows,
+      maxObservedGapMs,
+      edgeToleranceMs: OPS_SAFE_EDGE_TOLERANCE_MS,
+      maxAllowedGapMs: OPS_SAFE_MAX_GAP_MS,
+      reasons: coverageReasons,
+    },
   };
 }
 
@@ -741,12 +897,26 @@ export function buildProducerTrafficReport(input) {
   }
 
   const edgeSource = input.edgeSource === 'file' ? 'file' : 'log_events';
+  const maxOpsSafeParseErrors =
+    input.maxOpsSafeParseErrors !== undefined
+      ? positiveCount(input.maxOpsSafeParseErrors)
+      : DEFAULT_MAX_OPS_SAFE_PARSE_ERRORS;
   const opsSafeFiles = Array.isArray(input.opsSafeFiles)
-    ? input.opsSafeFiles.map((file) => ({ path: String(file.path), lines: Number(file.lines) }))
+    ? input.opsSafeFiles.map((file) => ({
+        path: String(file.path),
+        lines: Number(file.lines),
+        inWindowRows: Number(file.inWindowRows ?? 0),
+        parseErrors: Number(file.parseErrors ?? 0),
+        blankLines: Number(file.blankLines ?? 0),
+        firstAt: file.firstAt ?? null,
+        lastAt: file.lastAt ?? null,
+      }))
     : [];
   const opsSafeParseErrors = Number.isSafeInteger(input.opsSafeParseErrors)
     ? input.opsSafeParseErrors
     : 0;
+  const opsSafeOverlaps = Array.isArray(input.opsSafeOverlaps) ? input.opsSafeOverlaps : [];
+  const opsSafeCoverage = edgeSource === 'file' ? (input.opsSafeCoverage ?? null) : null;
 
   if (edgeSource === 'file') {
     for (const [date, edgeDay] of Object.entries(input.opsSafeDays ?? {})) {
@@ -978,6 +1148,20 @@ export function buildProducerTrafficReport(input) {
   if (manWebhookTotal > 0) {
     globalBlockers.push('MAN_WEBHOOK_TRAFFIC');
   }
+  if (edgeSource === 'file') {
+    if (opsSafeParseErrors > maxOpsSafeParseErrors) {
+      globalFlags.push('OPS_SAFE_PARSE_ERRORS');
+      globalBlockers.push('OPS_SAFE_PARSE_ERRORS');
+    }
+    if (opsSafeOverlaps.length > 0) {
+      globalFlags.push('OPS_SAFE_FILES_OVERLAP');
+      globalBlockers.push('OPS_SAFE_FILES_OVERLAP');
+    }
+    if (opsSafeCoverage && Array.isArray(opsSafeCoverage.reasons) && opsSafeCoverage.reasons.length > 0) {
+      globalFlags.push('OPS_SAFE_COVERAGE_GAP');
+      globalBlockers.push('OPS_SAFE_COVERAGE_GAP');
+    }
+  }
   if (producersReport.some((producer) => producer.flags.includes('NOT_OBSERVED'))) {
     globalFlags.push('NOT_OBSERVED');
   }
@@ -992,6 +1176,9 @@ export function buildProducerTrafficReport(input) {
     edgeSource,
     opsSafeFiles,
     opsSafeParseErrors,
+    maxOpsSafeParseErrors,
+    ...(edgeSource === 'file' ? { opsSafeOverlaps } : {}),
+    opsSafeCoverage,
     flags: globalFlags,
     unclassifiedProducers,
     unknownIngressCount,
@@ -1009,7 +1196,11 @@ export function buildProducerTrafficReport(input) {
 }
 
 export function parseProducerTrafficReportArgs(argv) {
-  const parsed = { minDays: 7, opsSafeLogs: [] };
+  const parsed = {
+    minDays: 7,
+    opsSafeLogs: [],
+    maxOpsSafeParseErrors: DEFAULT_MAX_OPS_SAFE_PARSE_ERRORS,
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const next = () => {
@@ -1026,6 +1217,13 @@ export function parseProducerTrafficReportArgs(argv) {
       const logPath = next();
       if (!logPath.trim()) throw new Error('--ops-safe-log requires a non-empty path');
       parsed.opsSafeLogs.push(logPath);
+    } else if (arg === '--max-ops-safe-parse-errors') {
+      const rawValue = next().trim();
+      const value = /^\d+$/u.test(rawValue) ? Number(rawValue) : Number.NaN;
+      if (!Number.isSafeInteger(value) || value < 0) {
+        throw new Error('--max-ops-safe-parse-errors must be a non-negative integer');
+      }
+      parsed.maxOpsSafeParseErrors = value;
     } else if (arg === '--min-days') {
       const value = Number(next());
       if (!Number.isFinite(value) || value <= 0) throw new Error('--min-days must be positive');
@@ -1036,7 +1234,7 @@ export function parseProducerTrafficReportArgs(argv) {
   }
   if (!parsed.since || !parsed.until || !parsed.inventory || !parsed.out) {
     throw new Error(
-      'Usage: producer-traffic-report.mjs --since <iso> --until <iso> --inventory <file> --out <dir> [--min-days <n>] [--database-url <url>] [--ops-safe-log <path> ...]'
+      'Usage: producer-traffic-report.mjs --since <iso> --until <iso> --inventory <file> --out <dir> [--min-days <n>] [--database-url <url>] [--ops-safe-log <path> ...] [--max-ops-safe-parse-errors <n>]'
     );
   }
   return parsed;
@@ -1143,6 +1341,7 @@ export async function runProducerTrafficReportCli(argv, dependencies = {}) {
       inventory,
       outDir: options.out,
       minContinuousDays: options.minDays,
+      maxOpsSafeParseErrors: options.maxOpsSafeParseErrors,
       ...data,
       opsSafeRows: [],
       edgeSource: 'file',

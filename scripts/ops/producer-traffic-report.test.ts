@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -863,15 +863,35 @@ describe('OPS-REPORT-SAFE-LOG-FILE --ops-safe-log streaming', () => {
 
     expect(report.edgeSource).toBe('file');
     expect(report.opsSafeParseErrors).toBe(4);
+    expect(report.maxOpsSafeParseErrors).toBe(0);
     expect(report.opsSafeFiles).toEqual([
-      { path: plainLog, lines: 6 },
-      { path: gzLog, lines: 3 },
+      {
+        path: plainLog,
+        lines: 6,
+        inWindowRows: 2,
+        parseErrors: 3,
+        blankLines: 0,
+        firstAt: '2026-12-01T00:00:00.000Z',
+        lastAt: '2026-12-02T01:00:05.000Z',
+      },
+      {
+        path: gzLog,
+        lines: 3,
+        inWindowRows: 1,
+        parseErrors: 1,
+        blankLines: 0,
+        firstAt: '2026-12-03T02:00:10.000Z',
+        lastAt: '2026-12-03T02:00:10.000Z',
+      },
     ]);
     expect(JSON.stringify(report)).not.toContain(secretMarker);
     expect(report.flags).not.toContain('COVERAGE_GAP');
     expect(report.webhook.vps['2xx']).toBe(1);
     expect(report.webhook.man['2xx']).toBe(0);
-    expect(report.signOff.eligible).toBe(true);
+    expect(report.signOff.blockers).toEqual(
+      expect.arrayContaining(['OPS_SAFE_PARSE_ERRORS', 'OPS_SAFE_COVERAGE_GAP'])
+    );
+    expect(report.signOff.eligible).toBe(false);
   });
 
   it('routes /ops-hooks/zalo-bot to webhook.vps and /api/zalo-bot/webhook to webhook.man from files', async () => {
@@ -1047,11 +1067,12 @@ describe('OPS-REPORT-SAFE-LOG-FILE --ops-safe-log streaming', () => {
     expect(report.edgeSource).toBe('log_events');
     expect(report.opsSafeFiles).toEqual([]);
     expect(report.opsSafeParseErrors).toBe(0);
+    expect(report.opsSafeCoverage).toBeNull();
     expect(report.flags).not.toContain('COVERAGE_GAP');
     expect(report.signOff.eligible).toBe(true);
   });
 
-  it('handles empty log/.gz files cleanly and rejects on missing or corrupt .gz files', async () => {
+  it('handles empty log/.gz files cleanly (with OPS_SAFE_COVERAGE_GAP) and rejects on missing or corrupt .gz files', async () => {
     const dir = tempDir();
     const inventoryFile = join(dir, 'inventory.json');
     const outDir = join(dir, 'out');
@@ -1098,10 +1119,28 @@ describe('OPS-REPORT-SAFE-LOG-FILE --ops-safe-log streaming', () => {
     );
     expect(emptyReport.edgeSource).toBe('file');
     expect(emptyReport.opsSafeFiles).toEqual([
-      { path: emptyLog, lines: 0 },
-      { path: emptyGz, lines: 0 },
+      {
+        path: emptyLog,
+        lines: 0,
+        inWindowRows: 0,
+        parseErrors: 0,
+        blankLines: 0,
+        firstAt: null,
+        lastAt: null,
+      },
+      {
+        path: emptyGz,
+        lines: 0,
+        inWindowRows: 0,
+        parseErrors: 0,
+        blankLines: 0,
+        firstAt: null,
+        lastAt: null,
+      },
     ]);
     expect(emptyReport.opsSafeParseErrors).toBe(0);
+    expect(emptyReport.signOff.blockers).toContain('OPS_SAFE_COVERAGE_GAP');
+    expect(emptyReport.signOff.eligible).toBe(false);
 
     await expect(
       runProducerTrafficReportCli(
@@ -1142,5 +1181,366 @@ describe('OPS-REPORT-SAFE-LOG-FILE --ops-safe-log streaming', () => {
         }
       )
     ).rejects.toThrow();
+  });
+});
+
+describe('OPS-REPORT-SAFE-LOG-FILE r1 fail-closed sign-off gates', () => {
+  function buildContinuousTimestamps(sinceIso: string, untilIso: string, stepHours = 4): string[] {
+    const start = Date.parse(sinceIso);
+    const end = Date.parse(untilIso);
+    const stepMs = stepHours * 60 * 60 * 1_000;
+    const result: string[] = [];
+    for (let t = start + 15 * 60 * 1_000; t < end; t += stepMs) {
+      result.push(new Date(t).toISOString());
+    }
+    const lastExpected = new Date(end - 15 * 60 * 1_000).toISOString();
+    if (result[result.length - 1] !== lastExpected) result.push(lastExpected);
+    return result;
+  }
+
+  it('passes signOff cleanly when plain + .gz files cover window with 0 parse errors and no overlap', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const gzOlder = join(dir, 'ops-safe.log.2.gz');
+    const plainNewer = join(dir, 'ops-safe.log');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(inventoryFile, JSON.stringify({ schemaVersion: 1, producers: [baseInventory[0]!] }));
+
+    const since = '2026-12-01T00:00:00.000Z';
+    const until = '2026-12-09T00:00:00.000Z';
+    const timestamps = buildContinuousTimestamps(since, until, 5);
+    const splitAt = Math.floor(timestamps.length / 2);
+
+    const makeLine = (at: string, route = '/api/v1/health/:path*') =>
+      JSON.stringify(opsSafeRow({ at, host: 'vps.thienuy.edu.vn', route_template: route, status: 200 }));
+
+    // Put an ingest line at timestamps[1] and touch the 1s rotation boundary cleanly
+    const olderLines = timestamps.slice(0, splitAt).map((at, idx) =>
+      makeLine(at, idx === 1 ? '/api/v1/ingest/server' : '/api/v1/health/:path*')
+    );
+    const boundaryAt = timestamps[splitAt]!;
+    olderLines.push(makeLine(boundaryAt));
+    const newerLines = [makeLine(boundaryAt), ...timestamps.slice(splitAt + 1).map((at) => makeLine(at))];
+
+    writeFileSync(gzOlder, gzipSync(olderLines.join('\n') + '\n'));
+    writeFileSync(plainNewer, newerLines.join('\n') + '\n');
+
+    const ingestAt = timestamps[1]!;
+    const ingestBucket = new Date(Math.floor(Date.parse(ingestAt) / 60_000) * 60_000).toISOString();
+
+    const report = await runProducerTrafficReportCli(
+      [
+        '--since',
+        since,
+        '--until',
+        until,
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--ops-safe-log',
+        plainNewer,
+        '--ops-safe-log',
+        gzOlder,
+      ],
+      {
+        loadData: async () => ({
+          provenanceRows: [
+            {
+              bucket: ingestBucket,
+              route: 'ingest_server',
+              ingress: 'vps',
+              producer: baseInventory[0]!.producer,
+              outcome: 'accepted',
+              count: 1,
+            },
+          ],
+          requestRows: [
+            { bucket: ingestBucket, route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+          ],
+          provenanceWriteFailureRows: [],
+        }),
+      }
+    );
+
+    expect(report.edgeSource).toBe('file');
+    expect(report.opsSafeParseErrors).toBe(0);
+    expect(report.opsSafeCoverage).toMatchObject({
+      edgeToleranceMs: 3_600_000,
+      maxAllowedGapMs: 21_600_000,
+      reasons: [],
+    });
+    expect(report.flags).toEqual([]);
+    expect(report.signOff.blockers).toEqual([]);
+    expect(report.signOff.eligible).toBe(true);
+  });
+
+  it('blocks signOff on OPS_SAFE_PARSE_ERRORS by default (>0) and respects --max-ops-safe-parse-errors', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const logFile = join(dir, 'ops-safe.log');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(inventoryFile, JSON.stringify({ schemaVersion: 1, producers: [baseInventory[0]!] }));
+
+    const since = '2026-12-01T00:00:00.000Z';
+    const until = '2026-12-09T00:00:00.000Z';
+    const timestamps = buildContinuousTimestamps(since, until, 5);
+    const ingestAt = timestamps[0]!;
+    const ingestBucket = new Date(Math.floor(Date.parse(ingestAt) / 60_000) * 60_000).toISOString();
+
+    const lines = [
+      JSON.stringify(opsSafeRow({ at: ingestAt, host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 })),
+      ...timestamps.slice(1).map((at) =>
+        JSON.stringify(opsSafeRow({ at, host: 'vps.thienuy.edu.vn', route_template: '/api/v1/health/:path*', status: 200 }))
+      ),
+      'corrupt-line-1',
+      'corrupt-line-2',
+      '', // blank line must be counted separately and NOT as a parse error
+    ];
+    writeFileSync(logFile, lines.join('\n') + '\n');
+
+    const loadMock = async () => ({
+      provenanceRows: [
+        {
+          bucket: ingestBucket,
+          route: 'ingest_server',
+          ingress: 'vps',
+          producer: baseInventory[0]!.producer,
+          outcome: 'accepted',
+          count: 1,
+        },
+      ],
+      requestRows: [
+        { bucket: ingestBucket, route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+      ],
+      provenanceWriteFailureRows: [],
+    });
+
+    const blocked = await runProducerTrafficReportCli(
+      ['--since', since, '--until', until, '--inventory', inventoryFile, '--out', outDir, '--ops-safe-log', logFile],
+      { loadData: loadMock }
+    );
+    expect(blocked.opsSafeParseErrors).toBe(2);
+    expect(blocked.opsSafeFiles[0]?.blankLines).toBe(1);
+    expect(blocked.signOff.blockers).toContain('OPS_SAFE_PARSE_ERRORS');
+    expect(blocked.flags).toContain('OPS_SAFE_PARSE_ERRORS');
+    expect(blocked.signOff.eligible).toBe(false);
+
+    const allowed = await runProducerTrafficReportCli(
+      [
+        '--since',
+        since,
+        '--until',
+        until,
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--ops-safe-log',
+        logFile,
+        '--max-ops-safe-parse-errors',
+        '2',
+      ],
+      { loadData: loadMock }
+    );
+    expect(allowed.maxOpsSafeParseErrors).toBe(2);
+    expect(allowed.signOff.blockers).not.toContain('OPS_SAFE_PARSE_ERRORS');
+    expect(allowed.signOff.eligible).toBe(true);
+
+    expect(() =>
+      parseProducerTrafficReportArgs([
+        '--since',
+        since,
+        '--until',
+        until,
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--max-ops-safe-parse-errors',
+        '-1',
+      ])
+    ).toThrow(/non-negative integer/);
+  });
+
+  it('dedupes identical files via realpath/inode and flags OPS_SAFE_FILES_OVERLAP for distinct overlapping files', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const log1 = join(dir, 'ops-safe.log.1');
+    const symlink1 = join(dir, 'ops-safe-symlink.log');
+    const log1GzCopy = join(dir, 'ops-safe.log.1.gz');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(inventoryFile, JSON.stringify({ schemaVersion: 1, producers: [baseInventory[0]!] }));
+
+    const since = '2026-12-01T00:00:00.000Z';
+    const until = '2026-12-09T00:00:00.000Z';
+    const timestamps = buildContinuousTimestamps(since, until, 5);
+    const ingestAt = timestamps[0]!;
+    const ingestBucket = new Date(Math.floor(Date.parse(ingestAt) / 60_000) * 60_000).toISOString();
+    const content = [
+      JSON.stringify(opsSafeRow({ at: ingestAt, host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 })),
+      ...timestamps.slice(1).map((at) =>
+        JSON.stringify(opsSafeRow({ at, host: 'vps.thienuy.edu.vn', route_template: '/api/v1/health/:path*', status: 200 }))
+      ),
+    ].join('\n') + '\n';
+
+    writeFileSync(log1, content);
+    symlinkSync(log1, symlink1);
+    writeFileSync(log1GzCopy, gzipSync(content));
+
+    const loadMock = async () => ({
+      provenanceRows: [
+        {
+          bucket: ingestBucket,
+          route: 'ingest_server',
+          ingress: 'vps',
+          producer: baseInventory[0]!.producer,
+          outcome: 'accepted',
+          count: 1,
+        },
+      ],
+      requestRows: [
+        { bucket: ingestBucket, route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+      ],
+      provenanceWriteFailureRows: [],
+    });
+
+    // Same physical file passed via original path + symlink -> deduped, no double count, eligible=true
+    const dedupedReport = await runProducerTrafficReportCli(
+      [
+        '--since',
+        since,
+        '--until',
+        until,
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--ops-safe-log',
+        log1,
+        '--ops-safe-log',
+        symlink1,
+      ],
+      { loadData: loadMock }
+    );
+    expect(dedupedReport.opsSafeFiles).toHaveLength(1);
+    expect(dedupedReport.signOff.blockers).not.toContain('OPS_SAFE_FILES_OVERLAP');
+    expect(dedupedReport.signOff.eligible).toBe(true);
+
+    // Distinct files (.log.1 + .log.1.gz copy) with overlapping timestamps -> OPS_SAFE_FILES_OVERLAP
+    const overlapReport = await runProducerTrafficReportCli(
+      [
+        '--since',
+        since,
+        '--until',
+        until,
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--ops-safe-log',
+        log1,
+        '--ops-safe-log',
+        log1GzCopy,
+      ],
+      { loadData: loadMock }
+    );
+    expect(overlapReport.opsSafeFiles).toHaveLength(2);
+    expect(overlapReport.signOff.blockers).toContain('OPS_SAFE_FILES_OVERLAP');
+    expect(overlapReport.flags).toContain('OPS_SAFE_FILES_OVERLAP');
+    expect(overlapReport.signOff.eligible).toBe(false);
+  });
+
+  it('flags OPS_SAFE_COVERAGE_GAP for start > since+1h, end < until-1h, or internal gap > 6h', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(inventoryFile, JSON.stringify({ schemaVersion: 1, producers: [baseInventory[0]!] }));
+
+    const since = '2026-12-01T00:00:00.000Z';
+    const until = '2026-12-09T00:00:00.000Z';
+    const makeHealth = (at: string) =>
+      JSON.stringify(opsSafeRow({ at, host: 'vps.thienuy.edu.vn', route_template: '/api/v1/health/:path*', status: 200 }));
+
+    const loadMock = async () => ({
+      provenanceRows: [
+        {
+          bucket: '2026-12-02T00:00:00.000Z',
+          route: 'ingest_server',
+          ingress: 'vps',
+          producer: baseInventory[0]!.producer,
+          outcome: 'accepted',
+          count: 1,
+        },
+      ],
+      requestRows: [
+        { bucket: '2026-12-02T00:00:00.000Z', route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+      ],
+      provenanceWriteFailureRows: [],
+    });
+
+    // 1) Start > since + 1h (first row at 01:05Z)
+    const lateStartLog = join(dir, 'late-start.log');
+    const lateTimestamps = buildContinuousTimestamps('2026-12-01T01:05:00.000Z', until, 5);
+    writeFileSync(
+      lateStartLog,
+      [
+        makeHealth('2026-12-01T01:05:00.000Z'),
+        JSON.stringify(opsSafeRow({ at: '2026-12-02T00:00:10.000Z', host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 })),
+        ...lateTimestamps.map(makeHealth),
+      ].join('\n') + '\n'
+    );
+    const lateReport = await runProducerTrafficReportCli(
+      ['--since', since, '--until', until, '--inventory', inventoryFile, '--out', outDir, '--ops-safe-log', lateStartLog],
+      { loadData: loadMock }
+    );
+    expect(lateReport.signOff.blockers).toContain('OPS_SAFE_COVERAGE_GAP');
+    expect(lateReport.opsSafeCoverage?.reasons).toContain('START_GAP_EXCEEDS_TOLERANCE');
+    expect(lateReport.signOff.eligible).toBe(false);
+
+    // 2) End < until - 1h (last row at 2026-12-08T22:50:00Z)
+    const earlyEndLog = join(dir, 'early-end.log');
+    const earlyTimestamps = buildContinuousTimestamps(since, '2026-12-08T22:50:00.000Z', 5);
+    writeFileSync(
+      earlyEndLog,
+      [
+        JSON.stringify(opsSafeRow({ at: '2026-12-02T00:00:10.000Z', host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 })),
+        ...earlyTimestamps.map(makeHealth),
+      ].join('\n') + '\n'
+    );
+    const earlyReport = await runProducerTrafficReportCli(
+      ['--since', since, '--until', until, '--inventory', inventoryFile, '--out', outDir, '--ops-safe-log', earlyEndLog],
+      { loadData: loadMock }
+    );
+    expect(earlyReport.signOff.blockers).toContain('OPS_SAFE_COVERAGE_GAP');
+    expect(earlyReport.opsSafeCoverage?.reasons).toContain('END_GAP_EXCEEDS_TOLERANCE');
+    expect(earlyReport.signOff.eligible).toBe(false);
+
+    // 3) Internal consecutive gap > 6h (6h 01m gap between 02:00 and 08:01 on 2026-12-03)
+    const internalGapLog = join(dir, 'internal-gap.log');
+    const partA = buildContinuousTimestamps(since, '2026-12-03T02:15:00.000Z', 5);
+    const partB = buildContinuousTimestamps('2026-12-03T08:00:00.000Z', until, 5);
+    writeFileSync(
+      internalGapLog,
+      [
+        JSON.stringify(opsSafeRow({ at: '2026-12-02T00:00:10.000Z', host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 })),
+        ...partA.slice(0, -1).map(makeHealth),
+        makeHealth('2026-12-03T02:00:00.000Z'),
+        makeHealth('2026-12-03T08:01:00.000Z'),
+        ...partB.slice(1).map(makeHealth),
+      ].join('\n') + '\n'
+    );
+    const gapReport = await runProducerTrafficReportCli(
+      ['--since', since, '--until', until, '--inventory', inventoryFile, '--out', outDir, '--ops-safe-log', internalGapLog],
+      { loadData: loadMock }
+    );
+    expect(gapReport.signOff.blockers).toContain('OPS_SAFE_COVERAGE_GAP');
+    expect(gapReport.opsSafeCoverage?.reasons).toContain('INTERNAL_GAP_EXCEEDS_MAX');
+    expect(gapReport.opsSafeCoverage?.maxObservedGapMs).toBeGreaterThan(6 * 60 * 60 * 1_000);
+    expect(gapReport.signOff.eligible).toBe(false);
   });
 });
