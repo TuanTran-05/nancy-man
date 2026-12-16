@@ -14,10 +14,15 @@ import { fileURLToPath } from 'node:url';
 import { createGunzip } from 'node:zlib';
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
+const HOUR_MS = 60 * 60 * 1_000;
 const MINUTE_MS = 60 * 1_000;
 export const OPS_SAFE_EDGE_TOLERANCE_MS = 60 * 60 * 1_000;
-export const OPS_SAFE_MAX_GAP_MS = 6 * 60 * 60 * 1_000;
+export const DEFAULT_MAX_OPS_SAFE_GAP_HOURS = 6;
+export const MIN_OPS_SAFE_GAP_HOURS = 1;
+export const MAX_OPS_SAFE_GAP_HOURS = 48;
+export const OPS_SAFE_MAX_GAP_MS = DEFAULT_MAX_OPS_SAFE_GAP_HOURS * HOUR_MS;
 export const DEFAULT_MAX_OPS_SAFE_PARSE_ERRORS = 0;
+const OPS_SAFE_TOP_GAPS_LIMIT = 5;
 
 const INGEST_ROUTE_BY_TEMPLATE = new Map([
   ['/api/v1/ingest/browser', 'ingest_browser'],
@@ -98,6 +103,29 @@ function positiveCount(value) {
     throw new Error(`Invalid non-negative integer count: ${String(value)}`);
   }
   return parsed;
+}
+
+function normalizeMaxOpsSafeGapHours(value) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/u.test(trimmed)) {
+      throw new Error(
+        `--max-ops-safe-gap-hours must be an integer between ${MIN_OPS_SAFE_GAP_HOURS} and ${MAX_OPS_SAFE_GAP_HOURS}`
+      );
+    }
+    value = Number(trimmed);
+  }
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < MIN_OPS_SAFE_GAP_HOURS ||
+    value > MAX_OPS_SAFE_GAP_HOURS
+  ) {
+    throw new Error(
+      `--max-ops-safe-gap-hours must be an integer between ${MIN_OPS_SAFE_GAP_HOURS} and ${MAX_OPS_SAFE_GAP_HOURS}`
+    );
+  }
+  return value;
 }
 
 function statusClassOf(status) {
@@ -711,7 +739,16 @@ async function streamSingleOpsSafeLogFile(filePath, sinceMs, untilMs, getEdgeDay
   };
 }
 
-async function loadOpsSafeLogsFromFiles({ paths, since, until }) {
+async function loadOpsSafeLogsFromFiles({
+  paths,
+  since,
+  until,
+  maxOpsSafeGapHours = DEFAULT_MAX_OPS_SAFE_GAP_HOURS,
+  maxOpsSafeGapHoursSource = 'default',
+}) {
+  const maxAllowedGapHours = normalizeMaxOpsSafeGapHours(maxOpsSafeGapHours);
+  const maxAllowedGapSource = maxOpsSafeGapHoursSource === 'flag' ? 'flag' : 'default';
+  const maxAllowedGapMs = maxAllowedGapHours * HOUR_MS;
   const sinceMs = toEpochMs(since, 'since');
   const untilMs = toEpochMs(until, 'until');
   const edgeDays = new Map();
@@ -787,15 +824,44 @@ async function loadOpsSafeLogsFromFiles({ paths, since, until }) {
   const sortedMinutes = [...minuteTimeline.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([, span]) => span);
+  const topGapCandidates = [];
+  const recordTopGap = (fromMs, toMs, gapMs) => {
+    if (gapMs <= 0) return;
+    if (topGapCandidates.length === OPS_SAFE_TOP_GAPS_LIMIT) {
+      const smallest = topGapCandidates[topGapCandidates.length - 1];
+      if (gapMs < smallest.gapMs || (gapMs === smallest.gapMs && fromMs >= smallest.fromMs)) {
+        return;
+      }
+    }
+    topGapCandidates.push({ fromMs, toMs, gapMs });
+    topGapCandidates.sort((a, b) => b.gapMs - a.gapMs || a.fromMs - b.fromMs);
+    if (topGapCandidates.length > OPS_SAFE_TOP_GAPS_LIMIT) {
+      topGapCandidates.length = OPS_SAFE_TOP_GAPS_LIMIT;
+    }
+  };
+
   let maxObservedGapMs = null;
   if (sortedMinutes.length === 1) {
     maxObservedGapMs = sortedMinutes[0].max - sortedMinutes[0].min;
+    if (maxObservedGapMs > 0) {
+      recordTopGap(sortedMinutes[0].min, sortedMinutes[0].max, maxObservedGapMs);
+    }
   } else if (sortedMinutes.length > 1) {
     maxObservedGapMs = 0;
     for (let i = 1; i < sortedMinutes.length; i += 1) {
-      maxObservedGapMs = Math.max(maxObservedGapMs, sortedMinutes[i].min - sortedMinutes[i - 1].max);
+      const fromMs = sortedMinutes[i - 1].max;
+      const toMs = sortedMinutes[i].min;
+      const gapMs = toMs - fromMs;
+      maxObservedGapMs = Math.max(maxObservedGapMs, gapMs);
+      recordTopGap(fromMs, toMs, gapMs);
     }
   }
+
+  const topGaps = topGapCandidates.map((gap) => ({
+    from: new Date(gap.fromMs).toISOString(),
+    to: new Date(gap.toMs).toISOString(),
+    minutes: Math.round((gap.gapMs / MINUTE_MS) * 100) / 100,
+  }));
 
   const coverageReasons = [];
   if (totalInWindowRows === 0 || globalMinAtMs === null || globalMaxAtMs === null) {
@@ -807,7 +873,7 @@ async function loadOpsSafeLogsFromFiles({ paths, since, until }) {
     if (globalMaxAtMs < untilMs - OPS_SAFE_EDGE_TOLERANCE_MS) {
       coverageReasons.push('END_GAP_EXCEEDS_TOLERANCE');
     }
-    if (maxObservedGapMs !== null && maxObservedGapMs > OPS_SAFE_MAX_GAP_MS) {
+    if (maxObservedGapMs !== null && maxObservedGapMs > maxAllowedGapMs) {
       coverageReasons.push('INTERNAL_GAP_EXCEEDS_MAX');
     }
   }
@@ -833,7 +899,10 @@ async function loadOpsSafeLogsFromFiles({ paths, since, until }) {
       inWindowRows: totalInWindowRows,
       maxObservedGapMs,
       edgeToleranceMs: OPS_SAFE_EDGE_TOLERANCE_MS,
-      maxAllowedGapMs: OPS_SAFE_MAX_GAP_MS,
+      maxAllowedGapMs,
+      maxAllowedGapHours,
+      maxAllowedGapSource,
+      topGaps,
       reasons: coverageReasons,
     },
   };
@@ -947,6 +1016,16 @@ export function buildProducerTrafficReport(input) {
     input.maxOpsSafeParseErrors !== undefined
       ? positiveCount(input.maxOpsSafeParseErrors)
       : DEFAULT_MAX_OPS_SAFE_PARSE_ERRORS;
+  const maxOpsSafeGapHours =
+    input.maxOpsSafeGapHours !== undefined
+      ? normalizeMaxOpsSafeGapHours(input.maxOpsSafeGapHours)
+      : DEFAULT_MAX_OPS_SAFE_GAP_HOURS;
+  const maxOpsSafeGapHoursSource =
+    input.maxOpsSafeGapHours !== undefined
+      ? input.maxOpsSafeGapHoursSource === 'default'
+        ? 'default'
+        : 'flag'
+      : 'default';
   const opsSafeFiles = Array.isArray(input.opsSafeFiles)
     ? input.opsSafeFiles.map((file) => ({
         path: String(file.path),
@@ -1242,6 +1321,8 @@ export function buildProducerTrafficReport(input) {
     opsSafeFiles,
     opsSafeParseErrors,
     maxOpsSafeParseErrors,
+    maxOpsSafeGapHours,
+    maxOpsSafeGapHoursSource,
     ...(edgeSource === 'file' ? { opsSafeOverlaps } : {}),
     opsSafeCoverage,
     flags: globalFlags,
@@ -1268,6 +1349,8 @@ export function parseProducerTrafficReportArgs(argv) {
     minDays: 7,
     opsSafeLogs: [],
     maxOpsSafeParseErrors: DEFAULT_MAX_OPS_SAFE_PARSE_ERRORS,
+    maxOpsSafeGapHours: DEFAULT_MAX_OPS_SAFE_GAP_HOURS,
+    maxOpsSafeGapHoursSource: 'default',
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -1292,6 +1375,9 @@ export function parseProducerTrafficReportArgs(argv) {
         throw new Error('--max-ops-safe-parse-errors must be a non-negative integer');
       }
       parsed.maxOpsSafeParseErrors = value;
+    } else if (arg === '--max-ops-safe-gap-hours') {
+      parsed.maxOpsSafeGapHours = normalizeMaxOpsSafeGapHours(next());
+      parsed.maxOpsSafeGapHoursSource = 'flag';
     } else if (arg === '--min-days') {
       const value = Number(next());
       if (!Number.isFinite(value) || value <= 0) throw new Error('--min-days must be positive');
@@ -1302,7 +1388,7 @@ export function parseProducerTrafficReportArgs(argv) {
   }
   if (!parsed.since || !parsed.until || !parsed.inventory || !parsed.out) {
     throw new Error(
-      'Usage: producer-traffic-report.mjs --since <iso> --until <iso> --inventory <file> --out <dir> [--min-days <n>] [--database-url <url>] [--ops-safe-log <path> ...] [--max-ops-safe-parse-errors <n>]'
+      'Usage: producer-traffic-report.mjs --since <iso> --until <iso> --inventory <file> --out <dir> [--min-days <n>] [--database-url <url>] [--ops-safe-log <path> ...] [--max-ops-safe-parse-errors <n>] [--max-ops-safe-gap-hours <n>]'
     );
   }
   return parsed;
@@ -1402,6 +1488,8 @@ export async function runProducerTrafficReportCli(argv, dependencies = {}) {
       paths: options.opsSafeLogs,
       since: options.since,
       until: options.until,
+      maxOpsSafeGapHours: options.maxOpsSafeGapHours,
+      maxOpsSafeGapHoursSource: options.maxOpsSafeGapHoursSource,
     });
     return buildProducerTrafficReport({
       since: options.since,
@@ -1410,6 +1498,8 @@ export async function runProducerTrafficReportCli(argv, dependencies = {}) {
       outDir: options.out,
       minContinuousDays: options.minDays,
       maxOpsSafeParseErrors: options.maxOpsSafeParseErrors,
+      maxOpsSafeGapHours: options.maxOpsSafeGapHours,
+      maxOpsSafeGapHoursSource: options.maxOpsSafeGapHoursSource,
       ...data,
       opsSafeRows: [],
       edgeSource: 'file',
@@ -1423,6 +1513,8 @@ export async function runProducerTrafficReportCli(argv, dependencies = {}) {
     inventory,
     outDir: options.out,
     minContinuousDays: options.minDays,
+    maxOpsSafeGapHours: options.maxOpsSafeGapHours,
+    maxOpsSafeGapHoursSource: options.maxOpsSafeGapHoursSource,
     ...data,
     edgeSource: 'log_events',
   });

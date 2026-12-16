@@ -1800,3 +1800,319 @@ describe('OPS-REPORT-SAFE-LOG-FILE r2 HTTP method filtering & edgeNonPost', () =
     expect(report.signOff.eligible).toBe(true);
   });
 });
+
+describe('OPS-REPORT-GAP-FLAG --max-ops-safe-gap-hours & topGaps', () => {
+  function buildContinuousTimestamps(sinceIso: string, untilIso: string, stepHours = 4): string[] {
+    const start = Date.parse(sinceIso);
+    const end = Date.parse(untilIso);
+    const stepMs = stepHours * 60 * 60 * 1_000;
+    const result: string[] = [];
+    for (let t = start + 15 * 60 * 1_000; t < end; t += stepMs) {
+      result.push(new Date(t).toISOString());
+    }
+    const lastExpected = new Date(end - 15 * 60 * 1_000).toISOString();
+    if (result[result.length - 1] !== lastExpected) result.push(lastExpected);
+    return result;
+  }
+
+  function buildLogWithSingleGap(sinceIso: string, untilIso: string, gapStartIso: string, gapHours: number): string {
+    const makeHealth = (at: string) =>
+      JSON.stringify(opsSafeRow({ at, host: 'vps.thienuy.edu.vn', route_template: '/api/v1/health/:path*', status: 200 }));
+    const ingestLine = JSON.stringify(
+      opsSafeRow({ at: '2026-12-02T00:00:10.000Z', host: 'vps.thienuy.edu.vn', route_template: '/api/v1/ingest/server', status: 202 })
+    );
+    const gapStartMs = Date.parse(gapStartIso);
+    const gapEndIso = new Date(gapStartMs + gapHours * 60 * 60 * 1_000).toISOString();
+    const partA = buildContinuousTimestamps(sinceIso, gapStartIso, 4);
+    const partB = buildContinuousTimestamps(gapEndIso, untilIso, 4);
+    return (
+      [
+        ingestLine,
+        ...partA.filter((at) => Date.parse(at) < gapStartMs).map(makeHealth),
+        makeHealth(gapStartIso),
+        makeHealth(gapEndIso),
+        ...partB.filter((at) => Date.parse(at) > Date.parse(gapEndIso)).map(makeHealth),
+      ].join('\n') + '\n'
+    );
+  }
+
+  const baseLoadMock = async () => ({
+    provenanceRows: [
+      {
+        bucket: '2026-12-02T00:00:00.000Z',
+        route: 'ingest_server',
+        ingress: 'vps',
+        producer: baseInventory[0]!.producer,
+        outcome: 'accepted',
+        count: 1,
+      },
+    ],
+    requestRows: [
+      { bucket: '2026-12-02T00:00:00.000Z', route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+    ],
+    provenanceWriteFailureRows: [],
+  });
+
+  it('rejects invalid --max-ops-safe-gap-hours values (0, -1, 1.5, 49, abc, empty, missing) and accepts 1..48', () => {
+    const baseArgs = [
+      '--since',
+      '2026-12-01T00:00:00.000Z',
+      '--until',
+      '2026-12-09T00:00:00.000Z',
+      '--inventory',
+      '/tmp/inv.json',
+      '--out',
+      '/tmp/out',
+    ];
+
+    const defaultParsed = parseProducerTrafficReportArgs(baseArgs);
+    expect(defaultParsed.maxOpsSafeGapHours).toBe(6);
+    expect(defaultParsed.maxOpsSafeGapHoursSource).toBe('default');
+
+    expect(parseProducerTrafficReportArgs([...baseArgs, '--max-ops-safe-gap-hours', '1'])).toMatchObject({
+      maxOpsSafeGapHours: 1,
+      maxOpsSafeGapHoursSource: 'flag',
+    });
+    expect(parseProducerTrafficReportArgs([...baseArgs, '--max-ops-safe-gap-hours', '48'])).toMatchObject({
+      maxOpsSafeGapHours: 48,
+      maxOpsSafeGapHoursSource: 'flag',
+    });
+
+    for (const invalid of ['0', '-1', '1.5', '49', 'abc', '', '   ']) {
+      expect(() =>
+        parseProducerTrafficReportArgs([...baseArgs, '--max-ops-safe-gap-hours', invalid])
+      ).toThrow(/--max-ops-safe-gap-hours/);
+    }
+
+    expect(() =>
+      parseProducerTrafficReportArgs([...baseArgs, '--max-ops-safe-gap-hours'])
+    ).toThrow(/--max-ops-safe-gap-hours requires a value/);
+  });
+
+  it('blocks a 7h gap with default 6h threshold and records threshold metadata with source=default', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const logFile = join(dir, 'gap-7h.log');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(inventoryFile, JSON.stringify({ schemaVersion: 1, producers: [baseInventory[0]!] }));
+
+    const since = '2026-12-01T00:00:00.000Z';
+    const until = '2026-12-09T00:00:00.000Z';
+    writeFileSync(logFile, buildLogWithSingleGap(since, until, '2026-12-03T01:00:00.000Z', 7));
+
+    const report = await runProducerTrafficReportCli(
+      ['--since', since, '--until', until, '--inventory', inventoryFile, '--out', outDir, '--ops-safe-log', logFile],
+      { loadData: baseLoadMock }
+    );
+
+    expect(report.maxOpsSafeGapHours).toBe(6);
+    expect(report.maxOpsSafeGapHoursSource).toBe('default');
+    expect(report.opsSafeCoverage).toMatchObject({
+      maxAllowedGapMs: 6 * 60 * 60 * 1_000,
+      maxAllowedGapHours: 6,
+      maxAllowedGapSource: 'default',
+      reasons: ['INTERNAL_GAP_EXCEEDS_MAX'],
+    });
+    expect(report.signOff.blockers).toContain('OPS_SAFE_COVERAGE_GAP');
+    expect(report.signOff.eligible).toBe(false);
+  });
+
+  it('allows a 7h gap with --max-ops-safe-gap-hours 8, blocks a 9h gap, and preserves 1h start/end slack', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const log7h = join(dir, 'gap-7h.log');
+    const log9h = join(dir, 'gap-9h.log');
+    const logLateStart = join(dir, 'late-start.log');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(inventoryFile, JSON.stringify({ schemaVersion: 1, producers: [baseInventory[0]!] }));
+
+    const since = '2026-12-01T00:00:00.000Z';
+    const until = '2026-12-09T00:00:00.000Z';
+    writeFileSync(log7h, buildLogWithSingleGap(since, until, '2026-12-03T01:00:00.000Z', 7));
+    writeFileSync(log9h, buildLogWithSingleGap(since, until, '2026-12-03T01:00:00.000Z', 9));
+    writeFileSync(
+      logLateStart,
+      buildLogWithSingleGap('2026-12-01T01:10:00.000Z', until, '2026-12-03T01:00:00.000Z', 4)
+    );
+
+    const pass7h = await runProducerTrafficReportCli(
+      [
+        '--since',
+        since,
+        '--until',
+        until,
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--ops-safe-log',
+        log7h,
+        '--max-ops-safe-gap-hours',
+        '8',
+      ],
+      { loadData: baseLoadMock }
+    );
+    expect(pass7h.maxOpsSafeGapHours).toBe(8);
+    expect(pass7h.maxOpsSafeGapHoursSource).toBe('flag');
+    expect(pass7h.opsSafeCoverage).toMatchObject({
+      maxAllowedGapMs: 8 * 60 * 60 * 1_000,
+      maxAllowedGapHours: 8,
+      maxAllowedGapSource: 'flag',
+      reasons: [],
+    });
+    expect(pass7h.signOff.blockers).toEqual([]);
+    expect(pass7h.signOff.eligible).toBe(true);
+
+    const fail9h = await runProducerTrafficReportCli(
+      [
+        '--since',
+        since,
+        '--until',
+        until,
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--ops-safe-log',
+        log9h,
+        '--max-ops-safe-gap-hours',
+        '8',
+      ],
+      { loadData: baseLoadMock }
+    );
+    expect(fail9h.opsSafeCoverage).toMatchObject({
+      maxAllowedGapHours: 8,
+      maxAllowedGapSource: 'flag',
+      reasons: ['INTERNAL_GAP_EXCEEDS_MAX'],
+    });
+    expect(fail9h.signOff.blockers).toContain('OPS_SAFE_COVERAGE_GAP');
+    expect(fail9h.signOff.eligible).toBe(false);
+
+    const failLateStart = await runProducerTrafficReportCli(
+      [
+        '--since',
+        since,
+        '--until',
+        until,
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--ops-safe-log',
+        logLateStart,
+        '--max-ops-safe-gap-hours',
+        '8',
+      ],
+      { loadData: baseLoadMock }
+    );
+    expect(failLateStart.opsSafeCoverage?.reasons).toContain('START_GAP_EXCEEDS_TOLERANCE');
+    expect(failLateStart.signOff.blockers).toContain('OPS_SAFE_COVERAGE_GAP');
+    expect(failLateStart.signOff.eligible).toBe(false);
+  });
+
+  it('reports top-5 largest gaps in descending order with from/to/minutes and no raw line content', async () => {
+    const dir = tempDir();
+    const inventoryFile = join(dir, 'inventory.json');
+    const outDir = join(dir, 'out');
+    const logFile = join(dir, 'top-gaps.log');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(inventoryFile, JSON.stringify({ schemaVersion: 1, producers: [baseInventory[0]!] }));
+
+    const since = '2026-12-01T00:00:00.000Z';
+    const until = '2026-12-02T00:00:00.000Z';
+    const secretMarker = 'GAP_TEST_SECRET_PAYLOAD_SHOULD_NOT_LEAK';
+    // Construct timestamps with 7 distinct consecutive gaps: 30m, 420m, 60m, 167.5m, 300m, 120m, 240m
+    const timestamps = [
+      '2026-12-01T00:10:00.000Z',
+      '2026-12-01T00:40:00.000Z', // 30m
+      '2026-12-01T07:40:00.000Z', // 420m (#1)
+      '2026-12-01T08:40:00.000Z', // 60m
+      '2026-12-01T11:27:30.000Z', // 167.5m (#4)
+      '2026-12-01T16:27:30.000Z', // 300m (#2)
+      '2026-12-01T18:27:30.000Z', // 120m (#5)
+      '2026-12-01T22:27:30.000Z', // 240m (#3)
+      '2026-12-01T23:30:00.000Z', // 62.5m
+    ];
+    const rows = timestamps.map((at, idx) =>
+      JSON.stringify({
+        ...opsSafeRow({
+          at,
+          host: 'vps.thienuy.edu.vn',
+          route_template: idx === 0 ? '/api/v1/ingest/server' : '/api/v1/health/:path*',
+          status: idx === 0 ? 202 : 200,
+        }),
+        extra_note: secretMarker,
+      })
+    );
+    writeFileSync(logFile, rows.join('\n') + '\n');
+
+    const report = await runProducerTrafficReportCli(
+      [
+        '--since',
+        since,
+        '--until',
+        until,
+        '--inventory',
+        inventoryFile,
+        '--out',
+        outDir,
+        '--min-days',
+        '1',
+        '--ops-safe-log',
+        logFile,
+        '--max-ops-safe-gap-hours',
+        '8',
+      ],
+      {
+        loadData: async () => ({
+          provenanceRows: [
+            {
+              bucket: '2026-12-01T00:10:00.000Z',
+              route: 'ingest_server',
+              ingress: 'vps',
+              producer: baseInventory[0]!.producer,
+              outcome: 'accepted',
+              count: 1,
+            },
+          ],
+          requestRows: [
+            { bucket: '2026-12-01T00:10:00.000Z', route: 'ingest_server', ingress: 'vps', http_status_class: '2xx', count: 1 },
+          ],
+          provenanceWriteFailureRows: [],
+        }),
+      }
+    );
+
+    expect(report.signOff.eligible).toBe(true);
+    expect(report.opsSafeCoverage?.topGaps).toEqual([
+      {
+        from: '2026-12-01T00:40:00.000Z',
+        to: '2026-12-01T07:40:00.000Z',
+        minutes: 420,
+      },
+      {
+        from: '2026-12-01T11:27:30.000Z',
+        to: '2026-12-01T16:27:30.000Z',
+        minutes: 300,
+      },
+      {
+        from: '2026-12-01T18:27:30.000Z',
+        to: '2026-12-01T22:27:30.000Z',
+        minutes: 240,
+      },
+      {
+        from: '2026-12-01T08:40:00.000Z',
+        to: '2026-12-01T11:27:30.000Z',
+        minutes: 167.5,
+      },
+      {
+        from: '2026-12-01T16:27:30.000Z',
+        to: '2026-12-01T18:27:30.000Z',
+        minutes: 120,
+      },
+    ]);
+    expect(JSON.stringify(report.opsSafeCoverage)).not.toContain(secretMarker);
+  });
+});
