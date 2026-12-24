@@ -491,36 +491,43 @@ export async function sendCollectorFailureNotice(
     recipients: ZaloRecipientRecord[];
     recipientKey: Buffer;
     consoleUrl?: string;
-    store: Pick<OpsStore, 'checkCurrentRecipient' | 'isAlertSenderLeaseCurrent'>;
-    lease: AlertSenderLease;
+    /** Hashes of the root-managed `OPS_ALERT_ZALO_RECIPIENT_UIDS`: sent without any database check. */
+    configuredHashes: ReadonlySet<string>;
+    /** Absent when the shared database is unavailable; linked recipients are then skipped. */
+    store?: Pick<OpsStore, 'checkCurrentRecipient' | 'isAlertSenderLeaseCurrent'>;
+    lease?: AlertSenderLease | null;
   },
   fetchImpl?: typeof fetch
 ): Promise<void> {
   const text = collectorStoppedText(config.consoleUrl ?? process.env.OPS_CONSOLE_URL);
   let delivered = 0;
-  for (const recipient of config.recipients) {
-    try {
-      if (
-        !recipient.principalId ||
-        !recipient.principalNs ||
-        recipient.linkGeneration === undefined ||
-        !config.store.isAlertSenderLeaseCurrent(config.lease, new Date().toISOString())
-      )
-        continue;
-      const input = {
+  const linkedAllowed = (recipient: ZaloRecipientRecord): boolean => {
+    const { store, lease } = config;
+    if (
+      !store ||
+      !lease ||
+      !recipient.principalId ||
+      !recipient.principalNs ||
+      recipient.linkGeneration === undefined ||
+      !store.isAlertSenderLeaseCurrent(lease, new Date().toISOString())
+    )
+      return false;
+    return (
+      store.checkCurrentRecipient({
         principalId: recipient.principalId,
         principalNs: recipient.principalNs,
         generation: recipient.linkGeneration,
         recipientHash: recipient.recipientHash
-      };
-      if (config.store.checkCurrentRecipient(input) !== 'allowed') continue;
+      }) === 'allowed'
+    );
+  };
+  for (const recipient of config.recipients) {
+    try {
+      const configured = config.configuredHashes.has(recipient.recipientHash);
+      if (!configured && !linkedAllowed(recipient)) continue;
       const recipientId = decryptSecret(recipient.recipientCiphertext, config.recipientKey);
       if (!/^[A-Za-z0-9_.:-]{1,128}$/u.test(recipientId)) continue;
-      if (
-        config.store.checkCurrentRecipient(input) !== 'allowed' ||
-        !config.store.isAlertSenderLeaseCurrent(config.lease, new Date().toISOString())
-      )
-        continue;
+      if (!configured && !linkedAllowed(recipient)) continue;
       await sendZaloText({ ...config, recipientId, fetchImpl }, text);
       delivered += 1;
     } catch (error) {

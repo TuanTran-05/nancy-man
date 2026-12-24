@@ -208,7 +208,7 @@ describe('collector failsafe', () => {
         });
       });
 
-      expect(deliveredTo).toEqual([]);
+      expect(deliveredTo).toEqual(['configured-fallback']);
     } finally {
       blocker.exec('ROLLBACK');
       blocker.close();
@@ -225,4 +225,40 @@ describe('collector failsafe', () => {
       )
     ).rejects.toThrow('OPS_FAILSAFE_NOTIFICATION_UNDELIVERED');
   });
+
+  it('reaches configured recipients when every Zalo link is a platform_staff link', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'ops-failsafe-platform-staff-'));
+    const databasePath = join(directory, 'ops.sqlite');
+    const store = createOpsStore(databasePath, undefined, recipientKey);
+    store.createZaloLinkCode({
+      codeHash: 'staff-code',
+      principalId: 'platform_staff:auth-1',
+      expiresAt: '2026-08-23T01:00:00.000Z',
+      createdAt: '2026-08-23T00:00:00.000Z'
+    });
+    expect(
+      store.consumeZaloLink({
+        codeHash: 'staff-code',
+        chatIdHash: hashZaloChatId('staff-chat', chatHashSecret),
+        chatIdCiphertext: encryptSecret('staff-chat', recipientKey),
+        eventId: 'event-staff',
+        now: '2026-08-23T00:01:00.000Z'
+      })
+    ).toMatchObject({ outcome: 'linked' });
+    store.getDatabaseForBackup().close();
+    const deliveredTo: string[] = [];
+    try {
+      await runFailsafe(config(databasePath, ['env-chat']), async (_url, init) => {
+        deliveredTo.push(JSON.parse(String(init?.body)).chat_id);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: '1' } }), {
+          status: 200
+        });
+      });
+      // The unverifiable platform_staff link is still not sent to.
+      expect(deliveredTo).toEqual(['env-chat']);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });
+
