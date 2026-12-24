@@ -2,7 +2,27 @@ import { describe, expect, it } from 'vitest';
 
 import { PostgresAlertScheduler } from './postgresAlertScheduler.js';
 
+const rules = [{ id: 'rule-1', minimumSeverity: 'high' as const, channel: 'zalo' as const }];
+
 describe('PostgresAlertScheduler', () => {
+  it('does not read activities or issues when no rule is enabled', async () => {
+    const scheduler = new PostgresAlertScheduler({
+      database: {
+        query: async (sql: string) => {
+          throw new Error(`Unexpected query: ${sql}`);
+        }
+      },
+      outbox: {
+        listRules: async () => [],
+        enqueue: async () => {
+          throw new Error('nothing to enqueue');
+        }
+      }
+    });
+
+    await expect(scheduler.schedule(new Date())).resolves.toBeUndefined();
+  });
+
   it('schedules created/regressed alerts from immutable issue activity timestamps', async () => {
     const scheduled: unknown[] = [];
     const scheduler = new PostgresAlertScheduler({
@@ -32,6 +52,7 @@ describe('PostgresAlertScheduler', () => {
         }
       },
       outbox: {
+        listRules: async () => rules,
         enqueue: async (input) => {
           scheduled.push(input);
         }
@@ -45,7 +66,8 @@ describe('PostgresAlertScheduler', () => {
         issue: expect.objectContaining({ id: 'ISS_01K3ZABCDEF0123456789ABCDE' }),
         event: 'created',
         transitionId: 'activity-1',
-        occurredAt: new Date('2026-08-22T08:00:00.000Z')
+        occurredAt: new Date('2026-08-22T08:00:00.000Z'),
+        rules
       }
     ]);
   });
@@ -87,6 +109,7 @@ describe('PostgresAlertScheduler', () => {
         }
       },
       outbox: {
+        listRules: async () => rules,
         enqueue: async (input) => {
           scheduled.push(input);
         }
@@ -101,7 +124,8 @@ describe('PostgresAlertScheduler', () => {
         issue: expect.objectContaining({ status: 'resolved' }),
         event: 'resolved',
         transitionId: 'activity-2',
-        occurredAt: new Date('2026-08-22T08:20:00.000Z')
+        occurredAt: new Date('2026-08-22T08:20:00.000Z'),
+        rules
       }
     ]);
   });

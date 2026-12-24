@@ -58,33 +58,38 @@ function safeAlert(issue: AlertIssue): SafeAlert {
 export class PostgresAlertOutbox {
   constructor(private readonly database: TransactionalDatabase) {}
 
+  /** Enabled rules this outbox can deliver (only Zalo has a sender). */
+  async listRules(): Promise<AlertRule[]> {
+    const { rows } = await this.database.query<RuleRow>(
+      `
+        SELECT
+          id,
+          minimum_severity AS "minimumSeverity",
+          source,
+          error_code AS "errorCode",
+          notification_channel AS channel
+        FROM alert_rules
+        WHERE enabled = true AND notification_channel = 'zalo'
+      `
+    );
+    return rows.map((rule) => ({
+      id: rule.id,
+      minimumSeverity: rule.minimumSeverity,
+      ...(rule.source ? { source: rule.source } : {}),
+      ...(rule.errorCode ? { errorCode: rule.errorCode } : {}),
+      channel: rule.channel
+    }));
+  }
+
   async enqueue(input: {
     issue: AlertIssue;
     event: 'created' | 'regressed' | 'resolved' | 'tick';
     transitionId: string;
     occurredAt: Date;
+    rules: readonly AlertRule[];
   }): Promise<void> {
     await this.database.transaction(async (database) => {
-      const { rows } = await database.query<RuleRow>(
-        `
-          SELECT
-            id,
-            minimum_severity AS "minimumSeverity",
-            source,
-            error_code AS "errorCode",
-            notification_channel AS channel
-          FROM alert_rules
-          WHERE enabled = true
-        `
-      );
-      const rules: AlertRule[] = rows.map((rule) => ({
-        id: rule.id,
-        minimumSeverity: rule.minimumSeverity,
-        ...(rule.source ? { source: rule.source } : {}),
-        ...(rule.errorCode ? { errorCode: rule.errorCode } : {}),
-        channel: rule.channel
-      }));
-      const plannedTransitions = scheduleIssueAlerts({ ...input, rules }).filter(
+      const plannedTransitions = scheduleIssueAlerts(input).filter(
         (planned) => planned.channel === 'zalo'
       );
       const grouped = new Map<string, typeof plannedTransitions>();
@@ -97,10 +102,11 @@ export class PostgresAlertOutbox {
       for (const transitions of grouped.values()) {
         const transition = transitions[0];
         if (!transition) continue;
+        // A tick is re-evaluated on every poll with a new `deliverAt`; its identity is the
+        // issue and kind already carried by `transitionId`.
+        const at = input.event === 'tick' ? '' : `:${transition.deliverAt.toISOString()}`;
         const dedupKey = createHash('sha256')
-          .update(
-            `${input.transitionId}:${transition.kind}:${transition.deliverAt.toISOString()}:zalo`
-          )
+          .update(`${input.transitionId}:${transition.kind}${at}:zalo`)
           .digest('hex');
         await database.query(
           `
