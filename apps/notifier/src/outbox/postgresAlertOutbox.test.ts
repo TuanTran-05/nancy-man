@@ -57,7 +57,9 @@ describe('PostgresAlertOutbox', () => {
     };
     const outbox = new PostgresAlertOutbox(database);
 
+    const rules = await outbox.listRules();
     await outbox.enqueue({
+      rules,
       issue: {
         id: 'ISS_01K3ZABCDEF0123456789ABCDE',
         severity: 'critical',

@@ -133,10 +133,12 @@ describe.skipIf(!adminUrl)('OM-28 sender lease (real PostgreSQL)', () => {
     );
     await first.query(
       `INSERT INTO alert_rules
-        (id, rule_name, minimum_severity, notification_channel, destination_reference)
+        (id, rule_name, minimum_severity, notification_channel, destination_reference, created_at, updated_at)
        VALUES
-        ('66666666-6666-4666-8666-666666666661', 'om28-fanout-zalo', 'critical', 'zalo', 'legacy-zalo-destination'),
-        ('66666666-6666-4666-8666-666666666662', 'om28-fanout-email', 'critical', 'email', 'oncall@example.invalid')`
+        ('66666666-6666-4666-8666-666666666661', 'om28-fanout-zalo', 'critical', 'zalo', 'legacy-zalo-destination',
+         now() - interval '1 hour', now() - interval '1 hour'),
+        ('66666666-6666-4666-8666-666666666662', 'om28-fanout-email', 'critical', 'email', 'oncall@example.invalid',
+         now() - interval '1 hour', now() - interval '1 hour')`
     );
     await first.query(`
       CREATE FUNCTION om28_fail_after_first_fanout() RETURNS trigger
@@ -275,5 +277,55 @@ describe.skipIf(!adminUrl)('OM-28 sender lease (real PostgreSQL)', () => {
       )
     ).rejects.toThrow('alert_deliveries_no_recipient_material_check');
     await store.releaseLease({ lease: lease!, releasedAt: now });
+  });
+
+  it('alerts only what an enabled rule matches, from the rule change on, and ticks once', async () => {
+    const database = createPoolDatabase(pool as never);
+    const outbox = new PostgresAlertOutbox(database);
+    const scheduler = new PostgresAlertScheduler({ database, outbox });
+    await first.query('UPDATE alert_rules SET enabled = false');
+
+    const addIssue = async (n: number, severity: string, ageMinutes: number) => {
+      const id = `aaaaaaaa-0000-4000-8000-00000000000${n}`;
+      await first.query(
+        `INSERT INTO error_issues
+          (id, fingerprint, title, error_code, source, severity, first_seen_at, last_seen_at)
+         VALUES ($1, $2, 'safe fixture', 'RULE_CASE', 'synthetic', $3,
+                 now() - make_interval(mins => $4), now())`,
+        [id, `rule-case-${n}`, severity, ageMinutes]
+      );
+      await first.query(
+        `INSERT INTO error_issue_activity (id, issue_id, activity_type, occurred_at)
+         VALUES ($1, $2, 'created', now() - make_interval(mins => $3))`,
+        [`bbbbbbbb-0000-4000-8000-00000000000${n}`, id, ageMinutes]
+      );
+    };
+    const sent = async () =>
+      (
+        await first.query<{ issue: string; kind: string }>(
+          `SELECT right(issue_id::text, 1) AS issue, delivery_kind AS kind
+             FROM alert_dispatch_transitions
+            WHERE issue_id::text LIKE 'aaaaaaaa-%' ORDER BY 1, 2`
+        )
+      ).rows.map((row) => `${row.issue}:${row.kind}`);
+
+    await first.query(
+      "UPDATE alert_sender_watermark SET started_at = now() - interval '1 day' WHERE singleton = true"
+    );
+    await addIssue(1, 'critical', 60); // before the rule: backlog, never sent
+    await scheduler.schedule(new Date());
+    expect(await sent()).toEqual([]);
+
+    await first.query(
+      `INSERT INTO alert_rules
+        (id, rule_name, minimum_severity, source, notification_channel, destination_reference,
+         created_at, updated_at)
+       VALUES ('cccccccc-0000-4000-8000-000000000001', 'rule-case', 'critical', 'synthetic', 'zalo',
+               'platform_staff:all', now() - interval '30 minutes', now() - interval '30 minutes')`
+    );
+    await addIssue(2, 'high', 1); // below the rule severity
+    await addIssue(3, 'critical', 20); // after the rule was enabled
+    for (let poll = 0; poll < 3; poll += 1) await scheduler.schedule(new Date(Date.now() + poll * 1000));
+    expect(await sent()).toEqual(['3:escalation', '3:new']);
   });
 });
