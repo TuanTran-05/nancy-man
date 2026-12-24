@@ -192,3 +192,14 @@ describe('ops configuration', () => {
     }
   });
 });
+
+describe('collector internal health credential', () => {
+  it('is opt-in through OPS_APP_HEALTH_TOKEN_FILE', () => {
+    const env = { ...collectorBase, OPS_BESZEL_ENABLED: 'false' };
+    expect(loadCollectorConfig(env).appHealthTokenFile).toBeUndefined();
+    expect(
+      loadCollectorConfig({ ...env, OPS_APP_HEALTH_TOKEN_FILE: '/run/credentials/x/token' })
+        .appHealthTokenFile
+    ).toBe('/run/credentials/x/token');
+  });
+});

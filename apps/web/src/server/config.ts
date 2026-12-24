@@ -33,6 +33,7 @@ export interface CollectorConfig {
   nodeEnv: string;
   dbPath: string;
   appUrl: string;
+  appHealthTokenFile?: string;
   postgresUrl: string;
   pm2PidPath: string;
   pm2ErrorLogPath: string;
@@ -240,6 +241,9 @@ export function loadCollectorConfig(env: Env = process.env): CollectorConfig {
     nodeEnv,
     dbPath: required(env, 'OPS_DB_PATH'),
     appUrl: requireLoopbackUrl(env, 'OPS_APP_URL'),
+    ...(env.OPS_APP_HEALTH_TOKEN_FILE?.trim()
+      ? { appHealthTokenFile: env.OPS_APP_HEALTH_TOKEN_FILE.trim() }
+      : {}),
     postgresUrl: required(env, 'OPS_MONITOR_DATABASE_URL'),
     pm2PidPath: requiredPm2PidPath(env),
     pm2ErrorLogPath: required(env, 'OPS_PM2_ERROR_LOG_PATH'),

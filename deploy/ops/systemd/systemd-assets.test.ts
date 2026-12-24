@@ -698,6 +698,24 @@ describe('canonical Ops systemd assets', () => {
     );
   });
 
+  it('keeps the platform health token behind an opt-in collector drop-in', async () => {
+    const collector = await unit('collector');
+    const dropIn = await readFile(
+      new URL(
+        'optional/edutrack-ops-collector.service.d/20-platform-health.conf',
+        systemdDirectory
+      ),
+      'utf8'
+    );
+
+    expect(collector).not.toContain('health-token');
+    expect(setting(dropIn, 'LoadCredential')).toEqual([
+      'edutrack-health-token:/etc/edutrack/health-token'
+    ]);
+    expect(dropIn).toContain('Environment=OPS_APP_HEALTH_TOKEN_FILE=%d/edutrack-health-token');
+    expect(dropIn).not.toContain('ExecStart');
+  });
+
   it('keeps alert sender credentials and verifier dependency behind an opt-in notifier drop-in', async () => {
     const notifier = await unit('notifier');
     const senderDropIn = await readFile(

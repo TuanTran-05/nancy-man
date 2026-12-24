@@ -6,6 +6,7 @@ import type { CollectorConfig } from '../config.js';
 import type { OpsStore } from '../storage/store.js';
 import type { MonitorSample, MonitorName } from '../../shared/models.js';
 import { probeHealth, probeLiveness, type AppProbeConfig } from './healthProbe.js';
+import { readHealthToken } from './healthToken.js';
 import { probeAppProcess } from './processProbe.js';
 import { probePostgres } from './postgresProbe.js';
 import { tailSinceCursor } from './logTailer.js';
@@ -109,7 +110,12 @@ export async function runCollectorCycle(
   deps: CollectorDeps,
   now: Date = new Date()
 ): Promise<CollectorTransition[]> {
-  const appConfig: AppProbeConfig = { appUrl: deps.config.appUrl, timeoutMs: 5000 };
+  const tokenFile = deps.config.appHealthTokenFile;
+  const appConfig: AppProbeConfig = {
+    appUrl: deps.config.appUrl,
+    timeoutMs: 5000,
+    ...(tokenFile ? { internal: { token: readHealthToken(tokenFile) } } : {})
+  };
   const appProbe =
     deps.appProbe ??
     ((config, kind, at) =>
