@@ -173,6 +173,8 @@ export function parseAlertDetails(input: {
     if (errorCode === 'cron_failed') errorName = 'Tác vụ định kỳ (Cron) thực thi thất bại';
     else if (errorCode === 'cron_late') errorName = 'Tác vụ định kỳ (Cron) bị trễ lịch trình';
     else errorName = 'Sự cố tác vụ định kỳ Cron';
+  } else if (errorCode === 'app_identity_missing') {
+    errorName = 'Không xác thực được health nội bộ của EduTrack (token thiếu hoặc lệch)';
   } else if (monitor === 'app_liveness') {
     errorName = 'Ứng dụng EduTrack không phản hồi (App down / Liveness failed)';
   } else if (monitor === 'app_health') {

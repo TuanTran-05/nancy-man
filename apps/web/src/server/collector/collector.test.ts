@@ -78,6 +78,33 @@ function createBackupCycleFixture(directory: string, diskUsage: () => number) {
 }
 
 describe('collector cron and backup monitors', () => {
+  it('probes the internal listener only when a health token file is configured', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'ops-collector-health-'));
+    const { deps, store } = createBackupCycleFixture(directory, () => 10);
+    const seen: AppProbeConfig['internal'][] = [];
+    const healthy = deps.appProbe!;
+    deps.appProbe = (config, kind, now) => {
+      seen.push(config.internal);
+      return healthy(config, kind, now);
+    };
+    try {
+      await runCollectorCycle(deps, new Date('2026-08-23T01:00:00Z'));
+      const tokenFile = join(directory, 'health-token');
+      writeFileSync(tokenFile, `${'c'.repeat(64)}\n`);
+      deps.config.appHealthTokenFile = tokenFile;
+      await runCollectorCycle(deps, new Date('2026-08-23T01:00:15Z'));
+      expect(seen).toEqual([
+        undefined,
+        undefined,
+        { token: 'c'.repeat(64) },
+        { token: 'c'.repeat(64) }
+      ]);
+    } finally {
+      store.getDatabaseForBackup().close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('captures the original Beszel probe error before converting it to a critical sample', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'ops-collector-beszel-'));
     const pidPath = join(directory, 'app.pid');

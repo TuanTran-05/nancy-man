@@ -8,7 +8,15 @@ export interface AppProbeConfig {
   appUrl: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  // Present once the host is configured for the Platform's private listener (S3 W3c).
+  internal?: { token: string | undefined };
 }
+
+// Pinned: the token must never be sent to a configurable destination.
+const INTERNAL_HEALTH_URL = 'http://127.0.0.1:3001';
+const INTERNAL_HEALTH_HEADER = 'x-edutrack-health-token';
+// Also keeps malformed values out of header-validation errors, which quote their input.
+const healthTokenPattern = /^[A-Za-z0-9_-]{32,512}$/u;
 
 const expectedPath: Record<AppProbeKind, string> = {
   liveness: '/api/v1/liveness',
@@ -30,7 +38,7 @@ export async function probeApp(
   const observedAt = now.toISOString();
   let url: URL;
   try {
-    url = validateLoopbackUrl(config.appUrl);
+    url = validateLoopbackUrl(config.internal ? INTERNAL_HEALTH_URL : config.appUrl);
   } catch (error) {
     captureOpsException(error, {
       code: 'UNHANDLED_OPS_EXCEPTION',
@@ -50,10 +58,14 @@ export async function probeApp(
   url.search = '';
   url.hash = '';
   const started = performance.now();
+  const headers: Record<string, string> = { accept: 'application/json' };
+  const token = config.internal?.token;
+  if (token && healthTokenPattern.test(token)) headers[INTERNAL_HEALTH_HEADER] = token;
   try {
     const response = await (config.fetchImpl ?? fetch)(url, {
       method: 'GET',
-      headers: { accept: 'application/json' },
+      headers,
+      ...(config.internal ? { redirect: 'error' as const } : {}),
       signal: AbortSignal.timeout(config.timeoutMs ?? 5000)
     });
     if (!response.ok) throw new Error('non-success response');
@@ -71,13 +83,18 @@ export async function probeApp(
       ['ok', 'healthy', 'unavailable', 'degraded'].includes(record.postgres)
     )
       details.postgres = record.postgres;
+    const checks = record.checks as { postgres?: unknown } | null | undefined;
+    if (checks?.postgres === 'connected') details.postgres = 'ok';
+    else if (checks?.postgres === 'unavailable') details.postgres = 'unavailable';
+    // The listener answers 200 with a minimal body when the token is missing or wrong.
+    const identityMissing = config.internal !== undefined && details.release === undefined;
     return {
       monitor: kind === 'liveness' ? 'app_liveness' : 'app_health',
-      level: 'healthy',
+      level: identityMissing ? 'warning' : 'healthy',
       observedAt,
       latencyMs: Math.round(performance.now() - started),
       details,
-      errorCode: null
+      errorCode: identityMissing ? 'app_identity_missing' : null
     };
   } catch (error) {
     captureOpsException(error, {

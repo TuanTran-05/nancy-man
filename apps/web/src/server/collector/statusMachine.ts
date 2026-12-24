@@ -277,6 +277,8 @@ export function evaluateMonitor(history: MonitorSample[], sample: MonitorSample)
       level = 'critical';
       reason = 'awaiting_recovery_baseline';
     } else if (failure) level = 'unknown';
+    // The application answered; only the probe credential is wrong.
+    if (failures.length >= 2 && sample.errorCode === 'app_identity_missing') level = 'warning';
   }
 
   const details = sample.details;

@@ -200,6 +200,7 @@ readonly DEPLOY_ASSETS=(
   deploy/ops/systemd/edutrack-ops-web.service
   deploy/ops/systemd/edutrack-ops-collector.service
   deploy/ops/systemd/edutrack-ops-collector-failed@.service
+  deploy/ops/systemd/optional/edutrack-ops-collector.service.d/20-platform-health.conf
   deploy/ops/systemd/edutrack-ops-processor.service
   deploy/ops/systemd/edutrack-ops-retention.service
   deploy/ops/systemd/edutrack-ops-retention.timer
