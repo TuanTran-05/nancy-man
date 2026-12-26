@@ -51,7 +51,8 @@ function safeAlert(issue: AlertIssue): SafeAlert {
     occurrenceCount: Math.max(0, issue.occurrenceCount),
     firstSeenAt: issue.firstSeenAt,
     lastSeenAt: issue.lastSeenAt,
-    issueUrl: `https://man.thienuy.edu.vn/issues/${encodeURIComponent(issueId)}`
+    // No deep link to an issue exists in the Platform console: the id and error code identify it.
+    issueUrl: ''
   };
 }
 

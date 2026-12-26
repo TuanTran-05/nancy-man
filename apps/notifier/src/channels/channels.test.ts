@@ -13,7 +13,7 @@ const alert = {
   occurrenceCount: 12,
   firstSeenAt: new Date('2026-08-22T08:00:00.000Z'),
   lastSeenAt: new Date('2026-08-22T08:02:00.000Z'),
-  issueUrl: 'https://man.thienuy.edu.vn/issues/ISS_01K3ZABCDEF0123456789ABCDE'
+  issueUrl: 'https://vps.thienuy.edu.vn/admin/system/audit'
 };
 
 describe('alert channels', () => {

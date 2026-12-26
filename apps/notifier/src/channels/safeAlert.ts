@@ -19,6 +19,9 @@ function safeText(value: string, maximumLength: number): string {
     );
 }
 
+// Releases up to OM-54 stored links to the retired man console; queued deliveries still carry them.
+const RETIRED_LINK = /^https:\/\/man\.thienuy\.edu\.vn\//;
+
 export function formatSafeAlert(alert: SafeAlert): { subject: string; text: string } {
   const severity = alert.severity.toUpperCase();
   const subject = `[${severity}] ${alert.issueId} — ${safeText(alert.title, 180)}`;
@@ -31,7 +34,7 @@ export function formatSafeAlert(alert: SafeAlert): { subject: string; text: stri
       `Occurrences: ${Math.max(0, alert.occurrenceCount)}`,
       `First seen: ${alert.firstSeenAt.toISOString()}`,
       `Last seen: ${alert.lastSeenAt.toISOString()}`,
-      `Open: ${alert.issueUrl}`
+      ...(alert.issueUrl && !RETIRED_LINK.test(alert.issueUrl) ? [`Open: ${alert.issueUrl}`] : [])
     ].join('\n')
   };
 }
