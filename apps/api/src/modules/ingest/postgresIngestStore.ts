@@ -194,12 +194,13 @@ export class PostgresIngestStore {
         );
 
         if (!accepted.rows[0]) {
+          // No row lock: any FOR ... SHARE needs UPDATE, which these append-only tables do not grant.
+          // ON CONFLICT already waited for the other writer, so this read sees its committed row.
           const existing = await database.query<ExistingIdempotency>(
             `
             SELECT event_id AS "eventId", payload_hash AS "payloadHash"
             FROM ingest_idempotency
             WHERE ingest_client_id = $1 AND idempotency_key = $2
-            FOR KEY SHARE
           `,
             [record.ingestClientId, record.idempotencyKey]
           );
@@ -393,7 +394,6 @@ export class PostgresIngestStore {
             WHERE bucket_date = $1::date
               AND ingest_client_id = $2
               AND idempotency_key = $3
-            FOR KEY SHARE
           `,
             [bucketDate, record.ingestClientId, record.idempotencyKey]
           );

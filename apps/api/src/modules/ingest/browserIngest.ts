@@ -455,6 +455,14 @@ export function createBrowserIngestService(input: {
             : {})
         });
       } catch (error) {
+        if (error instanceof IngestIdempotencyConflictError) {
+          return {
+            status: 409,
+            accepted: false,
+            code: 'IDEMPOTENCY_CONFLICT',
+            ...(request.ingress ? { provenance: { producer, outcome: 'rejected_4xx' } } : {})
+          };
+        }
         if (!(error instanceof IngestProvenanceWriteError)) throw error;
         return {
           status: 503,

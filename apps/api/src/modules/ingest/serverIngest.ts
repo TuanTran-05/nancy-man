@@ -11,6 +11,7 @@ import {
   type IngestProvenanceOutcome,
   type IngestProvenanceRoute
 } from './ingestProvenance.js';
+import { IngestIdempotencyConflictError } from './postgresIngestStore.js';
 
 const maximumServerPayloadBytes = 512 * 1024;
 const maximumServerBatchBytes = 5 * 1024 * 1024;
@@ -68,12 +69,12 @@ type ServerItemProvenance = {
 
 type ServerItemResult =
   | { accepted: true; eventId: string; duplicate: boolean }
-  | { accepted: false; code: string; status?: 400 | 503; provenance?: ServerItemProvenance };
+  | { accepted: false; code: string; status?: 400 | 409 | 503; provenance?: ServerItemProvenance };
 
 type ServerIngestResult =
   | { status: 202; accepted: true; duplicate: boolean; eventId: string }
   | {
-      status: 400 | 401 | 413 | 503;
+      status: 400 | 401 | 409 | 413 | 503;
       accepted: false;
       code: string;
       provenance?: ServerItemProvenance;
@@ -99,7 +100,7 @@ type ServerBatchResult =
       >;
     }
   | {
-      status: 400 | 401 | 413 | 503;
+      status: 400 | 401 | 409 | 413 | 503;
       accepted: false;
       code: string;
       provenance?: ServerItemProvenance | ServerItemProvenance[];
@@ -249,6 +250,16 @@ export function createServerIngestService(input: {
           : {})
       });
     } catch (error) {
+      if (error instanceof IngestIdempotencyConflictError) {
+        return {
+          accepted: false,
+          code: 'IDEMPOTENCY_CONFLICT',
+          status: 409,
+          ...(request.ingress
+            ? { provenance: { producer: sanitizedProducer, outcome: 'rejected_4xx' as const } }
+            : {})
+        };
+      }
       if (!(error instanceof IngestProvenanceWriteError)) throw error;
       return {
         accepted: false,

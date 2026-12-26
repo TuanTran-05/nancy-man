@@ -1,4 +1,5 @@
 import express, { type NextFunction, type Request, type Response, type Router } from 'express';
+import { OpsAdmissionError } from '../../../../../packages/db/src/opsSchemaAdmission.js';
 import { RETIRED_BROWSER_ORIGINS } from './browserIngest.js';
 import {
   recordIngestProvenanceBestEffort,
@@ -87,6 +88,23 @@ function ingestRoute(method: string, path: string): IngestProvenanceRoute | null
   if (path === '/server') return 'ingest_server';
   if (path === '/server/batch') return 'ingest_server_batch';
   return null;
+}
+
+// One line per failed request. Never the message, stack, headers or body: they can carry event content.
+function logIngestFailure(route: IngestProvenanceRoute | null, error: unknown): void {
+  if (error instanceof OpsAdmissionError && error.code === 'OPS_ADMISSION_CLOSED') return;
+  const { name, code } = (error ?? {}) as { name?: unknown; code?: unknown };
+  const token = (value: unknown): string =>
+    typeof value === 'string' && /^\w{1,64}$/.test(value) ? value : 'UNKNOWN';
+  console.error(
+    JSON.stringify({
+      event: 'INGEST_REQUEST_FAILED',
+      route: route ?? 'ingest_other',
+      status: 500,
+      error: token(name),
+      code: token(code)
+    })
+  );
 }
 
 async function recordRejectedResults(
@@ -292,6 +310,7 @@ export function createIngestRouter(input: {
         response.status(413).json({ accepted: false, code: 'PAYLOAD_TOO_LARGE' });
         return;
       }
+      logIngestFailure(ingestRoute(request.method, request.path), error);
       next(error);
     }
   );

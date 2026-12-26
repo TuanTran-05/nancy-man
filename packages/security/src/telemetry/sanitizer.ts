@@ -68,6 +68,15 @@ function sanitizeTags(value: unknown): { tags: Record<string, string>; redacted:
   return { tags, redacted };
 }
 
+/** PostgreSQL jsonb refuses NUL and unpaired surrogates (a `slice` above can create one). */
+function toStorable<T>(value: T): T {
+  // eslint-disable-next-line no-control-regex
+  if (typeof value === 'string') return value.replace(/[\u0000\ud800-\udfff]/gu, '\ufffd') as T;
+  if (Array.isArray(value)) return value.map(toStorable) as T;
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, toStorable(v)])) as T;
+}
+
 export function sanitizeTelemetry(
   input: unknown,
   options: { sessionPepper: string }
@@ -168,5 +177,9 @@ export function sanitizeTelemetry(
     }
   };
 
-  return { envelope, redacted };
+  const storable = toStorable(envelope);
+  return {
+    envelope: storable,
+    redacted: redacted || JSON.stringify(storable) !== JSON.stringify(envelope)
+  };
 }
